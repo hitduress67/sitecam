@@ -1,0 +1,25 @@
+[package]
+name = "siteproof-core"
+version = "0.1.0"
+edition = "2021"
+description = "SiteProof core: projects, captures, checklists, stamps and reports"
+license = "MIT"
+
+[lib]
+name = "siteproof"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+
+# jni is Android-only so host-side `cargo test` stays clean.
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true

@@ -1,0 +1,18 @@
+# Build output
+/build/
+/dist/
+core/target/
+*.apk
+*.aab
+
+# Signing — never commit a keystore
+*.keystore
+*.jks
+keystore.properties
+
+# Local tooling
+.gradle/
+local.properties
+.idea/
+*.iml
+.DS_Store
