@@ -25,9 +25,21 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android
-      - name: Build APK (throwaway CI signing)
+      - name: Build APK (permanent release signing when secrets present)
+        env:
+          SITECAM_KEYSTORE_B64: ${{ secrets.SITECAM_KEYSTORE_B64 }}
+          KS_PASS: ${{ secrets.SITECAM_KEYSTORE_PASSWORD }}
+          KS_ALIAS: ${{ secrets.SITECAM_KEY_ALIAS }}
         run: |
           chmod +x build.sh
+          if [ -n "$SITECAM_KEYSTORE_B64" ]; then
+            echo "$SITECAM_KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/sitecam-release.keystore"
+            chmod 600 "$RUNNER_TEMP/sitecam-release.keystore"
+            export KEYSTORE="$RUNNER_TEMP/sitecam-release.keystore"
+            echo "Signing with permanent release keystore from Actions secrets."
+          else
+            echo "::warning::No signing secrets (fork?) — throwaway-signed APK, do not publish."
+          fi
           set -o pipefail
           ./build.sh 2>&1 | tee build.log || { grep -iE 'error|failed|exception|cannot|undefined|no such' build.log | tail -n 9 | while IFS= read -r line; do echo "::error::$line"; done; exit 1; }
       - uses: actions/upload-artifact@v4

@@ -278,9 +278,34 @@ SIGN=0 ./build.sh          # unsigned smoke build
 cd core && cargo test      # core unit tests
 ```
 
-Without a `release.keystore`, `build.sh` generates a throwaway CI
-keystore (documented throwaway password, never publish with it). Real
-releases supply `KEYSTORE`, `KS_PASS` and `KS_ALIAS` via the environment.
+## Signing
+
+Since 1.2.0 (re-signed 2026-12-20) every SiteCam release is signed
+with one permanent release key (RSA 4096, alias `sitecam`), so
+updates install cleanly over previous versions. Certificate
+SHA-256 fingerprint:
+
+```
+d2:90:99:ba:f3:77:a8:f1:2e:90:d4:76:24:60:d2:8a:63:f9:e4:87:bf:82:09:a6:43:37:9b:7b:0c:e4:b0:34
+```
+
+Verify an APK with
+`apksigner verify --print-certs SiteCam-<version>-arm64-v8a.apk`
+and check the signer SHA-256 digest matches. The keystore itself
+is never in this repo; CI receives it via GitHub Actions secrets,
+local builds via `KEYSTORE`/`KS_PASS`/`KS_ALIAS` environment
+variables (or the maintainer's private keystore path, which
+`build.sh` picks up automatically). Without a keystore, `build.sh`
+generates a throwaway one with a loud warning — throwaway-signed
+APKs cannot update over permanent-signed installs and must never
+be published.
+
+**Transition from 1.1.0 and earlier:** 1.0.0/1.1.0 and the first
+1.2.0 build were each signed with different throwaway keys, so
+the re-signed 1.2.0 cannot install over them. Export a backup
+first (**More → Data**), uninstall the old version, install the
+re-signed 1.2.0, then import the backup. This is the last
+uninstall transition; every later update installs in place.
 
 ## Versioning
 

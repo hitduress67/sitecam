@@ -6,6 +6,16 @@ and versions follow semantic versioning with a codename per minor
 release. Android `versionCode = major*10000 + minor*100 + patch`
 going forward (the initial 0.1.0 build used versionCode 1).
 
+## [Unreleased]
+
+### Changed
+- **Permanent release signing**: 1.2.0 re-signed with a single
+  long-lived release key (cert SHA-256
+  `d29099ba…e4b034`, full fingerprint in README "Signing"); CI
+  signs with the same key via Actions secrets. 1.1.0-and-earlier
+  users: export backup (More → Data), uninstall, install
+  re-signed 1.2.0, import — the last uninstall transition.
+
 ## [1.2.0 "Fixes"] - 2026-12-20
 
 A full fault audit of every feature (camera, projects, viewer,

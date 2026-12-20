@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # SiteCam APK build without Gradle: cargo -> aapt2 -> javac -> d8 -> zipalign -> apksigner
 #
-#   ./build.sh                     # arm64-v8a (phones), signed with release.keystore
+#   ./build.sh                     # arm64-v8a (phones), signed with the permanent
+#                                  # release keystore when present (see README "Signing")
 #   ABI=x86_64 ./build.sh          # emulator/CI ABI
 #   VERSION=0.9.1 ./build.sh       # override the version taken from the manifest
 #   SIGN=0 ./build.sh              # skip signing (CI smoke test)
@@ -93,13 +94,24 @@ if [ "${SIGN:-1}" = "0" ]; then
   cp "$OUT/aligned.apk" "$APK"
   echo "==> unsigned APK: $APK"
 else
+  # Permanent release keystore lives OUTSIDE the repo. Env overrides:
+  # KEYSTORE, KS_PASS (or KS_PASS_FILE), KS_ALIAS.
+  PRIVATE_KS="$HOME/workspace/private/sitecam-signing/sitecam-release.keystore"
+  if [ -z "${KEYSTORE:-}" ] && [ -f "$PRIVATE_KS" ]; then KEYSTORE="$PRIVATE_KS"; fi
   KEYSTORE="${KEYSTORE:-$ROOT/release.keystore}"
+  if [ -z "${KS_PASS:-}" ] && [ -n "${KS_PASS_FILE:-}" ] && [ -f "$KS_PASS_FILE" ]; then
+    KS_PASS="$(cat "$KS_PASS_FILE")"
+  fi
+  if [ -z "${KS_PASS:-}" ] && [ "$KEYSTORE" = "$PRIVATE_KS" ] && \
+     [ -f "$HOME/workspace/private/sitecam-signing/keystore-password.txt" ]; then
+    KS_PASS="$(cat "$HOME/workspace/private/sitecam-signing/keystore-password.txt")"
+  fi
   # Default password is ONLY for the throwaway CI keystore generated below.
-  # A real release keystore must be supplied via KEYSTORE/KS_PASS/KS_ALIAS env.
   KS_PASS="${KS_PASS:-sitecam-ci-throwaway}"
   KS_ALIAS="${KS_ALIAS:-sitecam}"
   if [ ! -f "$KEYSTORE" ]; then
-    echo "==> no keystore at $KEYSTORE — generating a throwaway one (do not publish with it)"
+    echo "==> WARNING: no release keystore at $KEYSTORE — generating a THROWAWAY one."
+    echo "    WARNING: throwaway-signed APKs cannot update over permanent-signed installs. Do not publish."
     KEYSTORE="$OUT/ci.keystore"
     keytool -genkeypair -keystore "$KEYSTORE" -alias "$KS_ALIAS" \
       -keyalg RSA -keysize 2048 -validity 365 \
