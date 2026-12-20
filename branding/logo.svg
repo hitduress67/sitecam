@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 108 108" width="1024" height="1024" role="img" aria-label="SiteCam logo">
+  <!-- SiteCam mark (original, clean-room): amber roofline over an
+       amber camera body with a white lens, on deep navy. -->
+  <rect width="108" height="108" rx="24" fill="#0F2A43"/>
+  <path d="M19,43 L54,20 L89,43" fill="none" stroke="#FF8F1F" stroke-width="10" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M32,50 H76 A9,9 0 0 1 85,59 V73 A9,9 0 0 1 76,82 H32 A9,9 0 0 1 23,73 V59 A9,9 0 0 1 32,50 Z" fill="#FF8F1F"/>
+  <path d="M41.5,66 a12.5,12.5 0 1,0 25,0 a12.5,12.5 0 1,0 -25,0 Z" fill="#FFFFFF"/>
+  <path d="M47,66 a7,7 0 1,0 14,0 a7,7 0 1,0 -14,0 Z" fill="#0F2A43"/>
+  <path d="M49,63.3 a2.3,2.3 0 1,0 4.6,0 a2.3,2.3 0 1,0 -4.6,0 Z" fill="#FFFFFF"/>
+  <path d="M72.8,58 a3.2,3.2 0 1,0 6.4,0 a3.2,3.2 0 1,0 -6.4,0 Z" fill="#0F2A43"/>
+</svg>

@@ -16,3 +16,7 @@ local.properties
 .idea/
 *.iml
 .DS_Store
+
+# Branding PNG renders are generated from branding/logo.svg; the
+# text-only push helper cannot carry binaries, so PNGs stay local.
+branding/*.png

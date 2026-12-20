@@ -1,5 +1,7 @@
 # SiteCam
 
+![SiteCam logo](branding/logo.svg)
+
 **Your site, your server.**
 
 SiteCam is an Android app for documenting work on site that saves
@@ -16,9 +18,12 @@ only network traffic SiteCam ever makes is to the endpoint you
 configure in Server settings. Until you configure one, everything
 stays on the phone and the app works fully offline.
 
-## What it does (1.0.0 "Site Ready")
+## What it does (1.1.0 "Look")
 
-- **Projects** — one per job, with client and site address.
+- **Projects** — one per job, with client and site address, shown as
+  cover-photo cards. Bottom navigation: Projects, Activity, a centre
+  camera button, Reports and More; each project has Photos,
+  Checklists, Reports and Info tabs.
 - **Your server, auto-upload** — configure a WebDAV, S3-compatible or
   HTTPS-PUT endpoint once; captures (original + stamped copy + metadata
   sidecar) upload automatically into `<Project>/<date>/` on your

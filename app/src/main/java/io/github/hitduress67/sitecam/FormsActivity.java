@@ -459,7 +459,7 @@ public class FormsActivity extends Activity {
             if (photo != null) {
                 ImageView thumb = new ImageView(this);
                 thumb.setScaleType(ImageView.ScaleType.CENTER_CROP);
-                thumb.setBackgroundColor(Ui.CARD);
+                thumb.setBackgroundColor(Ui.DIVIDER);
                 thumb.setLayoutParams(new LinearLayout.LayoutParams(
                         Ui.dp(this, 160), Ui.dp(this, 110)));
                 root.addView(thumb);
@@ -482,7 +482,7 @@ public class FormsActivity extends Activity {
                     view -> attachPhotoDialog(formId, itemId)));
         }
         View divider = new View(this);
-        divider.setBackgroundColor(Ui.CARD);
+        divider.setBackgroundColor(Ui.DIVIDER);
         divider.setLayoutParams(new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 2));
         root.addView(divider);

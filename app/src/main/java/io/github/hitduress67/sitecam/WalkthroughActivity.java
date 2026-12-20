@@ -31,11 +31,11 @@ public class WalkthroughActivity extends Activity {
     static final String EXTRA_SEQUENCE_ID = "sequence_id";
     private static final long SLIDE_MS = 3000;
 
-    private static final int BG = Color.rgb(0x11, 0x13, 0x16);
-    private static final int CARD = Color.rgb(0x1C, 0x20, 0x26);
-    private static final int TEXT = Color.rgb(0xEC, 0xEE, 0xF1);
-    private static final int MUTED = Color.rgb(0x9A, 0xA3, 0xAF);
-    private static final int ACCENT = Color.rgb(0xE0, 0x8A, 0x3C);
+    private static final int BG = Color.rgb(0xF7, 0xF8, 0xFA);
+    private static final int CARD = Color.WHITE;
+    private static final int TEXT = Color.rgb(0x1D, 0x26, 0x2B);
+    private static final int MUTED = Color.rgb(0x66, 0x70, 0x7A);
+    private static final int ACCENT = Color.rgb(0x09, 0x67, 0xD2);
 
     private String projectId;
     private String sequenceName = "";

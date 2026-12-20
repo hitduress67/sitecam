@@ -6,6 +6,41 @@ and versions follow semantic versioning with a codename per minor
 release. Android `versionCode = major*10000 + minor*100 + patch`
 going forward (the initial 0.1.0 build used versionCode 1).
 
+## [1.1.0 "Look"] - 2026-12-20
+
+A redesign release: new logo, new light UI, same features. The
+shield-and-tick mark is gone, replaced by an original amber camera
+under a roofline on deep navy (adaptive icon with monochrome
+themed variant). The dark button-wall UI is replaced by a light,
+photo-first layout: bottom navigation (Projects, Activity, centre
+camera button, Reports, More), project cards with cover photos,
+inline search and status chips, a server-setup banner when no
+server is configured, and project screens organised into Photos /
+Checklists / Reports / Info tabs. Camera, photo viewer and
+onboarding were restyled to match. Every 1.0 feature remains
+reachable; nothing was cut. Verified by the Rust core tests, a
+clean APK build and CI. **Not yet verified on a real device** —
+screenshots wait for that pass.
+
+### Changed
+- **New logo**: amber camera + roofline on navy, adaptive +
+  monochrome icon layers, in-app mark, `branding/logo.svg`.
+- **Light theme** throughout (white cards, slate text, blue
+  primary actions); photo viewer/markup/compare stay dark.
+- **Bottom navigation** with raised centre camera button;
+  Activity and Reports tabs use a project picker when no project
+  is open.
+- **Projects home**: cover-photo cards, inline search, status
+  chips, prominent New Project, server banner.
+- **Project tabs**: Photos (date-headed grid, pairs,
+  walkthroughs), Checklists (checklist, forms, sign-off),
+  Reports (reports, client updates, invoices, branding), Info
+  (feed, map, timeline, sync/uploads, export, status).
+- **More tab** groups server/sync, crew, find, data and app
+  settings; server setup is at most two taps from home.
+- **Onboarding**: three illustrated pages (capture, your
+  server, reports) with Skip/Next/Get started.
+
 ## [1.0.0 "Site Ready"] - 2026-12-20
 
 The parity-complete release: every row of

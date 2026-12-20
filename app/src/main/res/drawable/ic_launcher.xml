@@ -1,15 +1,25 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Original mark: a shield outline with a tick, rust on dark. -->
+<!-- SiteCam mark (original, clean-room): an amber roofline over an
+     amber camera body with a white lens, on deep navy. -->
+<!-- Full-bleed navy + mark. -->
+
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="108dp" android:height="108dp"
     android:viewportWidth="108" android:viewportHeight="108">
-    <path android:fillColor="#111316"
+    <path android:fillColor="#0F2A43"
         android:pathData="M0,0h108v108h-108z" />
-    <path android:fillColor="#E08A3C"
-        android:pathData="M54,14 L86,26 V52 C86,74 72,88 54,96 C36,88 22,74 22,52 V26 Z" />
-    <path android:fillColor="#111316"
-        android:pathData="M54,22 L78,31 V52 C78,69 67,80 54,87 C41,80 30,69 30,52 V31 Z" />
-    <path android:strokeColor="#E08A3C" android:strokeWidth="7"
+    <path android:strokeColor="#FF8F1F" android:strokeWidth="10"
         android:strokeLineCap="round" android:strokeLineJoin="round"
-        android:pathData="M40,54 L50,64 L69,43" />
+        android:fillColor="#00000000"
+        android:pathData="M19,43 L54,20 L89,43" />
+    <path android:fillColor="#FF8F1F"
+        android:pathData="M32,50 H76 A9,9 0 0 1 85,59 V73 A9,9 0 0 1 76,82 H32 A9,9 0 0 1 23,73 V59 A9,9 0 0 1 32,50 Z" />
+    <path android:fillColor="#FFFFFF"
+        android:pathData="M41.5,66 a12.5,12.5 0 1,0 25,0 a12.5,12.5 0 1,0 -25,0 Z" />
+    <path android:fillColor="#0F2A43"
+        android:pathData="M47,66 a7,7 0 1,0 14,0 a7,7 0 1,0 -14,0 Z" />
+    <path android:fillColor="#FFFFFF"
+        android:pathData="M49,63.3 a2.3,2.3 0 1,0 4.6,0 a2.3,2.3 0 1,0 -4.6,0 Z" />
+    <path android:fillColor="#0F2A43"
+        android:pathData="M72.8,58 a3.2,3.2 0 1,0 6.4,0 a3.2,3.2 0 1,0 -6.4,0 Z" />
 </vector>

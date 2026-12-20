@@ -7,6 +7,7 @@ import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
 import android.graphics.Color;
+import android.graphics.Typeface;
 import android.media.MediaPlayer;
 import android.media.MediaRecorder;
 import android.os.Bundle;
@@ -44,10 +45,10 @@ public class PhotoViewerActivity extends Activity {
     static final String EXTRA_CAPTURE_ID = "capture_id";
 
     private static final int BG = Color.rgb(0x11, 0x13, 0x16);
-    private static final int CARD = Color.rgb(0x1C, 0x20, 0x26);
-    private static final int TEXT = Color.rgb(0xEC, 0xEE, 0xF1);
-    private static final int MUTED = Color.rgb(0x9A, 0xA3, 0xAF);
-    private static final int ACCENT = Color.rgb(0xE0, 0x8A, 0x3C);
+    private static final int CARD = Color.rgb(0x1E, 0x3A, 0x56);
+    private static final int TEXT = Color.WHITE;
+    private static final int MUTED = Color.rgb(0xC7, 0xD0, 0xD9);
+    private static final int ACCENT = Color.rgb(0xF5, 0x9E, 0x0B);
 
     private String projectId;
     private final List<JSONObject> captures = new ArrayList<>(); // newest first
@@ -98,43 +99,35 @@ public class PhotoViewerActivity extends Activity {
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT));
 
+        // Photo screen: dark system bars over the photo.
+        getWindow().setStatusBarColor(Color.BLACK);
+        getWindow().setNavigationBarColor(Color.BLACK);
+        getWindow().getDecorView().setSystemUiVisibility(
+                getWindow().getDecorView().getSystemUiVisibility()
+                        & ~android.view.View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
+                        & ~android.view.View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
+
+        // Bottom sheet: stamp/info, then two always-visible rows of
+        // icon-over-label actions (nothing important hides in More).
         LinearLayout overlay = new LinearLayout(this);
         overlay.setOrientation(LinearLayout.VERTICAL);
-        overlay.setPadding(40, 24, 40, 32);
-        overlay.setBackgroundColor(Color.argb(205, 0x11, 0x13, 0x16));
-        stampView = text(16, ACCENT);
-        infoView = text(14, MUTED);
+        overlay.setPadding(Ui.dp(this, 16), Ui.dp(this, 14),
+                Ui.dp(this, 16), Ui.dp(this, 16));
+        android.graphics.drawable.GradientDrawable overlayBg =
+                new android.graphics.drawable.GradientDrawable();
+        overlayBg.setColor(Color.argb(238, 0x0F, 0x2A, 0x43));
+        float corner = Ui.dp(this, 24);
+        overlayBg.setCornerRadii(new float[]{corner, corner, corner, corner,
+                0, 0, 0, 0});
+        overlay.setBackground(overlayBg);
+        stampView = text(15, ACCENT);
+        stampView.setTypeface(
+                Typeface.create("sans-serif-medium", Typeface.BOLD));
+        infoView = text(13, MUTED);
         overlay.addView(stampView);
         overlay.addView(infoView);
 
-        LinearLayout row = new LinearLayout(this);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        prevButton = rowButton("← Prev", v -> show(index - 1));
-        nextButton = rowButton("Next →", v -> show(index + 1));
-        row.addView(prevButton);
-        if (CrewStore.canWrite(this)) {
-            row.addView(rowButton("Edit", v -> {
-                JSONObject capture = current();
-                if (capture != null) {
-                    CaptureActions.editDialog(this, projectId, capture,
-                            () -> reload(capture.optString("id")));
-                }
-            }));
-        }
-        if (CrewStore.isAdmin(this)) {
-            row.addView(rowButton("Delete", v -> {
-                JSONObject capture = current();
-                if (capture != null) {
-                    CaptureActions.confirmDelete(this, projectId, capture,
-                            () -> {
-                                reload(null);
-                                if (captures.isEmpty()) finish();
-                            });
-                }
-            }));
-        }
-        row.addView(nextButton);
-        playButton = rowButton("▶ Play video", v -> {
+        playButton = rowButton("▶", "Play video", v -> {
             JSONObject capture = current();
             if (capture == null) return;
             android.content.Intent intent = new android.content.Intent(
@@ -149,23 +142,58 @@ public class PhotoViewerActivity extends Activity {
                         Toast.LENGTH_LONG).show();
             }
         });
+        playButton.setBackground(Ui.ripple(this, Ui.ACCENT, 12,
+                Color.TRANSPARENT, 0));
+        // Full width in the vertical sheet (rowButton is weighted
+        // for horizontal rows).
+        LinearLayout.LayoutParams playLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        playLp.setMargins(Ui.dp(this, 3), Ui.dp(this, 8), Ui.dp(this, 3), 0);
+        playButton.setLayoutParams(playLp);
         overlay.addView(playButton);
+
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        prevButton = rowButton("←", "Prev", v -> show(index - 1));
+        nextButton = rowButton("→", "Next", v -> show(index + 1));
+        row.addView(prevButton);
+        row.addView(rowButton("★", "Favourite", v -> {
+            JSONObject capture = current();
+            if (capture != null) {
+                CaptureActions.toggleFavourite(this, projectId, capture,
+                        () -> reload(capture.optString("id")));
+            }
+        }));
+        if (CrewStore.canWrite(this)) {
+            row.addView(rowButton("✎", "Edit", v -> {
+                JSONObject capture = current();
+                if (capture != null) {
+                    CaptureActions.editDialog(this, projectId, capture,
+                            () -> reload(capture.optString("id")));
+                }
+            }));
+        }
+        if (CrewStore.isAdmin(this)) {
+            Button delete = rowButton("🗑", "Delete", v -> {
+                JSONObject capture = current();
+                if (capture != null) {
+                    CaptureActions.confirmDelete(this, projectId, capture,
+                            () -> {
+                                reload(null);
+                                if (captures.isEmpty()) finish();
+                            });
+                }
+            });
+            delete.setTextColor(Color.rgb(0xFF, 0xB4, 0xA2));
+            row.addView(delete);
+        }
+        row.addView(nextButton);
         overlay.addView(row);
+
         LinearLayout row2 = new LinearLayout(this);
         row2.setOrientation(LinearLayout.HORIZONTAL);
-        row2.addView(rowButton("💬 Comments", v -> {
-            JSONObject capture = current();
-            if (capture != null) {
-                CaptureActions.openComments(this, projectId, capture);
-            }
-        }));
-        row2.addView(rowButton("🔗 Share link", v -> {
-            JSONObject capture = current();
-            if (capture != null) {
-                CaptureActions.shareLink(this, projectId, capture);
-            }
-        }));
-        if (CrewStore.canWrite(this)) row2.addView(rowButton("✏ Markup", v -> {
+        if (CrewStore.canWrite(this)) row2.addView(rowButton("✏", "Markup", v -> {
             JSONObject capture = current();
             if (capture == null) return;
             if (isVideo(capture)) {
@@ -179,16 +207,25 @@ public class PhotoViewerActivity extends Activity {
             startActivityForResult(intent, REQ_MARKUP);
         }));
         if (CrewStore.canWrite(this)) {
-            row2.addView(rowButton("🎙 Voice", v -> voiceDialog()));
+            row2.addView(rowButton("🎙", "Voice", v -> voiceDialog()));
         }
-        row2.addView(rowButton("★", v -> {
+        row2.addView(rowButton("◧", "Compare", v -> {
+            JSONObject capture = current();
+            if (capture != null) openCompare(capture);
+        }));
+        row2.addView(rowButton("🔗", "Share", v -> {
             JSONObject capture = current();
             if (capture != null) {
-                CaptureActions.toggleFavourite(this, projectId, capture,
-                        () -> reload(capture.optString("id")));
+                CaptureActions.shareLink(this, projectId, capture);
             }
         }));
-        row2.addView(rowButton("More…", v -> moreMenu()));
+        row2.addView(rowButton("💬", "Comments", v -> {
+            JSONObject capture = current();
+            if (capture != null) {
+                CaptureActions.openComments(this, projectId, capture);
+            }
+        }));
+        row2.addView(rowButton("⋯", "More", v -> moreMenu()));
         overlay.addView(row2);
 
         FrameLayout.LayoutParams overlayParams = new FrameLayout.LayoutParams(
@@ -213,18 +250,29 @@ public class PhotoViewerActivity extends Activity {
         return t;
     }
 
-    private Button rowButton(String label, android.view.View.OnClickListener onClick) {
+    /** Icon-over-label action button for the bottom bar. */
+    private Button rowButton(String icon, String label,
+                             android.view.View.OnClickListener onClick) {
         Button b = new Button(this);
-        b.setText(label);
+        b.setText(icon + "\n" + label);
+        b.setAllCaps(false);
+        b.setTextSize(13);
+        b.setLineSpacing(0f, 1.1f);
         b.setTextColor(TEXT);
-        b.setBackgroundColor(CARD);
-        b.setMinHeight(Math.round(48
-                * getResources().getDisplayMetrics().density));
+        b.setBackground(Ui.ripple(this,
+                Color.argb(46, 0xFF, 0xFF, 0xFF), 12,
+                Color.argb(60, 0xFF, 0xFF, 0xFF), 1));
+        b.setMinWidth(0);
+        b.setMinimumWidth(0);
+        b.setMinHeight(Ui.dp(this, 60));
+        b.setMinimumHeight(Ui.dp(this, 60));
+        b.setPadding(Ui.dp(this, 2), Ui.dp(this, 6),
+                Ui.dp(this, 2), Ui.dp(this, 6));
         b.setContentDescription(label);
         b.setOnClickListener(onClick);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
-        lp.setMargins(4, 8, 4, 0);
+        lp.setMargins(Ui.dp(this, 3), Ui.dp(this, 8), Ui.dp(this, 3), 0);
         b.setLayoutParams(lp);
         return b;
     }

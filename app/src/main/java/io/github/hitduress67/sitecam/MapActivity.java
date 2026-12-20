@@ -229,10 +229,10 @@ public class MapActivity extends Activity {
         PlotView(Context context) {
             super(context);
             bg.setColor(Ui.CARD);
-            grid.setColor(Color.argb(60, 255, 255, 255));
+            grid.setColor(Color.argb(255, 0xE6, 0xE8, 0xEB));
             grid.setStrokeWidth(1f);
             pinPaint.setColor(Ui.ACCENT);
-            selectedPaint.setColor(Color.WHITE);
+            selectedPaint.setColor(Ui.AMBER);
             labelPaint.setColor(Ui.TEXT);
             labelPaint.setTextSize(Ui.dp(MapActivity.this, 11));
             setFocusable(true);

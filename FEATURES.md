@@ -95,10 +95,10 @@ targeted) · **Equivalent** (different mechanism, same job) ·
 
 | Feature | Status |
 |---|---|
-| Dark UI | Done 0.1.0 |
+| Light, photo-first UI with bottom navigation | Done 1.1.0 (redesigned from the 0.1.0 dark UI: project cards, centre camera button, project tabs; photo viewer/markup stay dark) |
 | Server settings + test connection | Done 0.2.0 |
 | Settings (stamp format, units, storage) | Done 0.6.0 (settings hub: stamp format, metric/imperial, camera choice/grid, links to server/branding/crew/data-storage) |
-| Onboarding (own-server setup) | Done 0.6.0 (first-run, skip-able, shown once, replayable from Settings) |
+| Onboarding (own-server setup) | Done 0.6.0, redesigned 1.1.0 (three illustrated pages, skip-able, shown once, replayable from Settings) |
 | Help/about | Done 0.6.0 (in Settings) |
 | Accessibility pass | Done 0.6.0: 48dp targets, content descriptions, empty states, thumbnail LRU cache. A real-device accessibility pass is still outstanding (see 1.0 notes) |
 | Rotation / process-death restore | Done 1.0.0: rotation via configChanges on every activity; pending capture persisted before the camera opens and restored on recreation, with a recovery offer for a completed file stranded by process death (duplicate-guarded); open project restored from instance state; markup shapes autosaved as a draft after every change; unsaved invoice/estimate editor autosaved on pause with resume/discard offer; forms/checklists already save every change. Not yet device-verified |

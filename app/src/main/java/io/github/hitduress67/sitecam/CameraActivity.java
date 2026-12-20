@@ -13,6 +13,7 @@ import android.graphics.Paint;
 import android.graphics.Rect;
 import android.graphics.RectF;
 import android.graphics.SurfaceTexture;
+import android.graphics.Typeface;
 import android.hardware.camera2.CameraAccessException;
 import android.hardware.camera2.CameraCaptureSession;
 import android.hardware.camera2.CameraCharacteristics;
@@ -41,6 +42,8 @@ import android.widget.LinearLayout;
 import android.widget.SeekBar;
 import android.widget.TextView;
 import android.widget.Toast;
+
+import org.json.JSONObject;
 
 import java.io.File;
 import java.io.FileOutputStream;
@@ -80,6 +83,8 @@ public class CameraActivity extends Activity {
     private TextView statusView;
     private Button shutterButton;
     private Button torchButton;
+    private TextView torchLabel;
+    private TextView gridLabel;
     private SeekBar zoomBar;
 
     private HandlerThread thread;
@@ -253,23 +258,74 @@ public class CameraActivity extends Activity {
             return true;
         });
 
+        // Photo screen: dark system bars over the preview.
+        getWindow().setStatusBarColor(Color.BLACK);
+        getWindow().setNavigationBarColor(Color.BLACK);
+        getWindow().getDecorView().setSystemUiVisibility(
+                getWindow().getDecorView().getSystemUiVisibility()
+                        & ~View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
+                        & ~View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
+
+        // Top bar: which project this capture belongs to, and what
+        // stamp will be applied (a setting, not a GPS-fix claim —
+        // MainActivity owns the live fix).
+        LinearLayout topBar = new LinearLayout(this);
+        topBar.setOrientation(LinearLayout.HORIZONTAL);
+        topBar.setGravity(Gravity.CENTER_VERTICAL);
+        topBar.setPadding(Ui.dp(this, 16), Ui.dp(this, 12),
+                Ui.dp(this, 16), Ui.dp(this, 12));
+        topBar.setBackgroundColor(Color.argb(150, 0x0F, 0x2A, 0x43));
+        String projectName = null;
+        JSONObject project = ProjectStore.load(this, projectId);
+        if (project != null) projectName = project.optString("name").trim();
+        TextView projectChip = topChip("📁 " + (projectName == null
+                || projectName.isEmpty() ? "SiteCam camera" : projectName));
+        projectChip.setContentDescription("Capturing into project "
+                + projectChip.getText().toString().substring(2).trim());
+        topBar.addView(projectChip, new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        boolean gpsStamp = AppSettings.stampFormat(this).contains("gps");
+        TextView stampChip = topChip(gpsStamp ? "📍 GPS stamp" : "🕐 Time stamp");
+        stampChip.setContentDescription(gpsStamp
+                ? "Captures are stamped with date, time and GPS"
+                : "Captures are stamped with date and time");
+        topBar.addView(stampChip);
+        FrameLayout.LayoutParams topParams = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT);
+        topParams.gravity = Gravity.TOP;
+        frame.addView(topBar, topParams);
+
         LinearLayout controls = new LinearLayout(this);
         controls.setOrientation(LinearLayout.VERTICAL);
-        controls.setPadding(24, 16, 24, 24);
-        controls.setBackgroundColor(Color.argb(190, 0x11, 0x13, 0x16));
+        controls.setPadding(Ui.dp(this, 16), Ui.dp(this, 12),
+                Ui.dp(this, 16), Ui.dp(this, 16));
+        android.graphics.drawable.GradientDrawable controlsBg =
+                new android.graphics.drawable.GradientDrawable();
+        controlsBg.setColor(Color.argb(215, 0x0F, 0x2A, 0x43));
+        float corner = Ui.dp(this, 24);
+        controlsBg.setCornerRadii(new float[]{corner, corner, corner, corner,
+                0, 0, 0, 0});
+        controls.setBackground(controlsBg);
 
-        statusView = Ui.text(this, videoMode ? "Video" : "Photo", 15, Ui.ACCENT);
+        statusView = Ui.text(this, videoMode ? "Video" : "Photo", 15,
+                Color.WHITE);
+        statusView.setGravity(Gravity.CENTER);
         controls.addView(statusView);
 
         LinearLayout zoomRow = new LinearLayout(this);
         zoomRow.setOrientation(LinearLayout.HORIZONTAL);
         zoomRow.setGravity(Gravity.CENTER_VERTICAL);
-        TextView zoomLabel = Ui.text(this, "Zoom", 14, Ui.MUTED);
+        TextView zoomLabel = Ui.text(this, "Zoom", 14, Color.WHITE);
         zoomRow.addView(zoomLabel);
         zoomBar = new SeekBar(this);
         zoomBar.setContentDescription("Zoom");
         zoomBar.setMinHeight(Ui.dp(this, 48));
         zoomBar.setMax(100);
+        zoomBar.setProgressTintList(
+                android.content.res.ColorStateList.valueOf(Ui.AMBER));
+        zoomBar.setThumbTintList(
+                android.content.res.ColorStateList.valueOf(Color.WHITE));
         zoomBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override
             public void onProgressChanged(SeekBar bar, int progress, boolean fromUser) {
@@ -285,29 +341,66 @@ public class CameraActivity extends Activity {
                 0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         controls.addView(zoomRow);
 
+        controls.addView(modePill());
+
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
-        torchButton = controlButton("🔦 Torch off", v -> toggleTorch());
-        row.addView(torchButton);
-        row.addView(controlButton("⇋ Flip", v -> flipCamera()));
-        row.addView(controlButton("▦ Grid", v -> {
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        torchButton = roundButton("🔦", "Torch off", v -> toggleTorch());
+        torchLabel = (TextView) ((LinearLayout) torchButton.getParent())
+                .getChildAt(1);
+        row.addView((View) torchButton.getParent(), columnParams());
+        Button flipButton = roundButton("⇋", "Flip camera", v -> flipCamera());
+        row.addView((View) flipButton.getParent(), columnParams());
+
+        shutterButton = new Button(this);
+        shutterButton.setText("●");
+        shutterButton.setTextSize(30);
+        shutterButton.setMinWidth(0);
+        shutterButton.setMinimumWidth(0);
+        shutterButton.setPadding(0, 0, 0, 0);
+        shutterButton.setTextColor(videoMode
+                ? Color.rgb(0xD9, 0x2B, 0x2B) : Ui.ACCENT);
+        shutterButton.setBackground(Ui.oval(Color.WHITE, Ui.ACCENT,
+                Ui.dp(this, 4)));
+        shutterButton.setContentDescription(videoMode
+                ? "Start recording video" : "Capture photo");
+        shutterButton.setOnClickListener(v -> {
+            if (videoMode) {
+                if (recording) stopRecordingAndFinish();
+                else startRecording();
+            } else {
+                takePhoto();
+            }
+        });
+        LinearLayout shutterColumn = new LinearLayout(this);
+        shutterColumn.setOrientation(LinearLayout.VERTICAL);
+        shutterColumn.setGravity(Gravity.CENTER_HORIZONTAL);
+        LinearLayout.LayoutParams shutterLp = new LinearLayout.LayoutParams(
+                Ui.dp(this, 76), Ui.dp(this, 76));
+        shutterLp.gravity = Gravity.CENTER_HORIZONTAL;
+        shutterButton.setLayoutParams(shutterLp);
+        shutterColumn.addView(shutterButton);
+        TextView shutterLabel = Ui.text(this,
+                videoMode ? "Record" : "Capture", 13, Color.WHITE);
+        shutterLabel.setGravity(Gravity.CENTER);
+        shutterColumn.addView(shutterLabel);
+        row.addView(shutterColumn, columnParams());
+
+        Button gridButton = roundButton("▦", "Grid", v -> {
             boolean show = gridView.getVisibility() != View.VISIBLE;
             gridView.setVisibility(show ? View.VISIBLE : View.GONE);
             AppSettings.setCameraGrid(this, show);
-        }));
+            if (gridLabel != null) {
+                gridLabel.setText(show ? "Grid on" : "Grid off");
+            }
+        });
+        gridLabel = (TextView) ((LinearLayout) gridButton.getParent())
+                .getChildAt(1);
+        gridLabel.setText(gridView.getVisibility() == View.VISIBLE
+                ? "Grid on" : "Grid off");
+        row.addView((View) gridButton.getParent(), columnParams());
         controls.addView(row);
-
-        shutterButton = controlButton(videoMode ? "● Record" : "📷 Capture",
-                v -> {
-                    if (videoMode) {
-                        if (recording) stopRecordingAndFinish();
-                        else startRecording();
-                    } else {
-                        takePhoto();
-                    }
-                });
-        shutterButton.setTextSize(20);
-        controls.addView(shutterButton);
 
         FrameLayout.LayoutParams controlsParams = new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
@@ -317,18 +410,113 @@ public class CameraActivity extends Activity {
         setContentView(frame);
     }
 
-    private Button controlButton(String label, View.OnClickListener onClick) {
+    private LinearLayout.LayoutParams columnParams() {
+        return new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+    }
+
+    private TextView topChip(String label) {
+        TextView chip = new TextView(this);
+        chip.setText(label);
+        chip.setTextSize(14);
+        chip.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        chip.setTextColor(Ui.NAVY);
+        chip.setSingleLine(true);
+        chip.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        chip.setBackground(Ui.rounded(this, Color.WHITE, 20));
+        chip.setPadding(Ui.dp(this, 12), Ui.dp(this, 6),
+                Ui.dp(this, 12), Ui.dp(this, 6));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        lp.setMargins(Ui.dp(this, 4), 0, Ui.dp(this, 4), 0);
+        chip.setLayoutParams(lp);
+        return chip;
+    }
+
+    /**
+     * Photo/Video segmented pill. The mode is fixed by the capture
+     * MainActivity started (pending file name/kind), so the inactive
+     * side explains that instead of silently switching pipelines.
+     */
+    private LinearLayout modePill() {
+        LinearLayout pill = new LinearLayout(this);
+        pill.setOrientation(LinearLayout.HORIZONTAL);
+        pill.setGravity(Gravity.CENTER);
+        pill.setBackground(Ui.rounded(this,
+                Color.argb(70, 0xFF, 0xFF, 0xFF), 24));
+        pill.setPadding(Ui.dp(this, 4), Ui.dp(this, 4),
+                Ui.dp(this, 4), Ui.dp(this, 4));
+        LinearLayout.LayoutParams pillLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        pillLp.gravity = Gravity.CENTER_HORIZONTAL;
+        pillLp.setMargins(0, Ui.dp(this, 4), 0, Ui.dp(this, 8));
+        pill.setLayoutParams(pillLp);
+        pill.addView(modeSegment("📷 Photo", !videoMode));
+        pill.addView(modeSegment("🎥 Video", videoMode));
+        return pill;
+    }
+
+    private TextView modeSegment(String label, boolean selected) {
+        TextView segment = new TextView(this);
+        segment.setText(label);
+        segment.setTextSize(15);
+        segment.setTypeface(
+                Typeface.create("sans-serif-medium", Typeface.BOLD));
+        segment.setGravity(Gravity.CENTER);
+        segment.setMinHeight(Ui.dp(this, 44));
+        segment.setPadding(Ui.dp(this, 20), Ui.dp(this, 8),
+                Ui.dp(this, 20), Ui.dp(this, 8));
+        segment.setTextColor(selected ? Ui.NAVY : Color.WHITE);
+        if (selected) {
+            segment.setBackground(Ui.rounded(this, Color.WHITE, 20));
+        }
+        segment.setContentDescription(label.substring(2).trim()
+                + (selected ? " mode, selected" : " mode"));
+        segment.setClickable(true);
+        segment.setFocusable(true);
+        segment.setOnClickListener(v -> {
+            if (!selected) {
+                Toast.makeText(this, "This capture was started as "
+                        + (videoMode ? "video" : "a photo")
+                        + " — go back and choose "
+                        + (videoMode ? "Photo" : "Video")
+                        + " in the project to switch.",
+                        Toast.LENGTH_LONG).show();
+            }
+        });
+        return segment;
+    }
+
+    /**
+     * Round translucent icon button with a label underneath.
+     * Returns the button; its parent is the labelled column to add.
+     */
+    private Button roundButton(String icon, String label,
+                               View.OnClickListener onClick) {
         Button button = new Button(this);
-        button.setText(label);
-        button.setTextColor(Ui.TEXT);
-        button.setBackgroundColor(Ui.CARD);
-        button.setMinHeight(Ui.dp(this, 56));
+        button.setText(icon);
+        button.setTextSize(22);
+        button.setMinWidth(0);
+        button.setMinimumWidth(0);
+        button.setPadding(0, 0, 0, 0);
+        button.setTextColor(Color.WHITE);
+        button.setBackground(Ui.oval(
+                Color.argb(70, 0xFF, 0xFF, 0xFF), Color.TRANSPARENT, 0));
         button.setContentDescription(label);
         button.setOnClickListener(onClick);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
-        lp.setMargins(4, 6, 4, 6);
-        button.setLayoutParams(lp);
+        LinearLayout column = new LinearLayout(this);
+        column.setOrientation(LinearLayout.VERTICAL);
+        column.setGravity(Gravity.CENTER_HORIZONTAL);
+        LinearLayout.LayoutParams buttonLp = new LinearLayout.LayoutParams(
+                Ui.dp(this, 56), Ui.dp(this, 56));
+        buttonLp.gravity = Gravity.CENTER_HORIZONTAL;
+        button.setLayoutParams(buttonLp);
+        column.addView(button);
+        TextView labelView = Ui.text(this, label, 13, Color.WHITE);
+        labelView.setGravity(Gravity.CENTER);
+        column.addView(labelView);
         return button;
     }
 
@@ -607,8 +795,11 @@ public class CameraActivity extends Activity {
             return;
         }
         torchOn = !torchOn;
-        torchButton.setText(torchOn ? "🔦 Torch on" : "🔦 Torch off");
-        torchButton.setContentDescription(torchButton.getText());
+        torchButton.setContentDescription(
+                torchOn ? "Torch on" : "Torch off");
+        if (torchLabel != null) {
+            torchLabel.setText(torchOn ? "Torch on" : "Torch off");
+        }
         refreshPreview();
     }
 
@@ -616,7 +807,8 @@ public class CameraActivity extends Activity {
         if (recording || capturing) return;
         frontFacing = !frontFacing;
         torchOn = false;
-        torchButton.setText("🔦 Torch off");
+        torchButton.setContentDescription("Torch off");
+        if (torchLabel != null) torchLabel.setText("Torch off");
         zoom = 1f;
         zoomBar.setProgress(0);
         closeCamera();
@@ -804,7 +996,8 @@ public class CameraActivity extends Activity {
                                 recorder.start();
                                 recording = true;
                                 runOnUiThread(() -> {
-                                    shutterButton.setText("■ Stop");
+                                    shutterButton.setText("■");
+                                    shutterButton.setContentDescription("Stop recording");
                                     statusView.setText("Recording… tap Stop "
                                             + "to finish (max 3 minutes)");
                                 });
