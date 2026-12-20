@@ -16,7 +16,7 @@ only network traffic SiteCam ever makes is to the endpoint you
 configure in Server settings. Until you configure one, everything
 stays on the phone and the app works fully offline.
 
-## What it does (0.6.0 "Find")
+## What it does (1.0.0 "Site Ready")
 
 - **Projects** — one per job, with client and site address.
 - **Your server, auto-upload** — configure a WebDAV, S3-compatible or
@@ -140,28 +140,93 @@ stays on the phone and the app works fully offline.
   (salted hash encrypted with AndroidKeyStore, PIN never stored)
   with fingerprint/face unlock where the device offers it and a
   re-lock timeout.
+- **Hardened for site use (1.0.0)** — a capture in progress
+  survives the app being killed while the camera is open (the
+  completed file is offered for recovery, never silently stranded
+  or duplicated); unsaved markup and invoice edits autosave as
+  drafts; every JSON file is written atomically with the previous
+  good copy kept as a backup, and a corrupt file is quarantined
+  rather than overwritten; very large videos hash and upload
+  (including S3) as a stream instead of loading into memory.
 - **No middleman** — no sign-up, no subscription, no tracking, no
   default cloud. The `INTERNET` permission exists solely to reach the
   server you configure.
 
 ## Server setup
 
-Open **⚙ Server settings** and pick one:
+SiteCam works fully offline with no server at all. When you do
+configure one, everything goes to that endpoint and nowhere else:
+captures land in `<Project>/<YYYY-MM-DD>/`, sync uses
+`<Project>/project.json` in the same folder, and client-update
+pages and share links are URLs on that server. Open
+**⚙ Server settings**, pick a type, and use **Test connection**
+before saving.
 
-- **WebDAV** — endpoint URL of a folder on your server (Nextcloud,
-  ownCloud, Apache/nginx DAV, …), username and password. SiteCam
-  creates `<Project>/<date>/` folders with MKCOL and PUTs each file.
-- **S3-compatible** — endpoint (e.g. `https://minio.example.com:9000`
-  or your Backblaze/AWS regional endpoint), bucket, region, access
-  key and secret key. Uploads are path-style PUTs signed with AWS
-  Signature Version 4 (signing lives in the Rust core, unit-tested).
-- **HTTPS PUT** — any endpoint that accepts `PUT /<project>/<date>/<file>`
-  with an `Authorization: Bearer <token>` header.
+### WebDAV — e.g. Nextcloud
 
-Use **Test connection** before saving. Prefer `https://` endpoints:
-`http://` is accepted for LAN servers but sends credentials
-unencrypted, and the app warns when you save one. Credentials are
-stored encrypted via AndroidKeyStore (AES-GCM) and are never logged.
+- Create a folder for SiteCam in Nextcloud (say `SiteCam`) and,
+  recommended, an **app password** (Nextcloud Settings → Security →
+  Devices & sessions) so SiteCam never holds your main password
+  and you can revoke it on its own.
+- Endpoint: `https://your-nextcloud.example.com/remote.php/dav/files/<username>/SiteCam`
+  (ownCloud uses the same shape; a plain Apache/nginx DAV folder
+  is just its URL).
+- Username: your Nextcloud username. Password: the app password.
+- SiteCam creates `<Project>/<date>/` folders with MKCOL and PUTs
+  each file; two-way sync reads them back with PROPFIND/GET.
+  Share links only open for recipients your Nextcloud sharing
+  lets in — SiteCam cannot make a private folder public.
+
+### S3-compatible — e.g. MinIO
+
+- Create a bucket (say `sitecam`) and a dedicated access key
+  whose policy allows get/put/list on that bucket only.
+- Endpoint: `https://minio.example.com:9000` (your MinIO, or a
+  Backblaze B2 / AWS regional endpoint). Bucket: `sitecam`.
+  Region: whatever your server reports (`us-east-1` is MinIO's
+  default). Access key / secret key: the dedicated pair.
+- Uploads are path-style PUTs signed with AWS Signature
+  Version 4 (signing lives in the Rust core, unit-tested against
+  known answers); sync lists with ListObjectsV2. Large files are
+  hashed and streamed, not loaded into memory.
+
+### Generic HTTPS PUT
+
+Any endpoint that accepts `PUT /<project>/<date>/<file>` with an
+`Authorization: Bearer <token>` header. Uploads and share links
+work; two-way sync needs WebDAV or S3 because a write-only
+endpoint cannot be listed or read back.
+
+Prefer `https://` endpoints: `http://` is accepted for LAN
+servers but sends credentials unencrypted, and the app warns
+when you save one. Credentials are stored encrypted via
+AndroidKeyStore (AES-GCM), are bound to this phone (never in
+backups or exports), and are never logged.
+
+## Privacy & permissions
+
+No account, no analytics, no trackers, no default cloud, no
+third-party endpoints in the code: the only network traffic is
+to the server you configure, and until you configure one the app
+makes none. Android backup of app data is disabled; your data
+leaves the phone only via your server, a share you start, or an
+export/backup file you explicitly create.
+
+| Permission | Why | If denied |
+|---|---|---|
+| Location (fine/coarse) | GPS stamp on captures | Asked once; captures stamp date/time only |
+| Camera | In-app camera | Falls back to the system camera app |
+| Microphone | Voice notes, video audio | Voice notes unavailable; video records silent |
+| Notifications | Upload/sync results | Uploads still run, silently |
+| Internet / network state | Your server; Wi-Fi-only gate | — (core to the own-server model) |
+| Foreground service (dataSync) | Background upload queue | — |
+| Biometric | Optional app-lock unlock | PIN unlock still works |
+
+Speech-to-text uses Android's recogniser with offline
+recognition requested — whether that stays on-device depends on
+the recogniser service your phone provides; SiteCam itself sends
+no audio anywhere. Barcode scanning hands off to a scanner app
+you installed, or manual entry.
 
 Known limits, honestly: HTML reports reference capture files by
 name (PDF embeds them; the client-update page rewrites references
@@ -169,8 +234,7 @@ to the server date folders), two-way sync is whole-project
 last-write-wins (no per-field merge — conflict copies are the
 safety net), share links depend on your server's access rules,
 video captures carry their stamp in
-metadata and reports rather than burned into frames, very large files
-are hashed/uploaded from memory on the S3 path, document crop is
+metadata and reports rather than burned into frames, document crop is
 rectangular with no perspective correction or OCR, barcode scanning
 needs an installed scanner app (or manual entry), speech-to-text
 depends on the device's recogniser service, the map is a plotted
@@ -190,7 +254,7 @@ device; placeholder images would not be honest.
   money/invoice totals, crew/mentions, sync conflict decisions,
   zip validation, WebDAV/S3 listing parsers, search scoring,
   capture filters, duplicate grouping, haversine/bearing, PIN
-  hashing, unit tests (48).
+  hashing, unit tests (50).
 - `app/` — thin Android shell (Java, programmatic UI)
   calling the Rust core over JNI.
 - No Gradle. `build.sh` runs cargo → aapt2 → javac → d8 → zipalign →
@@ -215,8 +279,8 @@ releases supply `KEYSTORE`, `KS_PASS` and `KS_ALIAS` via the environment.
 
 ## Versioning
 
-Semantic versioning with a codename per minor release, e.g.
-**0.6.0 "Find"**. Android `versionCode` is derived from the
+Semantic versioning with a codename per release, e.g.
+**1.0.0 "Site Ready"**. Android `versionCode` is derived from the
 version: `major*10000 + minor*100 + patch` (0.1.0 → 100 going forward;
 the initial 0.1.0 build shipped with versionCode 1 before the scheme
 was written down, and codes only ever increase from there).

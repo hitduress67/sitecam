@@ -177,7 +177,10 @@ public class MarkupActivity extends Activity {
                     .show();
         });
         Button cancel = smallButton("Cancel");
-        cancel.setOnClickListener(v -> finish());
+        cancel.setOnClickListener(v -> {
+            deleteDraft(); // explicit discard; Back keeps the draft
+            finish();
+        });
         Button save = smallButton("Save markup");
         save.setTextColor(ACCENT);
         save.setOnClickListener(v -> saveMarkup());
@@ -189,6 +192,10 @@ public class MarkupActivity extends Activity {
         root.addView(actions);
 
         setContentView(root);
+        if (restoreDraft()) {
+            toast("Restored unsaved markup draft — Save markup to "
+                    + "keep it, Cancel to discard it.");
+        }
         updateStatus();
         if (!capture.optString("markup_file").trim().isEmpty()) {
             toast("Existing markup will be replaced; drawing starts from "
@@ -218,7 +225,104 @@ public class MarkupActivity extends Activity {
         return b;
     }
 
+    // ---------- draft autosave (1.0.0) ----------
+    // Shapes are serialised to filesDir/drafts/ after every change
+    // (updateStatus runs after each mutation), so rotation (already
+    // configChanges-handled), backgrounding and process death do not
+    // lose unsaved annotations. Save and explicit Cancel delete the
+    // draft; leaving with Back keeps it for next time.
+
+    private File draftFile() {
+        File dir = new File(getFilesDir(), "drafts");
+        dir.mkdirs();
+        return new File(dir, "markup-" + captureId + ".json");
+    }
+
+    private void saveDraft() {
+        try {
+            if (shapes.isEmpty()) {
+                deleteDraft();
+                return;
+            }
+            JSONArray array = new JSONArray();
+            for (Shape shape : shapes) {
+                JSONObject o = new JSONObject();
+                o.put("tool", shape.tool.name());
+                o.put("color", shape.color);
+                o.put("width", shape.width);
+                o.put("text", shape.text);
+                JSONArray points = new JSONArray();
+                for (PointF point : shape.points) {
+                    points.put(point.x);
+                    points.put(point.y);
+                }
+                o.put("points", points);
+                if (shape.measurement != null) {
+                    o.put("measurement", shape.measurement);
+                }
+                array.put(o);
+            }
+            JSONObject root = new JSONObject();
+            root.put("capture_id", captureId);
+            root.put("shapes", array);
+            ProjectStore.writeText(draftFile(), root.toString());
+        } catch (Exception ignored) {
+            // Draft is best-effort; drawing itself is unaffected.
+        }
+    }
+
+    private boolean restoreDraft() {
+        try {
+            JSONObject root = ProjectStore.readJsonObject(draftFile());
+            if (root == null
+                    || !captureId.equals(root.optString("capture_id"))) {
+                return false;
+            }
+            JSONArray array = root.optJSONArray("shapes");
+            if (array == null || array.length() == 0) return false;
+            for (int i = 0; i < array.length(); i++) {
+                JSONObject o = array.optJSONObject(i);
+                if (o == null) continue;
+                Shape shape = new Shape();
+                try {
+                    shape.tool = Tool.valueOf(o.optString("tool", "PEN"));
+                } catch (Exception e) {
+                    shape.tool = Tool.PEN;
+                }
+                shape.color = o.optInt("color", color);
+                shape.width = (float) o.optDouble("width", widthFraction);
+                shape.text = o.optString("text");
+                JSONArray points = o.optJSONArray("points");
+                if (points != null) {
+                    for (int j = 0; j + 1 < points.length(); j += 2) {
+                        shape.points.add(new PointF(
+                                (float) points.optDouble(j),
+                                (float) points.optDouble(j + 1)));
+                    }
+                }
+                shape.measurement = o.optJSONObject("measurement");
+                if (!shape.points.isEmpty()) shapes.add(shape);
+            }
+            if (!shapes.isEmpty() && drawView != null) {
+                drawView.invalidate();
+            }
+            return !shapes.isEmpty();
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private void deleteDraft() {
+        try {
+            draftFile().delete();
+            new File(draftFile().getParentFile(),
+                    draftFile().getName() + ".bak").delete();
+        } catch (Exception ignored) {
+        }
+    }
+
     private void updateStatus() {
+        saveDraft();
         String widthName = widthFraction < 0.005f ? "thin"
                 : widthFraction < 0.01f ? "medium" : "thick";
         status.setText("Tool: " + tool.name().toLowerCase(java.util.Locale.US)
@@ -373,6 +477,7 @@ public class MarkupActivity extends Activity {
                 JSONObject updated = ProjectStore.updateCapture(
                         this, projectId, captureId, patch);
                 ProjectStore.maybeAutoUpload(this, projectId, updated);
+                deleteDraft();
                 runOnUiThread(() -> {
                     toast("Markup saved as " + markupName
                             + " (original untouched).");

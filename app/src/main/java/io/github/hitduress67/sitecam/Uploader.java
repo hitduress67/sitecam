@@ -143,17 +143,22 @@ final class Uploader {
 
     private static void putS3(ServerSettings settings, String key, File file)
             throws IOException {
-        byte[] bytes = readAll(file);
-        String payloadHash = Native.sha256Hex(bytes);
+        // Streaming (1.0.0): SigV4 needs the payload hash before
+        // signing, so hash the file in chunks first, then stream the
+        // body — very large videos never sit in memory.
+        String payloadHash;
+        try {
+            payloadHash = ProjectStore.sha256File(file);
+        } catch (IOException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new IOException("Could not read " + file.getName()
+                    + " for upload: " + friendly(e));
+        }
         String path = "/" + encodeSegment(settings.bucket) + "/" + encodePath(key);
         HttpURLConnection conn = open(settings.endpoint + path, "PUT");
         signS3(settings, conn, "PUT", path, payloadHash);
-        conn.setRequestProperty("Content-Type", contentType(file.getName()));
-        conn.setFixedLengthStreamingMode(bytes.length);
-        conn.setDoOutput(true);
-        try (OutputStream out = conn.getOutputStream()) {
-            out.write(bytes);
-        }
+        streamFile(conn, file);
         expectSuccess(conn, "S3 PUT");
     }
 
@@ -212,22 +217,31 @@ final class Uploader {
         return "";
     }
 
+    /** User-readable reason for a network failure (1.0.0). */
     static String friendly(Exception e) {
+        if (e instanceof java.net.UnknownHostException) {
+            return "server name could not be resolved — check the "
+                    + "endpoint address and your connection";
+        }
+        if (e instanceof java.net.ConnectException) {
+            return "connection refused — is the server running and "
+                    + "the port right?";
+        }
+        if (e instanceof java.net.SocketTimeoutException) {
+            return "server did not answer in time — it will retry";
+        }
+        if (e instanceof javax.net.ssl.SSLException) {
+            return "TLS/certificate problem — check the endpoint is "
+                    + "https with a valid certificate";
+        }
+        if (e instanceof java.io.FileNotFoundException) {
+            return "file missing on this phone";
+        }
         String message = e.getMessage();
         if (message == null || message.isEmpty()) {
             message = e.getClass().getSimpleName();
         }
         return message;
-    }
-
-    private static byte[] readAll(File file) throws IOException {
-        try {
-            return ProjectStore.readBytes(file);
-        } catch (IOException e) {
-            throw e;
-        } catch (Exception e) {
-            throw new IOException(e.getMessage());
-        }
     }
 
     static String encodeSegment(String segment) {

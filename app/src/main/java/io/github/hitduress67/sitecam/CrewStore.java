@@ -46,8 +46,8 @@ final class CrewStore {
         try {
             File f = file(context);
             if (f.exists()) {
-                JSONObject root = new JSONObject(ProjectStore.readText(f));
-                if (root.optJSONArray("members") != null
+                JSONObject root = ProjectStore.readJsonObject(f);
+                if (root != null && root.optJSONArray("members") != null
                         && root.optJSONArray("members").length() > 0) {
                     return root;
                 }

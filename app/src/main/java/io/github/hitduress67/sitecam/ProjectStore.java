@@ -32,10 +32,86 @@ final class ProjectStore {
     }
 
     static JSONObject load(Context context, String id) {
+        // Corrupt/empty project.json (e.g. process death mid-write in
+        // older versions) falls back to the .bak copy kept by
+        // writeText; if both are unreadable the corrupt file is
+        // quarantined, never silently overwritten.
+        return readJsonObject(new File(projectDir(context, id), "project.json"));
+    }
+
+    /**
+     * Parse a JSON object file with backup recovery (1.0.0). Returns
+     * null when the file is absent, or when neither it nor its
+     * {@code .bak} sibling parses (the corrupt file is then renamed
+     * to {@code <name>.corrupt-<millis>} so the data is not lost).
+     * A successful backup read heals the main file.
+     */
+    static JSONObject readJsonObject(File f) {
+        String text = readJsonText(f);
+        if (text == null) return null;
         try {
-            return new JSONObject(readText(new File(projectDir(context, id), "project.json")));
+            return new JSONObject(text);
         } catch (Exception e) {
             return null;
+        }
+    }
+
+    /** JSONArray twin of {@link #readJsonObject(File)}; null if absent/corrupt. */
+    static JSONArray readJsonArray(File f) {
+        String text = readJsonText(f);
+        if (text == null) return null;
+        try {
+            return new JSONArray(text);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private static String readJsonText(File f) {
+        if (!f.exists()) return null;
+        String text = tryReadJson(f);
+        if (text != null) return text;
+        File bak = new File(f.getParentFile(), f.getName() + ".bak");
+        String bakText = bak.exists() ? tryReadJson(bak) : null;
+        if (bakText != null) {
+            try {
+                writeText(f, bakText); // heal the main file
+            } catch (Exception ignored) {
+            }
+            return bakText;
+        }
+        quarantine(f);
+        return null;
+    }
+
+    /** File text if it is non-empty and parses as JSON, else null. */
+    private static String tryReadJson(File f) {
+        try {
+            String text = readText(f);
+            if (text.trim().isEmpty()) return null;
+            String trimmed = text.trim();
+            if (trimmed.startsWith("{")) new JSONObject(trimmed);
+            else if (trimmed.startsWith("[")) new JSONArray(trimmed);
+            else return null;
+            return text;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /** Move a corrupt file aside instead of destroying it. */
+    static void quarantine(File f) {
+        try {
+            if (f.exists() && f.length() > 0) {
+                File aside = new File(f.getParentFile(), f.getName()
+                        + ".corrupt-" + System.currentTimeMillis());
+                if (!f.renameTo(aside)) {
+                    // Leave it in place rather than delete user data.
+                }
+            } else if (f.exists()) {
+                f.delete(); // empty file carries no data
+            }
+        } catch (Exception ignored) {
         }
     }
 
@@ -93,10 +169,68 @@ final class ProjectStore {
         }
     }
 
+    /**
+     * Atomic text write (1.0.0): write to a temp file in the same
+     * folder, fsync, keep the previous contents of a {@code .json}
+     * file as {@code .bak}, then rename over the target. Process
+     * death or power loss mid-write can no longer leave a truncated
+     * project.json/queue/crew file behind.
+     */
     static void writeText(File f, String text) throws Exception {
-        try (FileOutputStream out = new FileOutputStream(f)) {
+        File dir = f.getParentFile();
+        if (dir != null) dir.mkdirs();
+        File tmp = new File(dir, f.getName() + ".tmp-"
+                + System.identityHashCode(Thread.currentThread()) + "-"
+                + System.nanoTime());
+        try (FileOutputStream out = new FileOutputStream(tmp)) {
             out.write(text.getBytes(StandardCharsets.UTF_8));
+            out.flush();
+            try {
+                out.getFD().sync();
+            } catch (Exception ignored) {
+                // fsync unsupported on some filesystems; rename is
+                // still atomic.
+            }
         }
+        if (f.getName().endsWith(".json") && f.exists() && f.length() > 0
+                && tryReadJson(f) != null) {
+            File bak = new File(dir, f.getName() + ".bak");
+            try {
+                java.nio.file.Files.copy(f.toPath(), bak.toPath(),
+                        java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            } catch (Exception ignored) {
+                // Backup is best-effort; the atomic rename still runs.
+            }
+        }
+        if (!tmp.renameTo(f)) {
+            // Same-folder rename should not fail; fall back to a
+            // direct write rather than losing the update.
+            try (FileOutputStream out = new FileOutputStream(f)) {
+                out.write(text.getBytes(StandardCharsets.UTF_8));
+            } finally {
+                tmp.delete();
+            }
+        }
+    }
+
+    /**
+     * Streaming SHA-256 of a file (1.0.0) — large videos are hashed
+     * in 64 KiB chunks instead of being loaded into memory. Same
+     * lowercase hex the Rust core produces.
+     */
+    static String sha256File(File f) throws Exception {
+        java.security.MessageDigest digest =
+                java.security.MessageDigest.getInstance("SHA-256");
+        try (FileInputStream in = new FileInputStream(f)) {
+            byte[] chunk = new byte[65536];
+            int n;
+            while ((n = in.read(chunk)) > 0) digest.update(chunk, 0, n);
+        }
+        StringBuilder sb = new StringBuilder(64);
+        for (byte b : digest.digest()) {
+            sb.append(String.format(java.util.Locale.US, "%02x", b & 0xFF));
+        }
+        return sb.toString();
     }
 
     static byte[] readBytes(File f) throws Exception {

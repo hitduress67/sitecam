@@ -26,7 +26,7 @@ targeted) · **Equivalent** (different mechanism, same job) ·
 | Markup/annotation (pen, arrows/shapes, text, colours, undo) | Done 0.3.0 (pen, arrow, rectangle, circle, text, colours, stroke width, undo/redo, clear; `<name>_markup.jpg` copy) |
 | Voice notes + speech-to-text | Done 0.3.0 as Equivalent: voice notes recorded/played in-app; transcript via Android speech recogniser with offline recognition requested — availability and on-device processing depend on the device's recogniser service, no cloud AI from SiteCam |
 | Document scanning (crop/enhance) | Done 0.3.0 (rectangular corner crop, rotate, grayscale + contrast enhance; no perspective correction) |
-| On-device OCR of scanned docs | Not done: no licence-compatible on-device OCR engine is bundled (Android has no built-in OCR API without ML Kit). Equivalent for now: manual document-text field stored/shown/reported. Revisit if a suitable engine fits |
+| On-device OCR of scanned docs | Not equivalent at 1.0: no licence-compatible on-device OCR engine is bundled (Android has no built-in OCR API without ML Kit). Equivalent for now: manual document-text field stored/shown/reported. Revisit if a suitable engine fits |
 | Barcode/QR scanning | Done 0.3.0 as Equivalent: scan via an installed scanner app (ZXing intent) or manual entry, stored on the capture. ZXing core was not vendored — a bundled engine plus camera pipeline was judged too heavy/risky to ship untested; revisit later |
 | Measurement notes (manual dimensions on photo) | Done 0.3.0 (dimension lines in markup, manual value + unit, stored in metadata, shown in viewer/report; no photo-based estimation) |
 | Walkthrough sequences | Done 0.3.0 (named ordered sequences, reorder, slideshow player with auto-advance; not rendered to a video file) |
@@ -100,7 +100,10 @@ targeted) · **Equivalent** (different mechanism, same job) ·
 | Settings (stamp format, units, storage) | Done 0.6.0 (settings hub: stamp format, metric/imperial, camera choice/grid, links to server/branding/crew/data-storage) |
 | Onboarding (own-server setup) | Done 0.6.0 (first-run, skip-able, shown once, replayable from Settings) |
 | Help/about | Done 0.6.0 (in Settings) |
-| Accessibility pass, rotation/process-death hardening | Done 0.6.0 in part: 48dp targets, content descriptions, empty states, thumbnail LRU cache. Full rotation/process-death hardening and a real-device accessibility pass remain for 1.0 |
+| Accessibility pass | Done 0.6.0: 48dp targets, content descriptions, empty states, thumbnail LRU cache. A real-device accessibility pass is still outstanding (see 1.0 notes) |
+| Rotation / process-death restore | Done 1.0.0: rotation via configChanges on every activity; pending capture persisted before the camera opens and restored on recreation, with a recovery offer for a completed file stranded by process death (duplicate-guarded); open project restored from instance state; markup shapes autosaved as a draft after every change; unsaved invoice/estimate editor autosaved on pause with resume/discard offer; forms/checklists already save every change. Not yet device-verified |
+| Corrupt/empty data resilience | Done 1.0.0: all JSON writes atomic (temp file + fsync + rename) with the previous good copy kept as `.bak`; corrupt/empty project/crew/queue/template/draft JSON falls back to the backup and heals, or is quarantined as `.corrupt-<millis>` instead of being overwritten; core JSON entry points tested against empty/truncated/wrong-shape input |
+| Large-file streaming | Done 1.0.0: S3 uploads hash then stream the body in 64 KiB chunks (WebDAV/HTTPS already streamed); capture hashing streamed; downloads to file streamed. `project.json` sync still moves as bytes (small by design) |
 | Integrity verify (re-hash vs sidecars) | Done 0.5.0 (streaming re-hash vs capture-time hash, core statuses) — pulled forward from 0.6 |
 | App lock (biometric/PIN) | Done 0.6.0 (PIN salted/iterated hash encrypted under AndroidKeyStore; framework BiometricPrompt API 28+ when available, PIN fallback; re-lock timeout; privacy screen, not device encryption) |
 
@@ -125,12 +128,20 @@ targeted) · **Equivalent** (different mechanism, same job) ·
   favourites, duplicate detection, map equivalent, timeline,
   settings hub, onboarding, help/about, accessibility pass,
   app lock (PIN/biometric).
-- **1.0 Parity-complete** (next): real-device verification of
-  everything (camera, sync, FGS, notifications, biometrics),
-  rotation/process-death hardening, streaming S3 uploads for very
-  large files, screenshots from a real device, final polish.
-- Every row above must be Done or honestly Equivalent/
-  Not-equivalent at 1.0 — currently only the documented
-  equivalents/non-equivalents (OCR, barcode engine, integrations,
-  cloud AI, card payments, map tiles) remain, plus device
-  verification.
+- **1.0.0 "Site Ready"** (shipped 2026-12-20): rotation/
+  process-death hardening, atomic JSON writes with backup/
+  quarantine recovery, streaming S3 uploads and capture hashing,
+  markup/invoice drafts, permission-denial paths, friendlier
+  network errors, final docs. Verified by 50 Rust core tests, a
+  clean APK build and CI — **not yet verified on a real device**;
+  camera, GPS, sync against real WebDAV/S3 servers, background
+  uploads, notifications and biometric unlock still need that
+  pass, and screenshots wait for it too.
+- Every row above is Done, Equivalent or honestly Not-equivalent
+  at 1.0 (65 rows: 55 Done, 6 Done as Equivalent, 4 Not
+  equivalent). The non-equivalents are bundled OCR, the
+  third-party integrations marketplace, cloud AI and card
+  payments; the equivalents carry their own stated limits
+  (barcode via scanner app, map without bundled tiles, voice
+  transcription via the device recogniser, crew/share/client
+  updates via your server instead of accounts/cloud).

@@ -26,7 +26,8 @@ final class FormTemplates {
         try {
             File f = customFile(context);
             if (!f.exists()) return new JSONArray();
-            return new JSONArray(ProjectStore.readText(f));
+            JSONArray parsed = ProjectStore.readJsonArray(f);
+            return parsed == null ? new JSONArray() : parsed;
         } catch (Exception e) {
             return new JSONArray();
         }

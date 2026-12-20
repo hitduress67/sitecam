@@ -78,13 +78,32 @@ Codenames are assigned when a release is cut.
       (PIN + framework biometrics). (Integrity verify shipped
       early in 0.5.0.)
 
-## 1.0 — Parity-complete
-- Every FEATURES.md row Done or honestly Equivalent/Not-equivalent,
-  verified on a real device: camera, GPS, sync against real
-  WebDAV/S3 servers, background uploads, notifications, biometric
-  unlock, rotation/process-death hardening.
-- Stream large files on the S3 path instead of loading in memory.
-- Screenshots from a real device; final polish.
+## 1.0 — Site Ready ✓ done (1.0.0, 2026-12-20)
+- [x] Every FEATURES.md row Done or honestly
+      Equivalent/Not-equivalent (65 rows: 55 Done, 6 Equivalent,
+      4 Not equivalent).
+- [x] Rotation/process-death hardening (pending-capture
+      recovery, markup/invoice drafts), atomic JSON writes with
+      backup/quarantine, streaming S3 uploads and hashing,
+      permission-denial paths, final docs.
+- [ ] Real-device verification — still outstanding at 1.0 and
+      stated as such: camera, GPS, sync against real WebDAV/S3
+      servers, background uploads, notifications, biometric
+      unlock. Screenshots from a real device wait for this too.
+
+## Post-1.0 — candidates, in rough order
+- Real-device pass and fixes from it (the 1.0 release checklist
+  is the test plan); screenshots once it passes.
+- A long-lived release signing key and a documented upgrade
+  path, replacing the throwaway CI keystore.
+- Bundled barcode engine and/or OCR if a licence-compatible,
+  size-sane engine can be shipped and device-tested — the two
+  documented equivalents most worth closing.
+- Perspective correction for document scans; walkthrough export
+  to a video file; per-field sync merge if whole-project
+  last-write-wins ever bites in practice.
+- F-Droid / Play distribution only if it can be done without
+  compromising the own-server, no-tracker model.
 
 Explicitly not planned: accounts with us, subscriptions, a
 proprietary cloud, a third-party integration marketplace, cloud AI,

@@ -10,8 +10,8 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-pub const VERSION: &str = "0.6.0";
-pub const CODENAME: &str = "Find";
+pub const VERSION: &str = "1.0.0";
+pub const CODENAME: &str = "Site Ready";
 
 pub fn version_string() -> String {
     format!("SiteCam {VERSION} \"{CODENAME}\" (core)")
@@ -74,7 +74,9 @@ pub struct Project {
     pub cover_capture_id: String,
 }
 
-fn default_project_status() -> String { "active".to_string() }
+fn default_project_status() -> String {
+    "active".to_string()
+}
 
 impl Project {
     pub fn new(id: impl Into<String>, name: impl Into<String>, created_at: i64) -> Self {
@@ -137,19 +139,24 @@ impl Project {
             }
         }
         self.pairs.retain(|p| {
-            p.before_id != pair.before_id && p.after_id != pair.before_id
-                && p.before_id != pair.after_id && p.after_id != pair.after_id
+            p.before_id != pair.before_id
+                && p.after_id != pair.before_id
+                && p.before_id != pair.after_id
+                && p.after_id != pair.after_id
         });
         self.pairs.push(pair);
         Ok(())
     }
     pub fn pair_for(&self, capture_id: &str) -> Option<&BeforeAfterPair> {
-        self.pairs.iter().find(|p| p.before_id == capture_id || p.after_id == capture_id)
+        self.pairs
+            .iter()
+            .find(|p| p.before_id == capture_id || p.after_id == capture_id)
     }
     /// Latest captures tagged `before` / `after` (case-insensitive).
     pub fn tagged_before_after(&self) -> Option<(&Capture, &Capture)> {
         let latest = |tag: &str| {
-            self.captures_with_tag(tag).into_iter()
+            self.captures_with_tag(tag)
+                .into_iter()
                 .max_by(|a, b| a.taken_at.cmp(&b.taken_at).then_with(|| a.id.cmp(&b.id)))
         };
         match (latest("before"), latest("after")) {
@@ -161,7 +168,8 @@ impl Project {
     /// exist are skipped, duplicates after the first are dropped.
     pub fn sequence_captures<'a>(&'a self, seq: &Walkthrough) -> Vec<&'a Capture> {
         let mut seen = std::collections::HashSet::new();
-        seq.capture_ids.iter()
+        seq.capture_ids
+            .iter()
             .filter(|id| seen.insert((*id).clone()))
             .filter_map(|id| self.capture(id))
             .collect()
@@ -179,12 +187,17 @@ impl Project {
             for item in &mut form.items {
                 if item.photo_capture_id == id {
                     item.photo_capture_id.clear();
-                    if item.required_photo { item.done = false; item.done_at = None; }
+                    if item.required_photo {
+                        item.done = false;
+                        item.done_at = None;
+                    }
                 }
             }
         }
         self.comments.retain(|c| c.capture_id != id);
-        if self.cover_capture_id == id { self.cover_capture_id.clear(); }
+        if self.cover_capture_id == id {
+            self.cover_capture_id.clear();
+        }
         Some(removed)
     }
     /// Append an activity event, keeping the newest 500 so a busy
@@ -199,17 +212,26 @@ impl Project {
     /// Activity newest first (feed order).
     pub fn feed_newest_first(&self) -> Vec<&ActivityEvent> {
         let mut out: Vec<&ActivityEvent> = self.activity.iter().collect();
-        out.sort_by(|a, b| b.created_at.cmp(&a.created_at)
-            .then_with(|| b.id.cmp(&a.id)));
+        out.sort_by(|a, b| {
+            b.created_at
+                .cmp(&a.created_at)
+                .then_with(|| b.id.cmp(&a.id))
+        });
         out
     }
     /// Comments for one capture (empty id = project-level), oldest
     /// first, the order a thread reads in.
     pub fn comments_for<'a>(&'a self, capture_id: &str) -> Vec<&'a Comment> {
-        let mut out: Vec<&Comment> = self.comments.iter()
-            .filter(|c| c.capture_id == capture_id).collect();
-        out.sort_by(|a, b| a.created_at.cmp(&b.created_at)
-            .then_with(|| a.id.cmp(&b.id)));
+        let mut out: Vec<&Comment> = self
+            .comments
+            .iter()
+            .filter(|c| c.capture_id == capture_id)
+            .collect();
+        out.sort_by(|a, b| {
+            a.created_at
+                .cmp(&b.created_at)
+                .then_with(|| a.id.cmp(&b.id))
+        });
         out
     }
 }
@@ -280,7 +302,9 @@ pub struct Capture {
     pub favourite: bool,
 }
 
-fn default_kind() -> String { "photo".to_string() }
+fn default_kind() -> String {
+    "photo".to_string()
+}
 
 /// A before/after pair of capture ids.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -308,12 +332,16 @@ pub struct Walkthrough {
 impl Walkthrough {
     /// Move the item at `index` one step earlier; false at the ends.
     pub fn move_up(&mut self, index: usize) -> bool {
-        if index == 0 || index >= self.capture_ids.len() { return false; }
+        if index == 0 || index >= self.capture_ids.len() {
+            return false;
+        }
         self.capture_ids.swap(index, index - 1);
         true
     }
     pub fn move_down(&mut self, index: usize) -> bool {
-        if index + 1 >= self.capture_ids.len() { return false; }
+        if index + 1 >= self.capture_ids.len() {
+            return false;
+        }
         self.capture_ids.swap(index, index + 1);
         true
     }
@@ -346,16 +374,22 @@ pub struct Measurement {
 
 impl Measurement {
     pub fn is_valid(&self) -> bool {
-        self.value.is_finite() && self.value > 0.0
+        self.value.is_finite()
+            && self.value > 0.0
             && matches!(self.unit.as_str(), "mm" | "cm" | "m" | "in" | "ft")
-            && [self.x1, self.y1, self.x2, self.y2].iter()
+            && [self.x1, self.y1, self.x2, self.y2]
+                .iter()
                 .all(|v| v.is_finite() && (0.0..=1.0).contains(v))
     }
     /// e.g. `Wall length: 2.4 m` (trailing zeros trimmed).
     pub fn display(&self) -> String {
         let mut v = format!("{:.3}", self.value);
-        while v.contains('.') && v.ends_with('0') { v.pop(); }
-        if v.ends_with('.') { v.pop(); }
+        while v.contains('.') && v.ends_with('0') {
+            v.pop();
+        }
+        if v.ends_with('.') {
+            v.pop();
+        }
         if self.label.trim().is_empty() {
             format!("{v} {}", self.unit)
         } else {
@@ -368,35 +402,56 @@ impl Capture {
     /// File to show in the grid, viewer and report, in priority
     /// order: markup copy, document scan, stamped copy, original.
     pub fn display_file(&self) -> &str {
-        for f in [&self.markup_file, &self.scan_file, &self.stamped_file,
-                  &self.thumbnail_file] {
-            if !f.trim().is_empty() { return f; }
+        for f in [
+            &self.markup_file,
+            &self.scan_file,
+            &self.stamped_file,
+            &self.thumbnail_file,
+        ] {
+            if !f.trim().is_empty() {
+                return f;
+            }
         }
         &self.file_name
     }
     pub fn is_video(&self) -> bool {
-        self.kind == "video"
-            || self.file_name.to_ascii_lowercase().ends_with(".mp4")
+        self.kind == "video" || self.file_name.to_ascii_lowercase().ends_with(".mp4")
     }
     /// Record a code, ignoring blanks and exact duplicates.
     /// Returns true if it was added.
     pub fn add_code(&mut self, format: &str, value: &str, scanned_at: i64) -> bool {
         let value = value.trim();
-        if value.is_empty() { return false; }
-        let format = if format.trim().is_empty() { "manual" } else { format.trim() };
-        if self.codes.iter().any(|c| c.format == format && c.value == value) {
+        if value.is_empty() {
+            return false;
+        }
+        let format = if format.trim().is_empty() {
+            "manual"
+        } else {
+            format.trim()
+        };
+        if self
+            .codes
+            .iter()
+            .any(|c| c.format == format && c.value == value)
+        {
             return false;
         }
         self.codes.push(CodeScan {
-            format: format.to_string(), value: value.to_string(), scanned_at,
+            format: format.to_string(),
+            value: value.to_string(),
+            scanned_at,
         });
         true
     }
     /// Append dictated text to the transcript with single spacing.
     pub fn append_transcript(&mut self, text: &str) {
         let text = text.trim();
-        if text.is_empty() { return; }
-        if !self.transcript.trim().is_empty() { self.transcript.push(' '); }
+        if text.is_empty() {
+            return;
+        }
+        if !self.transcript.trim().is_empty() {
+            self.transcript.push(' ');
+        }
         self.transcript.push_str(text);
     }
 }
@@ -499,8 +554,18 @@ pub fn sigv4_authorization(
     amz_date: &str,
     date: &str,
 ) -> String {
-    sigv4_authorization_query(method, host, canonical_uri, "", region,
-        access_key, secret_key, payload_sha256_hex, amz_date, date)
+    sigv4_authorization_query(
+        method,
+        host,
+        canonical_uri,
+        "",
+        region,
+        access_key,
+        secret_key,
+        payload_sha256_hex,
+        amz_date,
+        date,
+    )
 }
 
 /// SigV4 with a canonical query string (already percent-encoded,
@@ -594,8 +659,12 @@ pub fn stamp_text(taken_at: i64, lat: Option<f64>, lon: Option<f64>) -> String {
 /// Stamp in a user-chosen format (0.6.0 settings): "datetime_gps"
 /// (default), "date_gps", "datetime", "date", "gps". Unknown values
 /// fall back to the default so a bad setting never loses the stamp.
-pub fn stamp_text_with_format(taken_at: i64, lat: Option<f64>, lon: Option<f64>,
-                              format: &str) -> String {
+pub fn stamp_text_with_format(
+    taken_at: i64,
+    lat: Option<f64>,
+    lon: Option<f64>,
+    format: &str,
+) -> String {
     let full = format_utc(taken_at);
     let date = &full[..10];
     match format {
@@ -633,7 +702,6 @@ fn escape_html(s: &str) -> String {
         .replace('"', "&quot;")
 }
 
-
 // ---------- 0.4.0: branding, report options, forms, money, invoices, sign-off ----------
 
 /// Company branding applied to HTML/PDF reports and invoices.
@@ -649,20 +717,23 @@ pub struct Branding {
     #[serde(default)]
     pub logo_data_uri: String,
 }
-fn default_header_colour() -> String { "#E08A3C".to_string() }
+fn default_header_colour() -> String {
+    "#E08A3C".to_string()
+}
 impl Default for Branding {
     fn default() -> Self {
-        Self { company_name: String::new(),
-               header_colour: default_header_colour(),
-               logo_data_uri: String::new() }
+        Self {
+            company_name: String::new(),
+            header_colour: default_header_colour(),
+            logo_data_uri: String::new(),
+        }
     }
 }
 impl Branding {
     /// Validated `#RRGGBB`, falling back to the SiteCam accent.
     pub fn colour(&self) -> &str {
         let c = self.header_colour.trim();
-        if c.len() == 7 && c.starts_with('#')
-            && c[1..].chars().all(|ch| ch.is_ascii_hexdigit()) {
+        if c.len() == 7 && c.starts_with('#') && c[1..].chars().all(|ch| ch.is_ascii_hexdigit()) {
             return c;
         }
         "#E08A3C"
@@ -701,16 +772,28 @@ pub struct ReportOptions {
     #[serde(default)]
     pub branding: Branding,
 }
-fn default_template() -> String { "standard".to_string() }
-fn default_true() -> bool { true }
+fn default_template() -> String {
+    "standard".to_string()
+}
+fn default_true() -> bool {
+    true
+}
 impl Default for ReportOptions {
     fn default() -> Self {
-        Self { template: default_template(), from_at: None, to_at: None,
-               tag: String::new(), include_checklist: true,
-               include_pairs: true, include_transcripts: true,
-               include_forms: true, include_signoff: true,
-               include_comments: true, include_activity: true,
-               branding: Branding::default() }
+        Self {
+            template: default_template(),
+            from_at: None,
+            to_at: None,
+            tag: String::new(),
+            include_checklist: true,
+            include_pairs: true,
+            include_transcripts: true,
+            include_forms: true,
+            include_signoff: true,
+            include_comments: true,
+            include_activity: true,
+            branding: Branding::default(),
+        }
     }
 }
 impl ReportOptions {
@@ -722,11 +805,18 @@ impl ReportOptions {
         }
     }
     pub fn capture_included(&self, c: &Capture) -> bool {
-        if let Some(from) = self.from_at { if c.taken_at < from { return false; } }
-        if let Some(to) = self.to_at { if c.taken_at > to { return false; } }
+        if let Some(from) = self.from_at {
+            if c.taken_at < from {
+                return false;
+            }
+        }
+        if let Some(to) = self.to_at {
+            if c.taken_at > to {
+                return false;
+            }
+        }
         let tag = self.tag.trim();
-        if !tag.is_empty()
-            && !c.tags.iter().any(|t| t.trim().eq_ignore_ascii_case(tag)) {
+        if !tag.is_empty() && !c.tags.iter().any(|t| t.trim().eq_ignore_ascii_case(tag)) {
             return false;
         }
         true
@@ -734,9 +824,12 @@ impl ReportOptions {
     /// Ids of captures passing the filter, in project order. The PDF
     /// renderer consumes exactly this list.
     pub fn included_capture_ids(&self, project: &Project) -> Vec<String> {
-        project.captures.iter()
+        project
+            .captures
+            .iter()
             .filter(|c| self.capture_included(c))
-            .map(|c| c.id.clone()).collect()
+            .map(|c| c.id.clone())
+            .collect()
     }
     fn filter_description(&self) -> String {
         let mut parts = Vec::new();
@@ -767,7 +860,9 @@ pub struct FormItemDef {
     #[serde(default)]
     pub required_photo: bool,
 }
-fn default_check() -> String { "check".to_string() }
+fn default_check() -> String {
+    "check".to_string()
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FormTemplate {
@@ -804,7 +899,10 @@ impl FormItemState {
     /// Why this item cannot be ticked yet, if anything blocks it.
     pub fn tick_blocker(&self) -> Option<String> {
         if self.required_photo && self.photo_capture_id.trim().is_empty() {
-            Some(format!("\"{}\" needs a photo before it can be ticked", self.label))
+            Some(format!(
+                "\"{}\" needs a photo before it can be ticked",
+                self.label
+            ))
         } else {
             None
         }
@@ -814,7 +912,9 @@ impl FormItemState {
     /// reported by form validation, not here).
     pub fn value_error(&self) -> Option<String> {
         let v = self.value.trim();
-        if v.is_empty() { return None; }
+        if v.is_empty() {
+            return None;
+        }
         match self.kind.as_str() {
             "number" => match v.parse::<f64>() {
                 Ok(n) if n.is_finite() => None,
@@ -828,8 +928,11 @@ impl FormItemState {
                 }
             }
             "date" => {
-                if valid_ymd(v) { None }
-                else { Some(format!("\"{}\" must be a date (YYYY-MM-DD)", self.label)) }
+                if valid_ymd(v) {
+                    None
+                } else {
+                    Some(format!("\"{}\" must be a date (YYYY-MM-DD)", self.label))
+                }
             }
             _ => None,
         }
@@ -837,7 +940,9 @@ impl FormItemState {
     /// Satisfied = ticked (with photo if required) or a valid
     /// non-empty field value.
     pub fn is_satisfied(&self) -> bool {
-        if self.value_error().is_some() { return false; }
+        if self.value_error().is_some() {
+            return false;
+        }
         if self.kind == "check" {
             self.done && self.tick_blocker().is_none()
         } else {
@@ -850,15 +955,34 @@ impl FormItemState {
 /// Strict `YYYY-MM-DD` with a real calendar day (leap years included).
 pub fn valid_ymd(s: &str) -> bool {
     let parts: Vec<&str> = s.trim().split('-').collect();
-    if parts.len() != 3 { return false; }
-    let (Ok(y), Ok(m), Ok(d)) = (parts[0].parse::<i64>(),
-        parts[1].parse::<u32>(), parts[2].parse::<u32>()) else {
+    if parts.len() != 3 {
+        return false;
+    }
+    let (Ok(y), Ok(m), Ok(d)) = (
+        parts[0].parse::<i64>(),
+        parts[1].parse::<u32>(),
+        parts[2].parse::<u32>(),
+    ) else {
         return false;
     };
-    if parts[0].len() != 4 || !(1..=12).contains(&m) || d == 0 { return false; }
+    if parts[0].len() != 4 || !(1..=12).contains(&m) || d == 0 {
+        return false;
+    }
     let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
-    let days = [31, if leap { 29 } else { 28 }, 31, 30, 31, 30,
-                31, 31, 30, 31, 30, 31][(m - 1) as usize];
+    let days = [
+        31,
+        if leap { 29 } else { 28 },
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ][(m - 1) as usize];
     d <= days
 }
 
@@ -881,39 +1005,54 @@ pub struct FormInstance {
 }
 
 impl FormInstance {
-    pub fn from_template(id: impl Into<String>, template: &FormTemplate,
-                         created_at: i64) -> Self {
+    pub fn from_template(id: impl Into<String>, template: &FormTemplate, created_at: i64) -> Self {
         Self {
             id: id.into(),
             name: template.name.clone(),
             template_name: template.name.clone(),
             created_at,
-            items: template.items.iter().map(|d| FormItemState {
-                id: d.id.clone(), label: d.label.clone(),
-                kind: d.kind.clone(), required: d.required,
-                required_photo: d.required_photo, done: false,
-                done_at: None, value: String::new(),
-                photo_capture_id: String::new(),
-            }).collect(),
+            items: template
+                .items
+                .iter()
+                .map(|d| FormItemState {
+                    id: d.id.clone(),
+                    label: d.label.clone(),
+                    kind: d.kind.clone(),
+                    required: d.required,
+                    required_photo: d.required_photo,
+                    done: false,
+                    done_at: None,
+                    value: String::new(),
+                    photo_capture_id: String::new(),
+                })
+                .collect(),
             author_id: String::new(),
             author_name: String::new(),
         }
     }
     /// As a reusable template (custom save-as-template).
-    pub fn to_template(&self, id: impl Into<String>,
-                       name: impl Into<String>) -> FormTemplate {
+    pub fn to_template(&self, id: impl Into<String>, name: impl Into<String>) -> FormTemplate {
         FormTemplate {
-            id: id.into(), name: name.into(),
-            items: self.items.iter().map(|i| FormItemDef {
-                id: i.id.clone(), label: i.label.clone(),
-                kind: i.kind.clone(), required: i.required,
-                required_photo: i.required_photo,
-            }).collect(),
+            id: id.into(),
+            name: name.into(),
+            items: self
+                .items
+                .iter()
+                .map(|i| FormItemDef {
+                    id: i.id.clone(),
+                    label: i.label.clone(),
+                    kind: i.kind.clone(),
+                    required: i.required,
+                    required_photo: i.required_photo,
+                })
+                .collect(),
         }
     }
     /// Whole-percent completion over all items (0 for an empty form).
     pub fn completion_percent(&self) -> u32 {
-        if self.items.is_empty() { return 0; }
+        if self.items.is_empty() {
+            return 0;
+        }
         let done = self.items.iter().filter(|i| i.is_satisfied()).count();
         ((done * 100) / self.items.len()) as u32
     }
@@ -922,7 +1061,9 @@ impl FormInstance {
     pub fn validation_errors(&self) -> Vec<String> {
         let mut errors = Vec::new();
         for item in &self.items {
-            if let Some(e) = item.value_error() { errors.push(e); }
+            if let Some(e) = item.value_error() {
+                errors.push(e);
+            }
             if item.required && !item.is_satisfied() {
                 if let Some(blocker) = item.tick_blocker() {
                     errors.push(blocker);
@@ -930,8 +1071,7 @@ impl FormInstance {
                     errors.push(format!("\"{}\" is not ticked", item.label));
                 } else if item.value.trim().is_empty() {
                     errors.push(format!("\"{}\" is required", item.label));
-                } else if item.required_photo
-                    && item.photo_capture_id.trim().is_empty() {
+                } else if item.required_photo && item.photo_capture_id.trim().is_empty() {
                     errors.push(format!("\"{}\" needs a photo", item.label));
                 }
             }
@@ -939,39 +1079,61 @@ impl FormInstance {
         errors
     }
     pub fn is_complete(&self) -> bool {
-        !self.items.is_empty() && self.validation_errors().is_empty()
-            && self.items.iter().filter(|i| i.required)
+        !self.items.is_empty()
+            && self.validation_errors().is_empty()
+            && self
+                .items
+                .iter()
+                .filter(|i| i.required)
                 .all(|i| i.is_satisfied())
     }
 }
 
-fn def(id: &str, label: &str, kind: &str, required: bool,
-       required_photo: bool) -> FormItemDef {
-    FormItemDef { id: id.into(), label: label.into(), kind: kind.into(),
-                  required, required_photo }
+fn def(id: &str, label: &str, kind: &str, required: bool, required_photo: bool) -> FormItemDef {
+    FormItemDef {
+        id: id.into(),
+        label: label.into(),
+        kind: kind.into(),
+        required,
+        required_photo,
+    }
 }
 
 /// Built-in form templates. Original wording, generic trade stages.
 pub fn builtin_form_templates() -> Vec<FormTemplate> {
     vec![
-        FormTemplate { id: "builtin-first-fix".into(), name: "First fix".into(),
+        FormTemplate {
+            id: "builtin-first-fix".into(),
+            name: "First fix".into(),
             items: vec![
                 def("ff1", "Services routed and clipped", "check", true, true),
                 def("ff2", "Back boxes / noggins fitted", "check", true, false),
-                def("ff3", "Pressure / continuity test passed", "yesno", true, false),
+                def(
+                    "ff3",
+                    "Pressure / continuity test passed",
+                    "yesno",
+                    true,
+                    false,
+                ),
                 def("ff4", "Test reading", "number", false, false),
                 def("ff5", "Notes for second fix", "text", false, false),
                 def("ff6", "First fix complete date", "date", true, false),
-            ]},
-        FormTemplate { id: "builtin-second-fix".into(), name: "Second fix".into(),
+            ],
+        },
+        FormTemplate {
+            id: "builtin-second-fix".into(),
+            name: "Second fix".into(),
             items: vec![
                 def("sf1", "Fittings installed and level", "check", true, true),
                 def("sf2", "Sealant / making good done", "check", true, false),
                 def("sf3", "Everything tested working", "yesno", true, false),
                 def("sf4", "Customer shown how it works", "check", false, false),
                 def("sf5", "Completion date", "date", true, false),
-            ]},
-        FormTemplate { id: "builtin-snagging".into(), name: "Snagging".into(),
+            ],
+        },
+        FormTemplate {
+            id: "builtin-snagging".into(),
+            name: "Snagging".into(),
             items: vec![
                 def("sn1", "Snag photographed", "check", true, true),
                 def("sn2", "Snag description", "text", true, false),
@@ -979,7 +1141,8 @@ pub fn builtin_form_templates() -> Vec<FormTemplate> {
                 def("sn4", "Rectified", "yesno", true, false),
                 def("sn5", "Rectified photo attached", "check", false, true),
                 def("sn6", "Sign-off date", "date", false, false),
-            ]},
+            ],
+        },
     ]
 }
 
@@ -990,27 +1153,49 @@ pub fn parse_template_lines(name: &str, text: &str) -> Result<FormTemplate, Stri
     let mut items = Vec::new();
     for (n, line) in text.lines().enumerate() {
         let line = line.trim();
-        if line.is_empty() { continue; }
+        if line.is_empty() {
+            continue;
+        }
         let parts: Vec<&str> = line.split('|').map(|p| p.trim()).collect();
         let label = parts[0];
         if label.is_empty() {
             return Err(format!("line {}: missing label", n + 1));
         }
-        let kind = parts.get(1).copied().unwrap_or("check").to_ascii_lowercase();
-        if !matches!(kind.as_str(), "check" | "text" | "number" | "yesno" | "date") {
+        let kind = parts
+            .get(1)
+            .copied()
+            .unwrap_or("check")
+            .to_ascii_lowercase();
+        if !matches!(
+            kind.as_str(),
+            "check" | "text" | "number" | "yesno" | "date"
+        ) {
             return Err(format!("line {}: unknown type \"{kind}\"", n + 1));
         }
-        let flags = parts.get(2..).map(|f| f.join(" ")).unwrap_or_default().to_ascii_lowercase();
+        let flags = parts
+            .get(2..)
+            .map(|f| f.join(" "))
+            .unwrap_or_default()
+            .to_ascii_lowercase();
         items.push(FormItemDef {
             id: format!("item-{}", items.len() + 1),
-            label: label.to_string(), kind,
+            label: label.to_string(),
+            kind,
             required: flags.contains("required"),
             required_photo: flags.contains("photo"),
         });
     }
-    if items.is_empty() { return Err("add at least one item line".into()); }
-    if name.trim().is_empty() { return Err("give the template a name".into()); }
-    Ok(FormTemplate { id: String::new(), name: name.trim().to_string(), items })
+    if items.is_empty() {
+        return Err("add at least one item line".into());
+    }
+    if name.trim().is_empty() {
+        return Err("give the template a name".into());
+    }
+    Ok(FormTemplate {
+        id: String::new(),
+        name: name.trim().to_string(),
+        items,
+    })
 }
 
 // ----- money: integer minor units only, never floats -----
@@ -1018,7 +1203,9 @@ pub fn parse_template_lines(name: &str, text: &str) -> Result<FormTemplate, Stri
 /// Parse a money amount like `12`, `12.3`, `12.34`, `£1,234.56` into
 /// minor units (pence/cents). Rejects >2 decimal places and junk.
 pub fn parse_money_minor(s: &str) -> Option<i64> {
-    let cleaned: String = s.trim().chars()
+    let cleaned: String = s
+        .trim()
+        .chars()
         .filter(|c| !matches!(c, '£' | '$' | '€' | ',' | ' '))
         .collect();
     parse_decimal_scaled(&cleaned, 2)
@@ -1035,7 +1222,9 @@ pub fn parse_percent_bps(s: &str) -> Option<i64> {
 }
 
 fn parse_decimal_scaled(s: &str, scale_dp: u32) -> Option<i64> {
-    if s.is_empty() { return None; }
+    if s.is_empty() {
+        return None;
+    }
     let (sign, body) = match s.strip_prefix('-') {
         Some(rest) => (-1i64, rest),
         None => (1i64, s.strip_prefix('+').unwrap_or(s)),
@@ -1044,15 +1233,32 @@ fn parse_decimal_scaled(s: &str, scale_dp: u32) -> Option<i64> {
         Some((w, f)) => (w, f),
         None => (body, ""),
     };
-    if whole.is_empty() && frac.is_empty() { return None; }
-    if !whole.chars().all(|c| c.is_ascii_digit())
-        || !frac.chars().all(|c| c.is_ascii_digit()) { return None; }
-    if frac.len() > scale_dp as usize { return None; }
+    if whole.is_empty() && frac.is_empty() {
+        return None;
+    }
+    if !whole.chars().all(|c| c.is_ascii_digit()) || !frac.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    if frac.len() > scale_dp as usize {
+        return None;
+    }
     let scale = 10i64.pow(scale_dp);
-    let whole_val: i64 = if whole.is_empty() { 0 } else { whole.parse().ok()? };
-    let mut frac_val: i64 = if frac.is_empty() { 0 } else { frac.parse().ok()? };
-    for _ in frac.len()..scale_dp as usize { frac_val *= 10; }
-    whole_val.checked_mul(scale)?.checked_add(frac_val)
+    let whole_val: i64 = if whole.is_empty() {
+        0
+    } else {
+        whole.parse().ok()?
+    };
+    let mut frac_val: i64 = if frac.is_empty() {
+        0
+    } else {
+        frac.parse().ok()?
+    };
+    for _ in frac.len()..scale_dp as usize {
+        frac_val *= 10;
+    }
+    whole_val
+        .checked_mul(scale)?
+        .checked_add(frac_val)
         .map(|v| sign * v)
 }
 
@@ -1063,7 +1269,9 @@ pub fn format_money(minor: i64, currency: &str) -> String {
     let whole = (abs / 100).to_string();
     let mut grouped = String::new();
     for (i, ch) in whole.chars().enumerate() {
-        if i > 0 && (whole.len() - i) % 3 == 0 { grouped.push(','); }
+        if i > 0 && (whole.len() - i) % 3 == 0 {
+            grouped.push(',');
+        }
         grouped.push(ch);
     }
     format!("{sign}{currency}{grouped}.{:02}", abs % 100)
@@ -1158,14 +1366,26 @@ pub struct Invoice {
     #[serde(default)]
     pub author_name: String,
 }
-fn default_invoice_kind() -> String { "invoice".to_string() }
-fn default_draft() -> String { "draft".to_string() }
-fn default_currency() -> String { "£".to_string() }
+fn default_invoice_kind() -> String {
+    "invoice".to_string()
+}
+fn default_draft() -> String {
+    "draft".to_string()
+}
+fn default_currency() -> String {
+    "£".to_string()
+}
 
 impl Invoice {
-    pub fn is_estimate(&self) -> bool { self.kind == "estimate" }
+    pub fn is_estimate(&self) -> bool {
+        self.kind == "estimate"
+    }
     pub fn title(&self) -> &'static str {
-        if self.is_estimate() { "Estimate" } else { "Invoice" }
+        if self.is_estimate() {
+            "Estimate"
+        } else {
+            "Invoice"
+        }
     }
     /// Subtotal, then discount (clamped to 0..=subtotal when the
     /// subtotal is positive), then tax on the discounted amount,
@@ -1178,11 +1398,12 @@ impl Invoice {
             0
         };
         let taxable = subtotal - discount;
-        let tax = round_half_up_div(
-            taxable as i128 * self.tax_rate_bps.max(0) as i128, 10_000);
+        let tax = round_half_up_div(taxable as i128 * self.tax_rate_bps.max(0) as i128, 10_000);
         InvoiceTotals {
-            subtotal_minor: subtotal, discount_minor: discount,
-            tax_minor: tax, total_minor: taxable + tax,
+            subtotal_minor: subtotal,
+            discount_minor: discount,
+            tax_minor: tax,
+            total_minor: taxable + tax,
         }
     }
     pub fn validation_errors(&self) -> Vec<String> {
@@ -1235,112 +1456,157 @@ pub struct Signoff {
 fn branding_header_html(branding: &Branding, title: &str) -> String {
     let mut out = format!(
         "<header style=\"border-bottom:4px solid {};padding-bottom:.75rem;margin-bottom:1rem\">",
-        branding.colour());
+        branding.colour()
+    );
     if branding.logo_data_uri.starts_with("data:image/") {
         out.push_str(&format!(
             "<img src=\"{}\" alt=\"\" style=\"max-height:4rem;max-width:12rem;display:block;margin-bottom:.5rem\">",
             escape_html(&branding.logo_data_uri)));
     }
     if !branding.company_name.trim().is_empty() {
-        out.push_str(&format!("<div style=\"font-size:1.25rem;font-weight:700\">{}</div>",
-            escape_html(branding.company_name.trim())));
+        out.push_str(&format!(
+            "<div style=\"font-size:1.25rem;font-weight:700\">{}</div>",
+            escape_html(branding.company_name.trim())
+        ));
     }
-    out.push_str(&format!("<h1 style=\"margin:.25rem 0\">{}</h1></header>",
-        escape_html(title)));
+    out.push_str(&format!(
+        "<h1 style=\"margin:.25rem 0\">{}</h1></header>",
+        escape_html(title)
+    ));
     out
 }
 
 /// Self-contained HTML for one estimate/invoice, branded, with the
 /// attached signature (referenced by file name, like capture images)
 /// when the project has the matching sign-off.
-pub fn invoice_html(project: &Project, invoice: &Invoice,
-                    branding: &Branding) -> String {
+pub fn invoice_html(project: &Project, invoice: &Invoice, branding: &Branding) -> String {
     let totals = invoice.totals();
-    let cur = if invoice.currency.trim().is_empty() { "£" }
-              else { invoice.currency.trim() };
+    let cur = if invoice.currency.trim().is_empty() {
+        "£"
+    } else {
+        invoice.currency.trim()
+    };
     let mut out = String::new();
     out.push_str("<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">");
     out.push_str("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">");
-    out.push_str(&format!("<title>{} {} — {}</title>",
-        invoice.title(), escape_html(&invoice.number),
-        escape_html(&project.name)));
+    out.push_str(&format!(
+        "<title>{} {} — {}</title>",
+        invoice.title(),
+        escape_html(&invoice.number),
+        escape_html(&project.name)
+    ));
     out.push_str(
         "<style>body{font-family:system-ui,sans-serif;margin:2rem auto;max-width:50rem;\
          padding:0 1rem;background:#111;color:#eee}table{width:100%;border-collapse:collapse}\
          th,td{border-bottom:1px solid #333;padding:.5rem;text-align:left}\
          td.n,th.n{text-align:right;font-variant-numeric:tabular-nums}\
          .meta{color:#aaa}.total{font-size:1.2rem;font-weight:700}\
-         .sig{max-width:16rem;background:#fff;border-radius:.25rem}</style></head><body>");
-    out.push_str(&branding_header_html(branding,
-        &format!("{} {}", invoice.title(), invoice.number)));
-    out.push_str(&format!("<p class=\"meta\">Project: {} · Status: {}</p>",
-        escape_html(&project.name), escape_html(&invoice.status)));
+         .sig{max-width:16rem;background:#fff;border-radius:.25rem}</style></head><body>",
+    );
+    out.push_str(&branding_header_html(
+        branding,
+        &format!("{} {}", invoice.title(), invoice.number),
+    ));
+    out.push_str(&format!(
+        "<p class=\"meta\">Project: {} · Status: {}</p>",
+        escape_html(&project.name),
+        escape_html(&invoice.status)
+    ));
     if !invoice.client.trim().is_empty() {
         out.push_str(&format!("<p>Client: {}</p>", escape_html(&invoice.client)));
     }
     if !project.address.trim().is_empty() {
-        out.push_str(&format!("<p class=\"meta\">{}</p>",
-            escape_html(&project.address)));
+        out.push_str(&format!(
+            "<p class=\"meta\">{}</p>",
+            escape_html(&project.address)
+        ));
     }
-    out.push_str(&format!("<p class=\"meta\">Issued: {}{}</p>",
+    out.push_str(&format!(
+        "<p class=\"meta\">Issued: {}{}</p>",
         escape_html(&invoice.issue_date),
-        if invoice.due_date.trim().is_empty() { String::new() }
-        else { format!(" · Due: {}", escape_html(&invoice.due_date)) }));
-    out.push_str("<table><tr><th>Description</th><th class=\"n\">Qty</th>\
-                  <th class=\"n\">Unit price</th><th class=\"n\">Amount</th></tr>");
+        if invoice.due_date.trim().is_empty() {
+            String::new()
+        } else {
+            format!(" · Due: {}", escape_html(&invoice.due_date))
+        }
+    ));
+    out.push_str(
+        "<table><tr><th>Description</th><th class=\"n\">Qty</th>\
+                  <th class=\"n\">Unit price</th><th class=\"n\">Amount</th></tr>",
+    );
     for item in &invoice.items {
         out.push_str(&format!(
             "<tr><td>{}</td><td class=\"n\">{}</td><td class=\"n\">{}</td>\
              <td class=\"n\">{}</td></tr>",
-            escape_html(&item.description), format_qty(item.qty_milli),
+            escape_html(&item.description),
+            format_qty(item.qty_milli),
             format_money(item.unit_price_minor, cur),
-            format_money(item.total_minor(), cur)));
+            format_money(item.total_minor(), cur)
+        ));
     }
     out.push_str(&format!(
         "<tr><td colspan=\"3\" class=\"n\">Subtotal</td><td class=\"n\">{}</td></tr>",
-        format_money(totals.subtotal_minor, cur)));
+        format_money(totals.subtotal_minor, cur)
+    ));
     if totals.discount_minor != 0 {
         out.push_str(&format!(
             "<tr><td colspan=\"3\" class=\"n\">Discount</td><td class=\"n\">-{}</td></tr>",
-            format_money(totals.discount_minor, cur)));
+            format_money(totals.discount_minor, cur)
+        ));
     }
     if invoice.tax_rate_bps != 0 {
         out.push_str(&format!(
             "<tr><td colspan=\"3\" class=\"n\">Tax/VAT ({}%)</td><td class=\"n\">{}</td></tr>",
             format_qty(invoice.tax_rate_bps * 10),
-            format_money(totals.tax_minor, cur)));
+            format_money(totals.tax_minor, cur)
+        ));
     }
     out.push_str(&format!(
         "<tr><td colspan=\"3\" class=\"n total\">Total</td>\
          <td class=\"n total\">{}</td></tr></table>",
-        format_money(totals.total_minor, cur)));
+        format_money(totals.total_minor, cur)
+    ));
     if !invoice.notes.trim().is_empty() {
         out.push_str(&format!("<p>{}</p>", escape_html(&invoice.notes)));
     }
     if !invoice.bank_details.trim().is_empty() {
-        out.push_str(&format!("<h2>Payment details</h2><p>{}</p>",
-            escape_html(&invoice.bank_details).replace('\n', "<br>")));
+        out.push_str(&format!(
+            "<h2>Payment details</h2><p>{}</p>",
+            escape_html(&invoice.bank_details).replace('\n', "<br>")
+        ));
     }
-    if let Some(signoff) = project.signoffs.iter()
-        .find(|s| !invoice.signoff_id.is_empty() && s.id == invoice.signoff_id) {
+    if let Some(signoff) = project
+        .signoffs
+        .iter()
+        .find(|s| !invoice.signoff_id.is_empty() && s.id == invoice.signoff_id)
+    {
         out.push_str(&signoff_html(signoff));
     }
-    out.push_str(&format!("<p class=\"meta\">Generated by {}</p></body></html>\n",
-        escape_html(&version_string())));
+    out.push_str(&format!(
+        "<p class=\"meta\">Generated by {}</p></body></html>\n",
+        escape_html(&version_string())
+    ));
     out
 }
 
 fn signoff_html(signoff: &Signoff) -> String {
     let mut out = String::from("<h2>Sign-off</h2>");
     if !signoff.signature_file.trim().is_empty() {
-        out.push_str(&format!("<img class=\"sig\" src=\"{}\" alt=\"Signature\">",
-            escape_html(&signoff.signature_file)));
+        out.push_str(&format!(
+            "<img class=\"sig\" src=\"{}\" alt=\"Signature\">",
+            escape_html(&signoff.signature_file)
+        ));
     }
-    out.push_str(&format!("<p>Signed by {} · {} UTC{}</p>",
+    out.push_str(&format!(
+        "<p>Signed by {} · {} UTC{}</p>",
         escape_html(&signoff.name),
         &format_utc(signoff.signed_at)[..10],
-        if signoff.context.trim().is_empty() { String::new() }
-        else { format!(" · {}", escape_html(&signoff.context)) }));
+        if signoff.context.trim().is_empty() {
+            String::new()
+        } else {
+            format!(" · {}", escape_html(&signoff.context))
+        }
+    ));
     out
 }
 
@@ -1358,14 +1624,20 @@ pub fn report_html(project: &Project) -> String {
 /// apply in every template.
 pub fn report_html_with_options(project: &Project, options: &ReportOptions) -> String {
     let template = options.template_name();
-    let included: Vec<&Capture> = project.captures.iter()
-        .filter(|c| options.capture_included(c)).collect();
+    let included: Vec<&Capture> = project
+        .captures
+        .iter()
+        .filter(|c| options.capture_included(c))
+        .collect();
     let included_ids: std::collections::HashSet<&str> =
         included.iter().map(|c| c.id.as_str()).collect();
     let mut out = String::new();
     out.push_str("<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">");
     out.push_str("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">");
-    out.push_str(&format!("<title>{} — SiteCam report</title>", escape_html(&project.name)));
+    out.push_str(&format!(
+        "<title>{} — SiteCam report</title>",
+        escape_html(&project.name)
+    ));
     out.push_str(&format!(
         "<style>body{{font-family:system-ui,sans-serif;margin:2rem auto;max-width:56rem;\
          padding:0 1rem;background:#111;color:#eee}}h1{{margin-bottom:.25rem}}\
@@ -1414,24 +1686,35 @@ pub fn report_html_with_options(project: &Project, options: &ReportOptions) -> S
 
     if options.include_forms {
         for form in &project.forms {
-            out.push_str(&format!("<h2>Form: {} ({}% complete)</h2>",
-                escape_html(&form.name), form.completion_percent()));
+            out.push_str(&format!(
+                "<h2>Form: {} ({}% complete)</h2>",
+                escape_html(&form.name),
+                form.completion_percent()
+            ));
             out.push_str(&format!(
                 "<div class=\"bar\"><div style=\"width:{}%\"></div></div><ul>",
-                form.completion_percent()));
+                form.completion_percent()
+            ));
             for item in &form.items {
-                let mark = if item.is_satisfied() { "&#9746;" } else { "&#9744;" };
+                let mark = if item.is_satisfied() {
+                    "&#9746;"
+                } else {
+                    "&#9744;"
+                };
                 let mut line = format!("<li>{mark} {}", escape_html(&item.label));
                 if item.kind != "check" && !item.value.trim().is_empty() {
                     line.push_str(&format!(": {}", escape_html(item.value.trim())));
                 }
-                if item.required { line.push_str(" (required)"); }
+                if item.required {
+                    line.push_str(" (required)");
+                }
                 if !item.photo_capture_id.trim().is_empty() {
                     if let Some(cap) = project.capture(&item.photo_capture_id) {
                         line.push_str(&format!(
                             "<br><img src=\"{}\" alt=\"{}\" style=\"max-width:16rem\">",
                             escape_html(cap.display_file()),
-                            escape_html(cap.display_file())));
+                            escape_html(cap.display_file())
+                        ));
                     }
                 } else if item.required_photo {
                     line.push_str(" — photo required, none attached");
@@ -1447,12 +1730,14 @@ pub fn report_html_with_options(project: &Project, options: &ReportOptions) -> S
         let mut pair_html = String::new();
         for pair in &project.pairs {
             if !included_ids.contains(pair.before_id.as_str())
-                || !included_ids.contains(pair.after_id.as_str()) {
+                || !included_ids.contains(pair.after_id.as_str())
+            {
                 continue;
             }
-            if let (Some(b), Some(a)) =
-                (project.capture(&pair.before_id), project.capture(&pair.after_id))
-            {
+            if let (Some(b), Some(a)) = (
+                project.capture(&pair.before_id),
+                project.capture(&pair.after_id),
+            ) {
                 if !pair.label.trim().is_empty() {
                     pair_html.push_str(&format!("<h3>{}</h3>", escape_html(&pair.label)));
                 }
@@ -1474,16 +1759,29 @@ pub fn report_html_with_options(project: &Project, options: &ReportOptions) -> S
 
     if template == "detailed" {
         for seq in &project.sequences {
-            let caps: Vec<&Capture> = project.sequence_captures(seq).into_iter()
-                .filter(|c| included_ids.contains(c.id.as_str())).collect();
-            if caps.is_empty() { continue; }
-            out.push_str(&format!("<h2>Walkthrough: {}</h2><ol>", escape_html(&seq.name)));
+            let caps: Vec<&Capture> = project
+                .sequence_captures(seq)
+                .into_iter()
+                .filter(|c| included_ids.contains(c.id.as_str()))
+                .collect();
+            if caps.is_empty() {
+                continue;
+            }
+            out.push_str(&format!(
+                "<h2>Walkthrough: {}</h2><ol>",
+                escape_html(&seq.name)
+            ));
             for c in caps {
                 out.push_str(&format!(
-                    "<li>{} — {}{}</li>", escape_html(c.display_file()),
+                    "<li>{} — {}{}</li>",
+                    escape_html(c.display_file()),
                     escape_html(&stamp_text(c.taken_at, c.latitude, c.longitude)),
-                    if c.note.is_empty() { String::new() }
-                    else { format!(" · {}", escape_html(&c.note)) }));
+                    if c.note.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" · {}", escape_html(&c.note))
+                    }
+                ));
             }
             out.push_str("</ol>");
         }
@@ -1514,12 +1812,17 @@ pub fn report_html_with_options(project: &Project, options: &ReportOptions) -> S
             ));
         }
         if template != "client" && c.display_file() != c.file_name {
-            let what = if !c.markup_file.trim().is_empty() { "Markup copy" }
-                else if !c.scan_file.trim().is_empty() { "Document scan" }
-                else { "Stamped copy" };
+            let what = if !c.markup_file.trim().is_empty() {
+                "Markup copy"
+            } else if !c.scan_file.trim().is_empty() {
+                "Document scan"
+            } else {
+                "Stamped copy"
+            };
             out.push_str(&format!(
                 "<p class=\"meta\">{} shown; original {}</p>",
-                what, escape_html(&c.file_name)
+                what,
+                escape_html(&c.file_name)
             ));
         }
         out.push_str(&format!(
@@ -1530,8 +1833,10 @@ pub fn report_html_with_options(project: &Project, options: &ReportOptions) -> S
             out.push_str(&format!("<p>{}</p>", escape_html(&c.note)));
         }
         if !c.author_name.trim().is_empty() {
-            out.push_str(&format!("<p class=\"meta\">By {}</p>",
-                escape_html(c.author_name.trim())));
+            out.push_str(&format!(
+                "<p class=\"meta\">By {}</p>",
+                escape_html(c.author_name.trim())
+            ));
         }
         if options.include_comments {
             for comment in project.comments_for(&c.id) {
@@ -1539,8 +1844,13 @@ pub fn report_html_with_options(project: &Project, options: &ReportOptions) -> S
                     "<p class=\"meta\">💬 {} · {} UTC{}</p><p>{}</p>",
                     escape_html(&comment.author_name),
                     format_utc(comment.created_at),
-                    if comment.edited_at > 0 { " (edited)" } else { "" },
-                    escape_html(&comment.body)));
+                    if comment.edited_at > 0 {
+                        " (edited)"
+                    } else {
+                        ""
+                    },
+                    escape_html(&comment.body)
+                ));
             }
         }
         for t in &c.tags {
@@ -1550,32 +1860,46 @@ pub fn report_html_with_options(project: &Project, options: &ReportOptions) -> S
             if !c.voice_file.trim().is_empty() {
                 out.push_str(&format!(
                     "<p><audio controls preload=\"metadata\" src=\"{}\"></audio></p>",
-                    escape_html(&c.voice_file)));
+                    escape_html(&c.voice_file)
+                ));
             }
             if !c.transcript.trim().is_empty() {
-                out.push_str(&format!("<p>Transcript: {}</p>", escape_html(&c.transcript)));
+                out.push_str(&format!(
+                    "<p>Transcript: {}</p>",
+                    escape_html(&c.transcript)
+                ));
             }
         }
         if template == "detailed" && !c.document_text.trim().is_empty() {
-            out.push_str(&format!("<p>Document text: {}</p>",
-                escape_html(&c.document_text)));
+            out.push_str(&format!(
+                "<p>Document text: {}</p>",
+                escape_html(&c.document_text)
+            ));
         }
         if template != "client" {
             for code in &c.codes {
-                out.push_str(&format!("<p>Code ({}): {}</p>",
-                    escape_html(&code.format), escape_html(&code.value)));
+                out.push_str(&format!(
+                    "<p>Code ({}): {}</p>",
+                    escape_html(&code.format),
+                    escape_html(&code.value)
+                ));
             }
             if !c.measurements.is_empty() {
                 out.push_str("<ul>");
                 for m in &c.measurements {
-                    out.push_str(&format!("<li>Measurement: {}</li>",
-                        escape_html(&m.display())));
+                    out.push_str(&format!(
+                        "<li>Measurement: {}</li>",
+                        escape_html(&m.display())
+                    ));
                 }
                 out.push_str("</ul>");
             }
         }
         if template == "detailed" && !c.sha256.is_empty() {
-            out.push_str(&format!("<p class=\"hash\">Original SHA-256 {}</p>", escape_html(&c.sha256)));
+            out.push_str(&format!(
+                "<p class=\"hash\">Original SHA-256 {}</p>",
+                escape_html(&c.sha256)
+            ));
         }
         out.push_str("</div>");
     }
@@ -1589,21 +1913,27 @@ pub fn report_html_with_options(project: &Project, options: &ReportOptions) -> S
                     "<p class=\"meta\">💬 {} · {} UTC{}</p><p>{}</p>",
                     escape_html(&comment.author_name),
                     format_utc(comment.created_at),
-                    if comment.edited_at > 0 { " (edited)" } else { "" },
-                    escape_html(&comment.body)));
+                    if comment.edited_at > 0 {
+                        " (edited)"
+                    } else {
+                        ""
+                    },
+                    escape_html(&comment.body)
+                ));
             }
         }
     }
     // Activity is crew-facing: shown in standard/detailed, kept out
     // of the client update.
-    if options.include_activity && template != "client"
-        && !project.activity.is_empty() {
+    if options.include_activity && template != "client" && !project.activity.is_empty() {
         out.push_str("<h2>Activity</h2><ul>");
         for event in project.feed_newest_first().into_iter().take(100) {
-            out.push_str(&format!("<li>{} UTC · {} — {}</li>",
+            out.push_str(&format!(
+                "<li>{} UTC · {} — {}</li>",
                 format_utc(event.created_at),
                 escape_html(&event.actor_name),
-                escape_html(&event.detail)));
+                escape_html(&event.detail)
+            ));
         }
         out.push_str("</ul>");
     }
@@ -1621,8 +1951,10 @@ pub fn report_html_from_json(project_json: &str) -> Result<String, serde_json::E
     Ok(report_html(&Project::from_json(project_json)?))
 }
 
-pub fn report_html_options_from_json(project_json: &str, options_json: &str)
-    -> Result<String, serde_json::Error> {
+pub fn report_html_options_from_json(
+    project_json: &str,
+    options_json: &str,
+) -> Result<String, serde_json::Error> {
     let project = Project::from_json(project_json)?;
     let options: ReportOptions = if options_json.trim().is_empty() {
         ReportOptions::default()
@@ -1633,8 +1965,10 @@ pub fn report_html_options_from_json(project_json: &str, options_json: &str)
 }
 
 /// JSON array of capture ids passing the report filter (PDF parity).
-pub fn report_capture_ids_from_json(project_json: &str, options_json: &str)
-    -> Result<String, serde_json::Error> {
+pub fn report_capture_ids_from_json(
+    project_json: &str,
+    options_json: &str,
+) -> Result<String, serde_json::Error> {
     let project = Project::from_json(project_json)?;
     let options: ReportOptions = if options_json.trim().is_empty() {
         ReportOptions::default()
@@ -1644,18 +1978,21 @@ pub fn report_capture_ids_from_json(project_json: &str, options_json: &str)
     serde_json::to_string(&options.included_capture_ids(&project))
 }
 
-pub fn invoice_html_from_json(project_json: &str, invoice_id: &str,
-                              branding_json: &str)
-    -> Result<String, String> {
-    let project = Project::from_json(project_json)
-        .map_err(|e| format!("bad project JSON: {e}"))?;
+pub fn invoice_html_from_json(
+    project_json: &str,
+    invoice_id: &str,
+    branding_json: &str,
+) -> Result<String, String> {
+    let project = Project::from_json(project_json).map_err(|e| format!("bad project JSON: {e}"))?;
     let branding: Branding = if branding_json.trim().is_empty() {
         Branding::default()
     } else {
-        serde_json::from_str(branding_json)
-            .map_err(|e| format!("bad branding JSON: {e}"))?
+        serde_json::from_str(branding_json).map_err(|e| format!("bad branding JSON: {e}"))?
     };
-    let invoice = project.invoices.iter().find(|i| i.id == invoice_id)
+    let invoice = project
+        .invoices
+        .iter()
+        .find(|i| i.id == invoice_id)
         .ok_or_else(|| "invoice not found".to_string())?;
     Ok(invoice_html(&project, invoice, &branding))
 }
@@ -1672,12 +2009,14 @@ pub fn invoice_totals_json(invoice_json: &str) -> String {
                 "tax_minor": t.tax_minor,
                 "total_minor": t.total_minor,
                 "errors": invoice.validation_errors(),
-            }).to_string()
+            })
+            .to_string()
         }
         Err(e) => serde_json::json!({
             "subtotal_minor": 0, "discount_minor": 0, "tax_minor": 0,
             "total_minor": 0, "errors": [format!("bad invoice: {e}")],
-        }).to_string(),
+        })
+        .to_string(),
     }
 }
 
@@ -1688,28 +2027,27 @@ pub fn form_validation_json(form_json: &str) -> String {
             "percent": form.completion_percent(),
             "complete": form.is_complete(),
             "errors": form.validation_errors(),
-        }).to_string(),
+        })
+        .to_string(),
         Err(e) => serde_json::json!({
             "percent": 0, "complete": false,
             "errors": [format!("bad form: {e}")],
-        }).to_string(),
+        })
+        .to_string(),
     }
 }
 
 pub fn builtin_templates_json() -> String {
-    serde_json::to_string(&builtin_form_templates())
-        .unwrap_or_else(|_| "[]".to_string())
+    serde_json::to_string(&builtin_form_templates()).unwrap_or_else(|_| "[]".to_string())
 }
 
 /// Parse custom template lines; JSON template or `{"error": "..."}`.
 pub fn parse_template_json(name: &str, text: &str) -> String {
     match parse_template_lines(name, text) {
-        Ok(template) => serde_json::to_string(&template)
-            .unwrap_or_else(|_| "{}".to_string()),
+        Ok(template) => serde_json::to_string(&template).unwrap_or_else(|_| "{}".to_string()),
         Err(e) => serde_json::json!({ "error": e }).to_string(),
     }
 }
-
 
 // ---------- 0.5.0 "Crew": team, comments, activity, sync, backup ----------
 
@@ -1732,7 +2070,9 @@ pub struct CrewMember {
     #[serde(default)]
     pub created_at: i64,
 }
-fn default_role() -> String { "crew".to_string() }
+fn default_role() -> String {
+    "crew".to_string()
+}
 
 impl CrewMember {
     pub fn role_name(&self) -> &'static str {
@@ -1742,16 +2082,23 @@ impl CrewMember {
             _ => "crew",
         }
     }
-    pub fn is_admin(&self) -> bool { self.role_name() == "admin" }
-    pub fn is_viewer(&self) -> bool { self.role_name() == "viewer" }
+    pub fn is_admin(&self) -> bool {
+        self.role_name() == "admin"
+    }
+    pub fn is_viewer(&self) -> bool {
+        self.role_name() == "viewer"
+    }
     /// Viewers are read-only; admin and crew can write.
-    pub fn can_write(&self) -> bool { !self.is_viewer() }
+    pub fn can_write(&self) -> bool {
+        !self.is_viewer()
+    }
     /// Up to two initials for the avatar chip: "Jo Smith" -> "JS".
-    pub fn initials(&self) -> String { initials_of(&self.name) }
+    pub fn initials(&self) -> String {
+        initials_of(&self.name)
+    }
     pub fn colour_valid(&self) -> &str {
         let c = self.colour.trim();
-        if c.len() == 7 && c.starts_with('#')
-            && c[1..].chars().all(|ch| ch.is_ascii_hexdigit()) {
+        if c.len() == 7 && c.starts_with('#') && c[1..].chars().all(|ch| ch.is_ascii_hexdigit()) {
             return c;
         }
         "#E08A3C"
@@ -1763,10 +2110,16 @@ pub fn initials_of(name: &str) -> String {
     for word in name.split_whitespace() {
         if let Some(ch) = word.chars().find(|c| c.is_alphanumeric()) {
             out.extend(ch.to_uppercase());
-            if out.chars().count() >= 2 { break; }
+            if out.chars().count() >= 2 {
+                break;
+            }
         }
     }
-    if out.is_empty() { "?".to_string() } else { out }
+    if out.is_empty() {
+        "?".to_string()
+    } else {
+        out
+    }
 }
 
 /// One comment on a capture (`capture_id` set) or on the project
@@ -1820,8 +2173,10 @@ pub fn parse_mentions(body: &str, crew: &[CrewMember]) -> Vec<String> {
     let bytes: Vec<char> = body.chars().collect();
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] != '@' || (i > 0 && (bytes[i - 1].is_alphanumeric()
-                || bytes[i - 1] == '_' || bytes[i - 1] == '.')) {
+        if bytes[i] != '@'
+            || (i > 0
+                && (bytes[i - 1].is_alphanumeric() || bytes[i - 1] == '_' || bytes[i - 1] == '.'))
+        {
             i += 1;
             continue;
         }
@@ -1830,17 +2185,21 @@ pub fn parse_mentions(body: &str, crew: &[CrewMember]) -> Vec<String> {
         if let Some(quoted) = rest.strip_prefix('"') {
             if let Some(end) = quoted.find('"') {
                 let name = &quoted[..end];
-                if let Some(m) = crew.iter().find(|m|
-                        m.name.trim().eq_ignore_ascii_case(name.trim())) {
-                    if !out.contains(&m.id) { out.push(m.id.clone()); }
+                if let Some(m) = crew
+                    .iter()
+                    .find(|m| m.name.trim().eq_ignore_ascii_case(name.trim()))
+                {
+                    if !out.contains(&m.id) {
+                        out.push(m.id.clone());
+                    }
                 }
                 i += 1 + 1 + quoted[..end].chars().count() + 1;
                 continue;
             }
         }
         // Full-name match, longest first.
-        let mut candidates: Vec<&CrewMember> = crew.iter()
-            .filter(|m| !m.name.trim().is_empty()).collect();
+        let mut candidates: Vec<&CrewMember> =
+            crew.iter().filter(|m| !m.name.trim().is_empty()).collect();
         candidates.sort_by_key(|m| std::cmp::Reverse(m.name.trim().len()));
         let rest_lower = rest.to_lowercase();
         let mut matched = false;
@@ -1849,23 +2208,33 @@ pub fn parse_mentions(body: &str, crew: &[CrewMember]) -> Vec<String> {
             if rest_lower.starts_with(&name) {
                 let after = rest_lower[name.len()..].chars().next();
                 if after.map_or(true, |c| !c.is_alphanumeric()) {
-                    if !out.contains(&m.id) { out.push(m.id.clone()); }
+                    if !out.contains(&m.id) {
+                        out.push(m.id.clone());
+                    }
                     i += 1 + name.chars().count();
                     matched = true;
                     break;
                 }
             }
         }
-        if matched { continue; }
+        if matched {
+            continue;
+        }
         // Single token matching a first name (only if unambiguous).
-        let token: String = rest.chars()
+        let token: String = rest
+            .chars()
             .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '-')
             .collect();
         if !token.is_empty() {
-            let hits: Vec<&CrewMember> = crew.iter().filter(|m| {
-                m.name.split_whitespace().next()
-                    .map_or(false, |f| f.eq_ignore_ascii_case(&token))
-            }).collect();
+            let hits: Vec<&CrewMember> = crew
+                .iter()
+                .filter(|m| {
+                    m.name
+                        .split_whitespace()
+                        .next()
+                        .map_or(false, |f| f.eq_ignore_ascii_case(&token))
+                })
+                .collect();
             if hits.len() == 1 && !out.contains(&hits[0].id) {
                 out.push(hits[0].id.clone());
             }
@@ -1880,10 +2249,8 @@ pub fn parse_mentions(body: &str, crew: &[CrewMember]) -> Vec<String> {
 /// Mentions as JSON for the shell: body + crew JSON array in,
 /// JSON array of crew ids out.
 pub fn mentions_json(body: &str, crew_json: &str) -> String {
-    let crew: Vec<CrewMember> = serde_json::from_str(crew_json)
-        .unwrap_or_default();
-    serde_json::to_string(&parse_mentions(body, &crew))
-        .unwrap_or_else(|_| "[]".to_string())
+    let crew: Vec<CrewMember> = serde_json::from_str(crew_json).unwrap_or_default();
+    serde_json::to_string(&parse_mentions(body, &crew)).unwrap_or_else(|_| "[]".to_string())
 }
 
 /// What a two-way sync should do with project.json. Change is
@@ -1918,8 +2285,10 @@ impl SyncDecision {
         }
     }
     pub fn is_conflict(&self) -> bool {
-        matches!(self, SyncDecision::ConflictPushWins
-            | SyncDecision::ConflictPullWins)
+        matches!(
+            self,
+            SyncDecision::ConflictPushWins | SyncDecision::ConflictPullWins
+        )
     }
 }
 
@@ -1933,15 +2302,19 @@ pub fn decide_sync(
     if local_hash.is_empty() && remote_hash.is_empty() {
         return SyncDecision::UpToDate;
     }
-    if local_hash.is_empty() { return SyncDecision::Pull; }
-    if remote_hash.is_empty() { return SyncDecision::Push; }
-    if local_hash == remote_hash { return SyncDecision::UpToDate; }
+    if local_hash.is_empty() {
+        return SyncDecision::Pull;
+    }
+    if remote_hash.is_empty() {
+        return SyncDecision::Push;
+    }
+    if local_hash == remote_hash {
+        return SyncDecision::UpToDate;
+    }
     // Never synced but both exist and differ: that is a conflict,
     // not a silent overwrite in either direction.
-    let local_changed = last_synced_hash.is_empty()
-        || local_hash != last_synced_hash;
-    let remote_changed = last_synced_hash.is_empty()
-        || remote_hash != last_synced_hash;
+    let local_changed = last_synced_hash.is_empty() || local_hash != last_synced_hash;
+    let remote_changed = last_synced_hash.is_empty() || remote_hash != last_synced_hash;
     match (local_changed, remote_changed) {
         (true, false) => SyncDecision::Push,
         (false, true) => SyncDecision::Pull,
@@ -1958,13 +2331,21 @@ pub fn decide_sync(
 
 /// Sync decision as a plain string for the shell.
 pub fn sync_decision_str(
-    local_hash: &str, remote_hash: &str, last_synced_hash: &str,
-    local_updated_at: i64, remote_updated_at: i64,
+    local_hash: &str,
+    remote_hash: &str,
+    last_synced_hash: &str,
+    local_updated_at: i64,
+    remote_updated_at: i64,
 ) -> &'static str {
-    decide_sync(local_hash, remote_hash, last_synced_hash,
-        local_updated_at, remote_updated_at).as_str()
+    decide_sync(
+        local_hash,
+        remote_hash,
+        last_synced_hash,
+        local_updated_at,
+        remote_updated_at,
+    )
+    .as_str()
 }
-
 
 /// Two-hash variant used by the shell: the last sync records the
 /// local and remote hashes separately, because appending a sync
@@ -1982,9 +2363,15 @@ pub fn decide_sync_state(
     if local_hash.is_empty() && remote_hash.is_empty() {
         return SyncDecision::UpToDate;
     }
-    if local_hash.is_empty() { return SyncDecision::Pull; }
-    if remote_hash.is_empty() { return SyncDecision::Push; }
-    if local_hash == remote_hash { return SyncDecision::UpToDate; }
+    if local_hash.is_empty() {
+        return SyncDecision::Pull;
+    }
+    if remote_hash.is_empty() {
+        return SyncDecision::Push;
+    }
+    if local_hash == remote_hash {
+        return SyncDecision::UpToDate;
+    }
     if last_local_hash.is_empty() && last_remote_hash.is_empty() {
         // Never synced, both exist and differ: conflict.
         return if local_updated_at > remote_updated_at {
@@ -2012,12 +2399,15 @@ pub fn decide_sync_state(
 /// File name for a preserved conflict copy:
 /// `project.conflict-20261220-093000-jo.json`.
 pub fn conflict_file_name(base: &str, at: i64, author_name: &str) -> String {
-    let stamp = format_utc(at).replace('-', "").replace(' ', "-")
+    let stamp = format_utc(at)
+        .replace('-', "")
+        .replace(' ', "-")
         .replace(':', "");
     let who = sanitize_segment(&author_name.to_lowercase());
     match base.rsplit_once('.') {
-        Some((stem, ext)) if !stem.is_empty() && !ext.is_empty() =>
-            format!("{stem}.conflict-{stamp}-{who}.{ext}"),
+        Some((stem, ext)) if !stem.is_empty() && !ext.is_empty() => {
+            format!("{stem}.conflict-{stamp}-{who}.{ext}")
+        }
         _ => format!("{base}.conflict-{stamp}-{who}"),
     }
 }
@@ -2028,14 +2418,14 @@ pub fn conflict_file_name(base: &str, at: i64, author_name: &str) -> String {
 /// the format promises: a project zip carries `project.json` plus
 /// `sitecam-manifest.json`; a backup carries `sitecam-backup.json`
 /// and at least one `projects/<id>/project.json`.
-pub fn validate_zip_entries(entries: &[String], kind: &str)
-    -> Result<(), String> {
+pub fn validate_zip_entries(entries: &[String], kind: &str) -> Result<(), String> {
     let mut seen = std::collections::HashSet::new();
     for entry in entries {
         let e = entry.trim();
-        if e.is_empty() { continue; }
-        if e.starts_with('/') || e.starts_with('\\') || e.contains('\\')
-            || e.contains(':') {
+        if e.is_empty() {
+            continue;
+        }
+        if e.starts_with('/') || e.starts_with('\\') || e.contains('\\') || e.contains(':') {
             return Err(format!("unsafe zip entry: {entry}"));
         }
         if e.split('/').any(|seg| seg == ".." || seg == ".") {
@@ -2048,13 +2438,11 @@ pub fn validate_zip_entries(entries: &[String], kind: &str)
     match kind {
         "backup" => {
             if !seen.contains("sitecam-backup.json") {
-                return Err("not a SiteCam backup (no sitecam-backup.json)"
-                    .into());
+                return Err("not a SiteCam backup (no sitecam-backup.json)".into());
             }
             let has_project = seen.iter().any(|e| {
                 let parts: Vec<&str> = e.split('/').collect();
-                parts.len() == 3 && parts[0] == "projects"
-                    && parts[2] == "project.json"
+                parts.len() == 3 && parts[0] == "projects" && parts[2] == "project.json"
             });
             if !has_project {
                 return Err("backup contains no projects".into());
@@ -2062,13 +2450,10 @@ pub fn validate_zip_entries(entries: &[String], kind: &str)
         }
         _ => {
             if !seen.contains("project.json") {
-                return Err("not a SiteCam project export (no project.json)"
-                    .into());
+                return Err("not a SiteCam project export (no project.json)".into());
             }
             if !seen.contains("sitecam-manifest.json") {
-                return Err(
-                    "not a SiteCam project export (no sitecam-manifest.json)"
-                    .into());
+                return Err("not a SiteCam project export (no sitecam-manifest.json)".into());
             }
         }
     }
@@ -2080,8 +2465,11 @@ pub fn validate_zip_entries(entries: &[String], kind: &str)
 pub fn zip_validation_json(entries_json: &str, kind: &str) -> String {
     let entries: Vec<String> = match serde_json::from_str(entries_json) {
         Ok(v) => v,
-        Err(e) => return serde_json::json!({
-            "ok": false, "error": format!("bad entry list: {e}") }).to_string(),
+        Err(e) => {
+            return serde_json::json!({
+            "ok": false, "error": format!("bad entry list: {e}") })
+            .to_string()
+        }
     };
     match validate_zip_entries(&entries, kind) {
         Ok(()) => serde_json::json!({ "ok": true }).to_string(),
@@ -2106,27 +2494,30 @@ pub fn integrity_report(
     project: &Project,
     actual_hashes: &std::collections::HashMap<String, String>,
 ) -> Vec<IntegrityEntry> {
-    project.captures.iter().map(|c| {
-        let status = if c.original_removed {
-            "removed"
-        } else if c.sha256.trim().is_empty() {
-            "no_hash"
-        } else {
-            match actual_hashes.get(&c.file_name) {
-                None => "missing",
-                Some(actual) if actual.eq_ignore_ascii_case(c.sha256.trim()) =>
-                    "ok",
-                Some(_) => "mismatch",
+    project
+        .captures
+        .iter()
+        .map(|c| {
+            let status = if c.original_removed {
+                "removed"
+            } else if c.sha256.trim().is_empty() {
+                "no_hash"
+            } else {
+                match actual_hashes.get(&c.file_name) {
+                    None => "missing",
+                    Some(actual) if actual.eq_ignore_ascii_case(c.sha256.trim()) => "ok",
+                    Some(_) => "mismatch",
+                }
+            };
+            IntegrityEntry {
+                capture_id: c.id.clone(),
+                file_name: c.file_name.clone(),
+                expected: c.sha256.clone(),
+                actual: actual_hashes.get(&c.file_name).cloned(),
+                status: status.to_string(),
             }
-        };
-        IntegrityEntry {
-            capture_id: c.id.clone(),
-            file_name: c.file_name.clone(),
-            expected: c.sha256.clone(),
-            actual: actual_hashes.get(&c.file_name).cloned(),
-            status: status.to_string(),
-        }
-    }).collect()
+        })
+        .collect()
 }
 
 /// Integrity report as JSON: project JSON + `{file_name: sha256}`
@@ -2135,15 +2526,16 @@ pub fn integrity_report(
 pub fn integrity_report_json(project_json: &str, hashes_json: &str) -> String {
     let project = match Project::from_json(project_json) {
         Ok(p) => p,
-        Err(e) => return serde_json::json!({
+        Err(e) => {
+            return serde_json::json!({
             "entries": [], "error": format!("bad project JSON: {e}") })
-            .to_string(),
+            .to_string()
+        }
     };
     let hashes: std::collections::HashMap<String, String> =
         serde_json::from_str(hashes_json).unwrap_or_default();
     let entries = integrity_report(&project, &hashes);
-    let count = |status: &str| entries.iter()
-        .filter(|e| e.status == status).count();
+    let count = |status: &str| entries.iter().filter(|e| e.status == status).count();
     serde_json::json!({
         "entries": entries,
         "ok": count("ok"),
@@ -2151,7 +2543,8 @@ pub fn integrity_report_json(project_json: &str, hashes_json: &str) -> String {
         "missing": count("missing"),
         "no_hash": count("no_hash"),
         "removed": count("removed"),
-    }).to_string()
+    })
+    .to_string()
 }
 
 /// One entry of a remote folder listing (WebDAV PROPFIND or S3
@@ -2167,8 +2560,10 @@ pub struct RemoteEntry {
 }
 
 fn xml_unescape(s: &str) -> String {
-    s.replace("&lt;", "<").replace("&gt;", ">")
-        .replace("&quot;", "\"").replace("&apos;", "'")
+    s.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
         .replace("&amp;", "&")
 }
 
@@ -2181,19 +2576,29 @@ fn xml_tag_text(block: &str, tag: &str) -> Option<String> {
         let open = lower[search_from..].find('<')? + search_from;
         let close_angle = lower[open..].find('>')? + open;
         let raw_name = &block[open + 1..close_angle];
-        let name = raw_name.trim().trim_end_matches('/')
-            .rsplit(':').next().unwrap_or("")
-            .split_whitespace().next().unwrap_or("");
+        let name = raw_name
+            .trim()
+            .trim_end_matches('/')
+            .rsplit(':')
+            .next()
+            .unwrap_or("")
+            .split_whitespace()
+            .next()
+            .unwrap_or("");
         if name.eq_ignore_ascii_case(tag) && !raw_name.starts_with('/') {
             if raw_name.trim_end().ends_with('/') {
                 return Some(String::new());
             }
-            let end_tag = format!("</{}", &block[open + 1..close_angle]
-                .trim().split_whitespace().next().unwrap_or(""));
-            let end = lower[close_angle..].find(&end_tag.to_lowercase())?
-                + close_angle;
-            return Some(xml_unescape(
-                block[close_angle + 1..end].trim()));
+            let end_tag = format!(
+                "</{}",
+                &block[open + 1..close_angle]
+                    .trim()
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+            );
+            let end = lower[close_angle..].find(&end_tag.to_lowercase())? + close_angle;
+            return Some(xml_unescape(block[close_angle + 1..end].trim()));
         }
         search_from = close_angle + 1;
     }
@@ -2205,8 +2610,7 @@ fn percent_decode(s: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' && i + 2 < bytes.len() {
-            let hex = std::str::from_utf8(&bytes[i + 1..i + 3])
-                .unwrap_or("");
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
             if let Ok(v) = u8::from_str_radix(hex, 16) {
                 out.push(v);
                 i += 3;
@@ -2230,7 +2634,9 @@ pub fn parse_webdav_listing(xml: &str) -> Vec<RemoteEntry> {
     while let Some(rel) = lower[from..].find("response") {
         // Find the start of this <...:response> element.
         let tag_pos = from + rel;
-        let Some(open_rel) = lower[..tag_pos].rfind('<') else { break };
+        let Some(open_rel) = lower[..tag_pos].rfind('<') else {
+            break;
+        };
         // Skip closing tags.
         if lower[open_rel..].starts_with("</") {
             from = tag_pos + "response".len();
@@ -2238,7 +2644,9 @@ pub fn parse_webdav_listing(xml: &str) -> Vec<RemoteEntry> {
         }
         // Closing tag is </prefix:response> — find the next
         // "response>" after this opening tag ends.
-        let Some(open_end_rel) = lower[tag_pos..].find('>') else { break };
+        let Some(open_end_rel) = lower[tag_pos..].find('>') else {
+            break;
+        };
         let search_from = tag_pos + open_end_rel + 1;
         let Some(end_rel) = lower[search_from..].find("response>") else {
             break;
@@ -2246,17 +2654,27 @@ pub fn parse_webdav_listing(xml: &str) -> Vec<RemoteEntry> {
         let block_end = search_from + end_rel + "response>".len();
         let block = &xml[open_rel..block_end];
         from = block_end;
-        let Some(href) = xml_tag_text(block, "href") else { continue };
+        let Some(href) = xml_tag_text(block, "href") else {
+            continue;
+        };
         let path = percent_decode(href.trim());
-        if path.is_empty() { continue; }
+        if path.is_empty() {
+            continue;
+        }
         let is_dir = path.ends_with('/')
             || xml_tag_text(block, "resourcetype")
                 .map_or(false, |_| block.to_lowercase().contains("collection"));
         let trimmed = path.trim_end_matches('/');
         let name = trimmed.rsplit('/').next().unwrap_or("").to_string();
         let size = xml_tag_text(block, "getcontentlength")
-            .and_then(|v| v.trim().parse::<i64>().ok()).unwrap_or(-1);
-        out.push(RemoteEntry { path, name, is_dir, size });
+            .and_then(|v| v.trim().parse::<i64>().ok())
+            .unwrap_or(-1);
+        out.push(RemoteEntry {
+            path,
+            name,
+            is_dir,
+            size,
+        });
     }
     out
 }
@@ -2271,35 +2689,45 @@ pub fn parse_s3_listing(xml: &str) -> Vec<RemoteEntry> {
         let mut from = 0;
         while let Some(rel) = xml[from..].find(&open) {
             let start = from + rel + open.len();
-            let Some(end_rel) = xml[start..].find(&close) else { break };
+            let Some(end_rel) = xml[start..].find(&close) else {
+                break;
+            };
             let block = &xml[start..start + end_rel];
             from = start + end_rel + close.len();
             let key_tag = if is_dir { "Prefix" } else { "Key" };
-            let Some(key) = xml_tag_text(block, key_tag) else { continue };
+            let Some(key) = xml_tag_text(block, key_tag) else {
+                continue;
+            };
             let path = key.trim().to_string();
-            if path.is_empty() { continue; }
+            if path.is_empty() {
+                continue;
+            }
             let trimmed = path.trim_end_matches('/');
             let name = trimmed.rsplit('/').next().unwrap_or("").to_string();
-            let size = if is_dir { -1 } else {
+            let size = if is_dir {
+                -1
+            } else {
                 xml_tag_text(block, "Size")
                     .and_then(|v| v.trim().parse::<i64>().ok())
                     .unwrap_or(-1)
             };
             out.push(RemoteEntry {
-                path, name, is_dir: is_dir || key.ends_with('/'), size });
+                path,
+                name,
+                is_dir: is_dir || key.ends_with('/'),
+                size,
+            });
         }
     }
     out
 }
 
 pub fn webdav_listing_json(xml: &str) -> String {
-    serde_json::to_string(&parse_webdav_listing(xml))
-        .unwrap_or_else(|_| "[]".to_string())
+    serde_json::to_string(&parse_webdav_listing(xml)).unwrap_or_else(|_| "[]".to_string())
 }
 
 pub fn s3_listing_json(xml: &str) -> String {
-    serde_json::to_string(&parse_s3_listing(xml))
-        .unwrap_or_else(|_| "[]".to_string())
+    serde_json::to_string(&parse_s3_listing(xml)).unwrap_or_else(|_| "[]".to_string())
 }
 
 /// Percent-encode one URL path segment (RFC 3986 unreserved kept).
@@ -2307,8 +2735,9 @@ pub fn percent_encode_segment(segment: &str) -> String {
     let mut out = String::new();
     for b in segment.bytes() {
         match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9'
-            | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
             _ => out.push_str(&format!("%{b:02X}")),
         }
     }
@@ -2320,15 +2749,18 @@ pub fn percent_encode_segment(segment: &str) -> String {
 /// the link opens for anyone else depends entirely on how the user
 /// has configured their server — SiteCam cannot make a private
 /// server public, and says so in the UI.
-pub fn server_file_url(
-    server_type: &str, endpoint: &str, bucket: &str, key: &str,
-) -> String {
+pub fn server_file_url(server_type: &str, endpoint: &str, bucket: &str, key: &str) -> String {
     let base = endpoint.trim().trim_end_matches('/');
-    let encoded_key = key.split('/')
-        .map(percent_encode_segment).collect::<Vec<_>>().join("/");
+    let encoded_key = key
+        .split('/')
+        .map(percent_encode_segment)
+        .collect::<Vec<_>>()
+        .join("/");
     if server_type == "s3" && !bucket.trim().is_empty() {
-        format!("{base}/{}/{encoded_key}",
-            percent_encode_segment(bucket.trim()))
+        format!(
+            "{base}/{}/{encoded_key}",
+            percent_encode_segment(bucket.trim())
+        )
     } else {
         format!("{base}/{encoded_key}")
     }
@@ -2336,7 +2768,9 @@ pub fn server_file_url(
 
 /// Human storage size: `512 B`, `12.4 KB`, `3.1 MB`, `1.2 GB`.
 pub fn format_bytes(bytes: i64) -> String {
-    if bytes < 0 { return "unknown".to_string(); }
+    if bytes < 0 {
+        return "unknown".to_string();
+    }
     const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
     let mut value = bytes as f64;
     let mut unit = 0;
@@ -2356,7 +2790,12 @@ pub fn format_bytes(bytes: i64) -> String {
 /// Normalised project status; unknown/blank values are "active" so
 /// pre-0.6.0 files and hand-edited JSON never hide a project.
 pub fn normalise_project_status(status: &str) -> &'static str {
-    match status.trim().to_ascii_lowercase().replace([' ', '-'], "_").as_str() {
+    match status
+        .trim()
+        .to_ascii_lowercase()
+        .replace([' ', '-'], "_")
+        .as_str()
+    {
         "on_hold" | "hold" | "paused" => "on_hold",
         "complete" | "completed" | "done" => "complete",
         "archived" | "archive" => "archived",
@@ -2407,24 +2846,42 @@ pub struct CaptureFilter {
 
 impl CaptureFilter {
     pub fn matches(&self, c: &Capture) -> bool {
-        if let Some(from) = self.from_at { if c.taken_at < from { return false; } }
-        if let Some(to) = self.to_at { if c.taken_at > to { return false; } }
+        if let Some(from) = self.from_at {
+            if c.taken_at < from {
+                return false;
+            }
+        }
+        if let Some(to) = self.to_at {
+            if c.taken_at > to {
+                return false;
+            }
+        }
         let tag = self.tag.trim();
-        if !tag.is_empty()
-            && !c.tags.iter().any(|t| t.trim().eq_ignore_ascii_case(tag)) {
+        if !tag.is_empty() && !c.tags.iter().any(|t| t.trim().eq_ignore_ascii_case(tag)) {
             return false;
         }
         let kind = self.kind.trim().to_ascii_lowercase();
         if !kind.is_empty() && kind != "all" {
-            let actual = if c.is_video() { "video" } else { c.kind.as_str() };
-            if actual != kind { return false; }
+            let actual = if c.is_video() {
+                "video"
+            } else {
+                c.kind.as_str()
+            };
+            if actual != kind {
+                return false;
+            }
         }
-        if self.favourites_only && !c.favourite { return false; }
+        if self.favourites_only && !c.favourite {
+            return false;
+        }
         let author = self.author.trim();
         if !author.is_empty()
             && c.author_id != author
-            && !c.author_name.to_ascii_lowercase()
-                .contains(&author.to_ascii_lowercase()) {
+            && !c
+                .author_name
+                .to_ascii_lowercase()
+                .contains(&author.to_ascii_lowercase())
+        {
             return false;
         }
         true
@@ -2433,17 +2890,20 @@ impl CaptureFilter {
 
 /// Ids of captures passing `filter`, in the requested order.
 pub fn filter_capture_ids(project: &Project, filter: &CaptureFilter) -> Vec<String> {
-    let mut hits: Vec<&Capture> = project.captures.iter()
-        .filter(|c| filter.matches(c)).collect();
+    let mut hits: Vec<&Capture> = project
+        .captures
+        .iter()
+        .filter(|c| filter.matches(c))
+        .collect();
     match filter.sort.trim().to_ascii_lowercase().as_str() {
-        "oldest" => hits.sort_by(|a, b| a.taken_at.cmp(&b.taken_at)
-            .then_with(|| a.id.cmp(&b.id))),
-        "favourites_first" | "favorites_first" => hits.sort_by(|a, b|
-            b.favourite.cmp(&a.favourite)
+        "oldest" => hits.sort_by(|a, b| a.taken_at.cmp(&b.taken_at).then_with(|| a.id.cmp(&b.id))),
+        "favourites_first" | "favorites_first" => hits.sort_by(|a, b| {
+            b.favourite
+                .cmp(&a.favourite)
                 .then_with(|| b.taken_at.cmp(&a.taken_at))
-                .then_with(|| a.id.cmp(&b.id))),
-        _ => hits.sort_by(|a, b| b.taken_at.cmp(&a.taken_at)
-            .then_with(|| a.id.cmp(&b.id))),
+                .then_with(|| a.id.cmp(&b.id))
+        }),
+        _ => hits.sort_by(|a, b| b.taken_at.cmp(&a.taken_at).then_with(|| a.id.cmp(&b.id))),
     }
     hits.into_iter().map(|c| c.id.clone()).collect()
 }
@@ -2473,7 +2933,8 @@ pub struct SearchHit {
 }
 
 fn search_tokens(query: &str) -> Vec<String> {
-    query.to_ascii_lowercase()
+    query
+        .to_ascii_lowercase()
         .split(|ch: char| !ch.is_alphanumeric())
         .filter(|t| !t.is_empty())
         .map(|t| t.to_string())
@@ -2484,25 +2945,33 @@ fn search_tokens(query: &str) -> Vec<String> {
 /// must appear somewhere (AND semantics); a whole-phrase match in a
 /// field earns that field's weight again. 0 = no match.
 fn score_fields(fields: &[(&str, i64)], tokens: &[String], phrase: &str) -> i64 {
-    let lowered: Vec<(String, i64)> = fields.iter()
-        .map(|(t, w)| (t.to_ascii_lowercase(), *w)).collect();
+    let lowered: Vec<(String, i64)> = fields
+        .iter()
+        .map(|(t, w)| (t.to_ascii_lowercase(), *w))
+        .collect();
     let mut score = 0i64;
     for token in tokens {
         let mut best = 0i64;
         for (text, weight) in &lowered {
-            if text.split(|ch: char| !ch.is_alphanumeric())
-                .any(|word| word == token) {
+            if text
+                .split(|ch: char| !ch.is_alphanumeric())
+                .any(|word| word == token)
+            {
                 best = best.max(weight * 2); // whole-word beats substring
             } else if text.contains(token.as_str()) {
                 best = best.max(*weight);
             }
         }
-        if best == 0 { return 0; }
+        if best == 0 {
+            return 0;
+        }
         score += best;
     }
     if tokens.len() > 1 && !phrase.is_empty() {
         for (text, weight) in &lowered {
-            if text.contains(phrase) { score += weight; }
+            if text.contains(phrase) {
+                score += weight;
+            }
         }
     }
     score
@@ -2510,7 +2979,9 @@ fn score_fields(fields: &[(&str, i64)], tokens: &[String], phrase: &str) -> i64 
 
 fn snippet(text: &str, max: usize) -> String {
     let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if flat.chars().count() <= max { return flat; }
+    if flat.chars().count() <= max {
+        return flat;
+    }
     let cut: String = flat.chars().take(max).collect();
     format!("{}\u{2026}", cut.trim_end())
 }
@@ -2521,105 +2992,171 @@ fn snippet(text: &str, max: usize) -> String {
 /// line-item descriptions). Ranked by score, then newest.
 pub fn search_projects(projects: &[Project], query: &str) -> Vec<SearchHit> {
     let tokens = search_tokens(query);
-    if tokens.is_empty() { return Vec::new(); }
+    if tokens.is_empty() {
+        return Vec::new();
+    }
     let phrase = tokens.join(" ");
     let mut hits = Vec::new();
     for p in projects {
-        let project_score = score_fields(&[
-            (&p.name, 50), (&p.client, 35), (&p.address, 35),
-            (project_status_label(&p.status), 15),
-        ], &tokens, &phrase);
+        let project_score = score_fields(
+            &[
+                (&p.name, 50),
+                (&p.client, 35),
+                (&p.address, 35),
+                (project_status_label(&p.status), 15),
+            ],
+            &tokens,
+            &phrase,
+        );
         if project_score > 0 {
             hits.push(SearchHit {
-                project_id: p.id.clone(), project_name: p.name.clone(),
-                kind: "project".into(), capture_id: String::new(),
+                project_id: p.id.clone(),
+                project_name: p.name.clone(),
+                kind: "project".into(),
+                capture_id: String::new(),
                 title: p.name.clone(),
                 snippet: snippet(&format!("{} {}", p.client, p.address), 90),
-                score: project_score, taken_at: p.created_at,
+                score: project_score,
+                taken_at: p.created_at,
             });
         }
         for c in &p.captures {
             let tags = c.tags.join(" ");
-            let codes = c.codes.iter()
+            let codes = c
+                .codes
+                .iter()
                 .map(|code| format!("{} {}", code.format, code.value))
-                .collect::<Vec<_>>().join(" ");
-            let measures = c.measurements.iter().map(|m| m.display())
-                .collect::<Vec<_>>().join(" ");
-            let score = score_fields(&[
-                (&c.note, 30), (&tags, 40), (&codes, 45),
-                (&c.file_name, 15), (&c.transcript, 20),
-                (&c.document_text, 20), (&c.author_name, 20),
-                (&measures, 20), (&c.kind, 10),
-            ], &tokens, &phrase);
+                .collect::<Vec<_>>()
+                .join(" ");
+            let measures = c
+                .measurements
+                .iter()
+                .map(|m| m.display())
+                .collect::<Vec<_>>()
+                .join(" ");
+            let score = score_fields(
+                &[
+                    (&c.note, 30),
+                    (&tags, 40),
+                    (&codes, 45),
+                    (&c.file_name, 15),
+                    (&c.transcript, 20),
+                    (&c.document_text, 20),
+                    (&c.author_name, 20),
+                    (&measures, 20),
+                    (&c.kind, 10),
+                ],
+                &tokens,
+                &phrase,
+            );
             if score > 0 {
                 let title = if c.note.trim().is_empty() {
                     c.file_name.clone()
-                } else { snippet(&c.note, 70) };
-                let mut snip = format!("{} \u{00b7} {}", c.file_name,
-                    stamp_text(c.taken_at, c.latitude, c.longitude));
-                if !tags.is_empty() { snip.push_str(&format!(" \u{00b7} {tags}")); }
+                } else {
+                    snippet(&c.note, 70)
+                };
+                let mut snip = format!(
+                    "{} \u{00b7} {}",
+                    c.file_name,
+                    stamp_text(c.taken_at, c.latitude, c.longitude)
+                );
+                if !tags.is_empty() {
+                    snip.push_str(&format!(" \u{00b7} {tags}"));
+                }
                 hits.push(SearchHit {
-                    project_id: p.id.clone(), project_name: p.name.clone(),
-                    kind: "capture".into(), capture_id: c.id.clone(),
-                    title, snippet: snippet(&snip, 110),
-                    score, taken_at: c.taken_at,
+                    project_id: p.id.clone(),
+                    project_name: p.name.clone(),
+                    kind: "capture".into(),
+                    capture_id: c.id.clone(),
+                    title,
+                    snippet: snippet(&snip, 110),
+                    score,
+                    taken_at: c.taken_at,
                 });
             }
         }
         for comment in &p.comments {
-            let score = score_fields(&[
-                (&comment.body, 25), (&comment.author_name, 20),
-            ], &tokens, &phrase);
+            let score = score_fields(
+                &[(&comment.body, 25), (&comment.author_name, 20)],
+                &tokens,
+                &phrase,
+            );
             if score > 0 {
                 hits.push(SearchHit {
-                    project_id: p.id.clone(), project_name: p.name.clone(),
+                    project_id: p.id.clone(),
+                    project_name: p.name.clone(),
                     kind: "comment".into(),
                     capture_id: comment.capture_id.clone(),
                     title: format!("Comment by {}", comment.author_name),
                     snippet: snippet(&comment.body, 110),
-                    score, taken_at: comment.created_at,
+                    score,
+                    taken_at: comment.created_at,
                 });
             }
         }
         for invoice in &p.invoices {
-            let lines = invoice.items.iter()
+            let lines = invoice
+                .items
+                .iter()
                 .map(|item| item.description.clone())
-                .collect::<Vec<_>>().join(" ");
-            let score = score_fields(&[
-                (&invoice.number, 40), (&invoice.client, 30),
-                (&invoice.status, 20), (&invoice.notes, 20),
-                (&lines, 25), (&invoice.kind, 15),
-                (&invoice.author_name, 15),
-            ], &tokens, &phrase);
+                .collect::<Vec<_>>()
+                .join(" ");
+            let score = score_fields(
+                &[
+                    (&invoice.number, 40),
+                    (&invoice.client, 30),
+                    (&invoice.status, 20),
+                    (&invoice.notes, 20),
+                    (&lines, 25),
+                    (&invoice.kind, 15),
+                    (&invoice.author_name, 15),
+                ],
+                &tokens,
+                &phrase,
+            );
             if score > 0 {
                 hits.push(SearchHit {
-                    project_id: p.id.clone(), project_name: p.name.clone(),
-                    kind: "invoice".into(), capture_id: String::new(),
-                    title: format!("{} {}", invoice.title(),
+                    project_id: p.id.clone(),
+                    project_name: p.name.clone(),
+                    kind: "invoice".into(),
+                    capture_id: String::new(),
+                    title: format!(
+                        "{} {}",
+                        invoice.title(),
                         if invoice.number.trim().is_empty() {
                             "(unnumbered)".to_string()
-                        } else { invoice.number.clone() }),
-                    snippet: snippet(&format!("{} \u{00b7} {} \u{00b7} {}",
-                        invoice.client, invoice.status,
-                        format_money(invoice.totals().total_minor,
-                                     &invoice.currency)), 110),
-                    score, taken_at: invoice.created_at,
+                        } else {
+                            invoice.number.clone()
+                        }
+                    ),
+                    snippet: snippet(
+                        &format!(
+                            "{} \u{00b7} {} \u{00b7} {}",
+                            invoice.client,
+                            invoice.status,
+                            format_money(invoice.totals().total_minor, &invoice.currency)
+                        ),
+                        110,
+                    ),
+                    score,
+                    taken_at: invoice.created_at,
                 });
             }
         }
     }
-    hits.sort_by(|a, b| b.score.cmp(&a.score)
-        .then_with(|| b.taken_at.cmp(&a.taken_at))
-        .then_with(|| a.title.cmp(&b.title)));
+    hits.sort_by(|a, b| {
+        b.score
+            .cmp(&a.score)
+            .then_with(|| b.taken_at.cmp(&a.taken_at))
+            .then_with(|| a.title.cmp(&b.title))
+    });
     hits.truncate(200);
     hits
 }
 
 pub fn search_json(projects_json: &str, query: &str) -> String {
-    let projects: Vec<Project> = serde_json::from_str(projects_json)
-        .unwrap_or_default();
-    serde_json::to_string(&search_projects(&projects, query))
-        .unwrap_or_else(|_| "[]".to_string())
+    let projects: Vec<Project> = serde_json::from_str(projects_json).unwrap_or_default();
+    serde_json::to_string(&search_projects(&projects, query)).unwrap_or_else(|_| "[]".to_string())
 }
 
 /// Captures sharing one SHA-256 (same bytes captured/imported twice),
@@ -2645,56 +3182,71 @@ pub fn duplicate_groups(projects: &[Project]) -> Vec<DuplicateGroup> {
     for p in projects {
         for c in &p.captures {
             let hash = c.sha256.trim().to_ascii_lowercase();
-            if hash.is_empty() { continue; }
+            if hash.is_empty() {
+                continue;
+            }
             by_hash.entry(hash).or_default().push(DuplicateCapture {
-                project_id: p.id.clone(), project_name: p.name.clone(),
-                capture_id: c.id.clone(), file_name: c.file_name.clone(),
+                project_id: p.id.clone(),
+                project_name: p.name.clone(),
+                capture_id: c.id.clone(),
+                file_name: c.file_name.clone(),
                 taken_at: c.taken_at,
             });
         }
     }
-    let mut groups: Vec<DuplicateGroup> = by_hash.into_iter()
+    let mut groups: Vec<DuplicateGroup> = by_hash
+        .into_iter()
         .filter(|(_, captures)| captures.len() > 1)
         .map(|(sha256, mut captures)| {
-            captures.sort_by(|a, b| a.taken_at.cmp(&b.taken_at)
-                .then_with(|| a.capture_id.cmp(&b.capture_id)));
+            captures.sort_by(|a, b| {
+                a.taken_at
+                    .cmp(&b.taken_at)
+                    .then_with(|| a.capture_id.cmp(&b.capture_id))
+            });
             DuplicateGroup { sha256, captures }
         })
         .collect();
-    groups.sort_by(|a, b| b.captures.len().cmp(&a.captures.len())
-        .then_with(|| a.sha256.cmp(&b.sha256)));
+    groups.sort_by(|a, b| {
+        b.captures
+            .len()
+            .cmp(&a.captures.len())
+            .then_with(|| a.sha256.cmp(&b.sha256))
+    });
     groups
 }
 
 pub fn duplicates_json(projects_json: &str) -> String {
-    let projects: Vec<Project> = serde_json::from_str(projects_json)
-        .unwrap_or_default();
-    serde_json::to_string(&duplicate_groups(&projects))
-        .unwrap_or_else(|_| "[]".to_string())
+    let projects: Vec<Project> = serde_json::from_str(projects_json).unwrap_or_default();
+    serde_json::to_string(&duplicate_groups(&projects)).unwrap_or_else(|_| "[]".to_string())
 }
 
 pub fn valid_coords(lat: f64, lon: f64) -> bool {
-    lat.is_finite() && lon.is_finite()
-        && (-90.0..=90.0).contains(&lat) && (-180.0..=180.0).contains(&lon)
+    lat.is_finite()
+        && lon.is_finite()
+        && (-90.0..=90.0).contains(&lat)
+        && (-180.0..=180.0).contains(&lon)
 }
 
 /// Great-circle distance in metres (haversine, mean Earth radius).
 /// `None` for invalid coordinates.
 pub fn haversine_m(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> Option<f64> {
-    if !valid_coords(lat1, lon1) || !valid_coords(lat2, lon2) { return None; }
+    if !valid_coords(lat1, lon1) || !valid_coords(lat2, lon2) {
+        return None;
+    }
     let radius = 6_371_008.8f64;
     let phi1 = lat1.to_radians();
     let phi2 = lat2.to_radians();
     let dphi = (lat2 - lat1).to_radians();
     let dlambda = (lon2 - lon1).to_radians();
-    let a = (dphi / 2.0).sin().powi(2)
-        + phi1.cos() * phi2.cos() * (dlambda / 2.0).sin().powi(2);
+    let a = (dphi / 2.0).sin().powi(2) + phi1.cos() * phi2.cos() * (dlambda / 2.0).sin().powi(2);
     Some(2.0 * radius * a.sqrt().clamp(0.0, 1.0).asin())
 }
 
 /// Initial bearing in degrees, 0 = north, clockwise. `None` if invalid.
 pub fn bearing_deg(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> Option<f64> {
-    if !valid_coords(lat1, lon1) || !valid_coords(lat2, lon2) { return None; }
+    if !valid_coords(lat1, lon1) || !valid_coords(lat2, lon2) {
+        return None;
+    }
     let phi1 = lat1.to_radians();
     let phi2 = lat2.to_radians();
     let dlambda = (lon2 - lon1).to_radians();
@@ -2704,20 +3256,29 @@ pub fn bearing_deg(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> Option<f64> {
 }
 
 pub fn compass_point(bearing: f64) -> &'static str {
-    const POINTS: [&str; 16] = ["N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE",
-        "S", "SSW", "SW", "WSW", "W", "WNW", "NW", "NNW"];
-    if !bearing.is_finite() { return ""; }
+    const POINTS: [&str; 16] = [
+        "N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE", "S", "SSW", "SW", "WSW", "W", "WNW",
+        "NW", "NNW",
+    ];
+    if !bearing.is_finite() {
+        return "";
+    }
     let index = (((bearing % 360.0) + 360.0) % 360.0 / 22.5).round() as usize % 16;
     POINTS[index]
 }
 
 /// Human distance in the user's units: metric m/km, imperial ft/mi.
 pub fn format_distance(metres: f64, imperial: bool) -> String {
-    if !metres.is_finite() || metres < 0.0 { return "unknown".to_string(); }
+    if !metres.is_finite() || metres < 0.0 {
+        return "unknown".to_string();
+    }
     if imperial {
         let feet = metres * 3.280_839_895;
-        if feet < 1000.0 { format!("{feet:.0} ft") }
-        else { format!("{:.2} mi", metres / 1609.344) }
+        if feet < 1000.0 {
+            format!("{feet:.0} ft")
+        } else {
+            format!("{:.2} mi", metres / 1609.344)
+        }
     } else if metres < 1000.0 {
         format!("{metres:.0} m")
     } else {
@@ -2726,12 +3287,17 @@ pub fn format_distance(metres: f64, imperial: bool) -> String {
 }
 
 /// "1.24 km \u{00b7} NE (45\u{00b0})" from here to there, or "" if invalid.
-pub fn distance_bearing_text(lat1: f64, lon1: f64, lat2: f64, lon2: f64,
-                             imperial: bool) -> String {
-    match (haversine_m(lat1, lon1, lat2, lon2),
-           bearing_deg(lat1, lon1, lat2, lon2)) {
-        (Some(m), Some(b)) => format!("{} \u{00b7} {} ({:.0}\u{00b0})",
-            format_distance(m, imperial), compass_point(b), b),
+pub fn distance_bearing_text(lat1: f64, lon1: f64, lat2: f64, lon2: f64, imperial: bool) -> String {
+    match (
+        haversine_m(lat1, lon1, lat2, lon2),
+        bearing_deg(lat1, lon1, lat2, lon2),
+    ) {
+        (Some(m), Some(b)) => format!(
+            "{} \u{00b7} {} ({:.0}\u{00b0})",
+            format_distance(m, imperial),
+            compass_point(b),
+            b
+        ),
         _ => String::new(),
     }
 }
@@ -2754,13 +3320,19 @@ pub fn hash_pin(pin: &str, salt_hex: &str) -> String {
 }
 
 pub fn verify_pin(pin: &str, salt_hex: &str, expected_hex: &str) -> bool {
-    if !pin_valid(pin) || expected_hex.trim().is_empty() { return false; }
+    if !pin_valid(pin) || expected_hex.trim().is_empty() {
+        return false;
+    }
     let actual = hash_pin(pin, salt_hex);
     let expected = expected_hex.trim().to_ascii_lowercase();
-    if actual.len() != expected.len() { return false; }
+    if actual.len() != expected.len() {
+        return false;
+    }
     // Constant-time-ish compare: no early exit on a mismatch.
     let mut diff = 0u8;
-    for (a, b) in actual.bytes().zip(expected.bytes()) { diff |= a ^ b; }
+    for (a, b) in actual.bytes().zip(expected.bytes()) {
+        diff |= a ^ b;
+    }
     diff == 0
 }
 
@@ -2772,7 +3344,9 @@ mod jni_bridge {
     use jni::JNIEnv;
 
     fn to_jstring(env: &mut JNIEnv, s: &str) -> jstring {
-        env.new_string(s).map(|v| v.into_raw()).unwrap_or(std::ptr::null_mut())
+        env.new_string(s)
+            .map(|v| v.into_raw())
+            .unwrap_or(std::ptr::null_mut())
     }
     fn from_jstring(env: &mut JNIEnv, s: &JString) -> String {
         env.get_string(s).map(|v| v.into()).unwrap_or_default()
@@ -2795,7 +3369,11 @@ mod jni_bridge {
         lon: f64,
         has_gps: bool,
     ) -> jstring {
-        let (la, lo) = if has_gps { (Some(lat), Some(lon)) } else { (None, None) };
+        let (la, lo) = if has_gps {
+            (Some(lat), Some(lon))
+        } else {
+            (None, None)
+        };
         to_jstring(&mut env, &stamp_text(taken_at, la, lo))
     }
 
@@ -2846,8 +3424,11 @@ mod jni_bridge {
         taken_at: i64,
         file_name: JString,
     ) -> jstring {
-        let key = upload_key(&from_jstring(&mut env, &project_name), taken_at,
-                             &from_jstring(&mut env, &file_name));
+        let key = upload_key(
+            &from_jstring(&mut env, &project_name),
+            taken_at,
+            &from_jstring(&mut env, &file_name),
+        );
         to_jstring(&mut env, &key)
     }
 
@@ -2860,27 +3441,36 @@ mod jni_bridge {
         let json = from_jstring(&mut env, &project_json);
         match report_html_from_json(&json) {
             Ok(html) => to_jstring(&mut env, &html),
-            Err(e) => to_jstring(&mut env, &format!("<!-- SiteCam: bad project JSON: {e} -->")),
+            Err(e) => to_jstring(
+                &mut env,
+                &format!("<!-- SiteCam: bad project JSON: {e} -->"),
+            ),
         }
     }
     #[no_mangle]
     pub extern "system" fn Java_io_github_hitduress67_sitecam_Native_reportHtmlOptions(
-        mut env: JNIEnv, _class: JClass,
-        project_json: JString, options_json: JString,
+        mut env: JNIEnv,
+        _class: JClass,
+        project_json: JString,
+        options_json: JString,
     ) -> jstring {
         let project = from_jstring(&mut env, &project_json);
         let options = from_jstring(&mut env, &options_json);
         match report_html_options_from_json(&project, &options) {
             Ok(html) => to_jstring(&mut env, &html),
-            Err(e) => to_jstring(&mut env,
-                &format!("<!-- SiteCam: bad report input: {e} -->")),
+            Err(e) => to_jstring(
+                &mut env,
+                &format!("<!-- SiteCam: bad report input: {e} -->"),
+            ),
         }
     }
 
     #[no_mangle]
     pub extern "system" fn Java_io_github_hitduress67_sitecam_Native_reportCaptureIds(
-        mut env: JNIEnv, _class: JClass,
-        project_json: JString, options_json: JString,
+        mut env: JNIEnv,
+        _class: JClass,
+        project_json: JString,
+        options_json: JString,
     ) -> jstring {
         let project = from_jstring(&mut env, &project_json);
         let options = from_jstring(&mut env, &options_json);
@@ -2892,22 +3482,26 @@ mod jni_bridge {
 
     #[no_mangle]
     pub extern "system" fn Java_io_github_hitduress67_sitecam_Native_invoiceHtml(
-        mut env: JNIEnv, _class: JClass,
-        project_json: JString, invoice_id: JString, branding_json: JString,
+        mut env: JNIEnv,
+        _class: JClass,
+        project_json: JString,
+        invoice_id: JString,
+        branding_json: JString,
     ) -> jstring {
         let project = from_jstring(&mut env, &project_json);
         let id = from_jstring(&mut env, &invoice_id);
         let branding = from_jstring(&mut env, &branding_json);
         match invoice_html_from_json(&project, &id, &branding) {
             Ok(html) => to_jstring(&mut env, &html),
-            Err(e) => to_jstring(&mut env,
-                &format!("<!-- SiteCam: {e} -->")),
+            Err(e) => to_jstring(&mut env, &format!("<!-- SiteCam: {e} -->")),
         }
     }
 
     #[no_mangle]
     pub extern "system" fn Java_io_github_hitduress67_sitecam_Native_invoiceTotalsJson(
-        mut env: JNIEnv, _class: JClass, invoice_json: JString,
+        mut env: JNIEnv,
+        _class: JClass,
+        invoice_json: JString,
     ) -> jstring {
         let json = from_jstring(&mut env, &invoice_json);
         to_jstring(&mut env, &invoice_totals_json(&json))
@@ -2915,7 +3509,9 @@ mod jni_bridge {
 
     #[no_mangle]
     pub extern "system" fn Java_io_github_hitduress67_sitecam_Native_formValidationJson(
-        mut env: JNIEnv, _class: JClass, form_json: JString,
+        mut env: JNIEnv,
+        _class: JClass,
+        form_json: JString,
     ) -> jstring {
         let json = from_jstring(&mut env, &form_json);
         to_jstring(&mut env, &form_validation_json(&json))
@@ -2923,14 +3519,18 @@ mod jni_bridge {
 
     #[no_mangle]
     pub extern "system" fn Java_io_github_hitduress67_sitecam_Native_builtinTemplatesJson(
-        mut env: JNIEnv, _class: JClass,
+        mut env: JNIEnv,
+        _class: JClass,
     ) -> jstring {
         to_jstring(&mut env, &builtin_templates_json())
     }
 
     #[no_mangle]
     pub extern "system" fn Java_io_github_hitduress67_sitecam_Native_parseTemplateJson(
-        mut env: JNIEnv, _class: JClass, name: JString, text: JString,
+        mut env: JNIEnv,
+        _class: JClass,
+        name: JString,
+        text: JString,
     ) -> jstring {
         let name = from_jstring(&mut env, &name);
         let text = from_jstring(&mut env, &text);
@@ -2940,28 +3540,37 @@ mod jni_bridge {
     /// Minor units, or i64::MIN when the amount does not parse.
     #[no_mangle]
     pub extern "system" fn Java_io_github_hitduress67_sitecam_Native_parseMoneyMinor(
-        mut env: JNIEnv, _class: JClass, text: JString,
+        mut env: JNIEnv,
+        _class: JClass,
+        text: JString,
     ) -> i64 {
         parse_money_minor(&from_jstring(&mut env, &text)).unwrap_or(i64::MIN)
     }
 
     #[no_mangle]
     pub extern "system" fn Java_io_github_hitduress67_sitecam_Native_parseQtyMilli(
-        mut env: JNIEnv, _class: JClass, text: JString,
+        mut env: JNIEnv,
+        _class: JClass,
+        text: JString,
     ) -> i64 {
         parse_qty_milli(&from_jstring(&mut env, &text)).unwrap_or(i64::MIN)
     }
 
     #[no_mangle]
     pub extern "system" fn Java_io_github_hitduress67_sitecam_Native_parsePercentBps(
-        mut env: JNIEnv, _class: JClass, text: JString,
+        mut env: JNIEnv,
+        _class: JClass,
+        text: JString,
     ) -> i64 {
         parse_percent_bps(&from_jstring(&mut env, &text)).unwrap_or(i64::MIN)
     }
 
     #[no_mangle]
     pub extern "system" fn Java_io_github_hitduress67_sitecam_Native_formatMoney(
-        mut env: JNIEnv, _class: JClass, minor: i64, currency: JString,
+        mut env: JNIEnv,
+        _class: JClass,
+        minor: i64,
+        currency: JString,
     ) -> jstring {
         let currency = from_jstring(&mut env, &currency);
         to_jstring(&mut env, &format_money(minor, &currency))
@@ -2969,13 +3578,18 @@ mod jni_bridge {
 
     #[no_mangle]
     pub extern "system" fn Java_io_github_hitduress67_sitecam_Native_formatQty(
-        mut env: JNIEnv, _class: JClass, qty_milli: i64,
+        mut env: JNIEnv,
+        _class: JClass,
+        qty_milli: i64,
     ) -> jstring {
         to_jstring(&mut env, &format_qty(qty_milli))
     }
     #[no_mangle]
     pub extern "system" fn Java_io_github_hitduress67_sitecam_Native_mentionsJson(
-        mut env: JNIEnv, _class: JClass, body: JString, crew_json: JString,
+        mut env: JNIEnv,
+        _class: JClass,
+        body: JString,
+        crew_json: JString,
     ) -> jstring {
         let body = from_jstring(&mut env, &body);
         let crew = from_jstring(&mut env, &crew_json);
@@ -2984,40 +3598,60 @@ mod jni_bridge {
 
     #[no_mangle]
     pub extern "system" fn Java_io_github_hitduress67_sitecam_Native_syncDecision(
-        mut env: JNIEnv, _class: JClass,
-        local_hash: JString, remote_hash: JString,
+        mut env: JNIEnv,
+        _class: JClass,
+        local_hash: JString,
+        remote_hash: JString,
         last_synced_hash: JString,
-        local_updated_at: i64, remote_updated_at: i64,
+        local_updated_at: i64,
+        remote_updated_at: i64,
     ) -> jstring {
         let local = from_jstring(&mut env, &local_hash);
         let remote = from_jstring(&mut env, &remote_hash);
         let last = from_jstring(&mut env, &last_synced_hash);
-        to_jstring(&mut env, sync_decision_str(&local, &remote, &last,
-            local_updated_at, remote_updated_at))
+        to_jstring(
+            &mut env,
+            sync_decision_str(&local, &remote, &last, local_updated_at, remote_updated_at),
+        )
     }
-
 
     #[no_mangle]
     #[allow(clippy::too_many_arguments)]
     pub extern "system" fn Java_io_github_hitduress67_sitecam_Native_syncDecisionState(
-        mut env: JNIEnv, _class: JClass,
-        local_hash: JString, remote_hash: JString,
-        last_local_hash: JString, last_remote_hash: JString,
-        local_updated_at: i64, remote_updated_at: i64,
+        mut env: JNIEnv,
+        _class: JClass,
+        local_hash: JString,
+        remote_hash: JString,
+        last_local_hash: JString,
+        last_remote_hash: JString,
+        local_updated_at: i64,
+        remote_updated_at: i64,
     ) -> jstring {
         let local = from_jstring(&mut env, &local_hash);
         let remote = from_jstring(&mut env, &remote_hash);
         let last_local = from_jstring(&mut env, &last_local_hash);
         let last_remote = from_jstring(&mut env, &last_remote_hash);
-        to_jstring(&mut env, decide_sync_state(&local, &remote,
-            &last_local, &last_remote,
-            local_updated_at, remote_updated_at).as_str())
+        to_jstring(
+            &mut env,
+            decide_sync_state(
+                &local,
+                &remote,
+                &last_local,
+                &last_remote,
+                local_updated_at,
+                remote_updated_at,
+            )
+            .as_str(),
+        )
     }
 
     #[no_mangle]
     pub extern "system" fn Java_io_github_hitduress67_sitecam_Native_conflictFileName(
-        mut env: JNIEnv, _class: JClass,
-        base: JString, at: i64, author: JString,
+        mut env: JNIEnv,
+        _class: JClass,
+        base: JString,
+        at: i64,
+        author: JString,
     ) -> jstring {
         let base = from_jstring(&mut env, &base);
         let author = from_jstring(&mut env, &author);
@@ -3026,8 +3660,10 @@ mod jni_bridge {
 
     #[no_mangle]
     pub extern "system" fn Java_io_github_hitduress67_sitecam_Native_zipValidationJson(
-        mut env: JNIEnv, _class: JClass,
-        entries_json: JString, kind: JString,
+        mut env: JNIEnv,
+        _class: JClass,
+        entries_json: JString,
+        kind: JString,
     ) -> jstring {
         let entries = from_jstring(&mut env, &entries_json);
         let kind = from_jstring(&mut env, &kind);
@@ -3036,8 +3672,10 @@ mod jni_bridge {
 
     #[no_mangle]
     pub extern "system" fn Java_io_github_hitduress67_sitecam_Native_integrityReportJson(
-        mut env: JNIEnv, _class: JClass,
-        project_json: JString, hashes_json: JString,
+        mut env: JNIEnv,
+        _class: JClass,
+        project_json: JString,
+        hashes_json: JString,
     ) -> jstring {
         let project = from_jstring(&mut env, &project_json);
         let hashes = from_jstring(&mut env, &hashes_json);
@@ -3046,7 +3684,9 @@ mod jni_bridge {
 
     #[no_mangle]
     pub extern "system" fn Java_io_github_hitduress67_sitecam_Native_webdavListingJson(
-        mut env: JNIEnv, _class: JClass, xml: JString,
+        mut env: JNIEnv,
+        _class: JClass,
+        xml: JString,
     ) -> jstring {
         let xml = from_jstring(&mut env, &xml);
         to_jstring(&mut env, &webdav_listing_json(&xml))
@@ -3054,7 +3694,9 @@ mod jni_bridge {
 
     #[no_mangle]
     pub extern "system" fn Java_io_github_hitduress67_sitecam_Native_s3ListingJson(
-        mut env: JNIEnv, _class: JClass, xml: JString,
+        mut env: JNIEnv,
+        _class: JClass,
+        xml: JString,
     ) -> jstring {
         let xml = from_jstring(&mut env, &xml);
         to_jstring(&mut env, &s3_listing_json(&xml))
@@ -3063,11 +3705,18 @@ mod jni_bridge {
     #[no_mangle]
     #[allow(clippy::too_many_arguments)]
     pub extern "system" fn Java_io_github_hitduress67_sitecam_Native_sigv4AuthorizationQuery(
-        mut env: JNIEnv, _class: JClass,
-        method: JString, host: JString, canonical_uri: JString,
-        canonical_query: JString, region: JString, access_key: JString,
-        secret_key: JString, payload_sha256_hex: JString,
-        amz_date: JString, date: JString,
+        mut env: JNIEnv,
+        _class: JClass,
+        method: JString,
+        host: JString,
+        canonical_uri: JString,
+        canonical_query: JString,
+        region: JString,
+        access_key: JString,
+        secret_key: JString,
+        payload_sha256_hex: JString,
+        amz_date: JString,
+        date: JString,
     ) -> jstring {
         let auth = sigv4_authorization_query(
             &from_jstring(&mut env, &method),
@@ -3086,45 +3735,66 @@ mod jni_bridge {
 
     #[no_mangle]
     pub extern "system" fn Java_io_github_hitduress67_sitecam_Native_serverFileUrl(
-        mut env: JNIEnv, _class: JClass,
-        server_type: JString, endpoint: JString,
-        bucket: JString, key: JString,
+        mut env: JNIEnv,
+        _class: JClass,
+        server_type: JString,
+        endpoint: JString,
+        bucket: JString,
+        key: JString,
     ) -> jstring {
         let server_type = from_jstring(&mut env, &server_type);
         let endpoint = from_jstring(&mut env, &endpoint);
         let bucket = from_jstring(&mut env, &bucket);
         let key = from_jstring(&mut env, &key);
-        to_jstring(&mut env,
-            &server_file_url(&server_type, &endpoint, &bucket, &key))
+        to_jstring(
+            &mut env,
+            &server_file_url(&server_type, &endpoint, &bucket, &key),
+        )
     }
 
     #[no_mangle]
     pub extern "system" fn Java_io_github_hitduress67_sitecam_Native_formatBytes(
-        mut env: JNIEnv, _class: JClass, bytes: i64,
+        mut env: JNIEnv,
+        _class: JClass,
+        bytes: i64,
     ) -> jstring {
         to_jstring(&mut env, &format_bytes(bytes))
     }
 
     #[no_mangle]
     pub extern "system" fn Java_io_github_hitduress67_sitecam_Native_initials(
-        mut env: JNIEnv, _class: JClass, name: JString,
+        mut env: JNIEnv,
+        _class: JClass,
+        name: JString,
     ) -> jstring {
         let name = from_jstring(&mut env, &name);
         to_jstring(&mut env, &initials_of(&name))
     }
     #[no_mangle]
     pub extern "system" fn Java_io_github_hitduress67_sitecam_Native_stampFormat(
-        mut env: JNIEnv, _class: JClass, taken_at: i64, lat: f64, lon: f64,
-        has_gps: bool, format: JString,
+        mut env: JNIEnv,
+        _class: JClass,
+        taken_at: i64,
+        lat: f64,
+        lon: f64,
+        has_gps: bool,
+        format: JString,
     ) -> jstring {
-        let (la, lo) = if has_gps { (Some(lat), Some(lon)) } else { (None, None) };
+        let (la, lo) = if has_gps {
+            (Some(lat), Some(lon))
+        } else {
+            (None, None)
+        };
         let format = from_jstring(&mut env, &format);
         to_jstring(&mut env, &stamp_text_with_format(taken_at, la, lo, &format))
     }
 
     #[no_mangle]
     pub extern "system" fn Java_io_github_hitduress67_sitecam_Native_searchJson(
-        mut env: JNIEnv, _class: JClass, projects_json: JString, query: JString,
+        mut env: JNIEnv,
+        _class: JClass,
+        projects_json: JString,
+        query: JString,
     ) -> jstring {
         let projects = from_jstring(&mut env, &projects_json);
         let query = from_jstring(&mut env, &query);
@@ -3133,7 +3803,10 @@ mod jni_bridge {
 
     #[no_mangle]
     pub extern "system" fn Java_io_github_hitduress67_sitecam_Native_filterCaptureIdsJson(
-        mut env: JNIEnv, _class: JClass, project_json: JString, filter_json: JString,
+        mut env: JNIEnv,
+        _class: JClass,
+        project_json: JString,
+        filter_json: JString,
     ) -> jstring {
         let project = from_jstring(&mut env, &project_json);
         let filter = from_jstring(&mut env, &filter_json);
@@ -3142,7 +3815,9 @@ mod jni_bridge {
 
     #[no_mangle]
     pub extern "system" fn Java_io_github_hitduress67_sitecam_Native_duplicatesJson(
-        mut env: JNIEnv, _class: JClass, projects_json: JString,
+        mut env: JNIEnv,
+        _class: JClass,
+        projects_json: JString,
     ) -> jstring {
         let projects = from_jstring(&mut env, &projects_json);
         to_jstring(&mut env, &duplicates_json(&projects))
@@ -3150,16 +3825,26 @@ mod jni_bridge {
 
     #[no_mangle]
     pub extern "system" fn Java_io_github_hitduress67_sitecam_Native_distanceBearing(
-        mut env: JNIEnv, _class: JClass, lat1: f64, lon1: f64, lat2: f64,
-        lon2: f64, imperial: bool,
+        mut env: JNIEnv,
+        _class: JClass,
+        lat1: f64,
+        lon1: f64,
+        lat2: f64,
+        lon2: f64,
+        imperial: bool,
     ) -> jstring {
-        to_jstring(&mut env,
-            &distance_bearing_text(lat1, lon1, lat2, lon2, imperial))
+        to_jstring(
+            &mut env,
+            &distance_bearing_text(lat1, lon1, lat2, lon2, imperial),
+        )
     }
 
     #[no_mangle]
     pub extern "system" fn Java_io_github_hitduress67_sitecam_Native_hashPin(
-        mut env: JNIEnv, _class: JClass, pin: JString, salt_hex: JString,
+        mut env: JNIEnv,
+        _class: JClass,
+        pin: JString,
+        salt_hex: JString,
     ) -> jstring {
         let pin = from_jstring(&mut env, &pin);
         let salt = from_jstring(&mut env, &salt_hex);
@@ -3168,7 +3853,10 @@ mod jni_bridge {
 
     #[no_mangle]
     pub extern "system" fn Java_io_github_hitduress67_sitecam_Native_verifyPin(
-        mut env: JNIEnv, _class: JClass, pin: JString, salt_hex: JString,
+        mut env: JNIEnv,
+        _class: JClass,
+        pin: JString,
+        salt_hex: JString,
         expected_hex: JString,
     ) -> bool {
         let pin = from_jstring(&mut env, &pin);
@@ -3177,7 +3865,6 @@ mod jni_bridge {
         verify_pin(&pin, &salt, &expected)
     }
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -3223,7 +3910,7 @@ mod tests {
 
     #[test]
     fn version_string_names_release() {
-        assert_eq!(version_string(), "SiteCam 0.6.0 \"Find\" (core)");
+        assert_eq!(version_string(), "SiteCam 1.0.0 \"Site Ready\" (core)");
     }
 
     #[test]
@@ -3324,7 +4011,11 @@ mod tests {
         older.taken_at -= 60;
         older.tags = vec!["After".into()];
         p.captures.push(older);
-        let ids: Vec<&str> = p.captures_newest_first().iter().map(|c| c.id.as_str()).collect();
+        let ids: Vec<&str> = p
+            .captures_newest_first()
+            .iter()
+            .map(|c| c.id.as_str())
+            .collect();
         assert_eq!(ids, ["c1", "c0"]);
         assert_eq!(p.captures_with_tag(" before ").len(), 1);
         assert_eq!(p.captures_with_tag("AFTER").len(), 1);
@@ -3380,9 +4071,15 @@ mod tests {
         );
         // A different secret must change the signature.
         let other = sigv4_authorization(
-            "PUT", "minio.example.com:9000",
-            "/bucket/Kitchen-refit/2026-12-20/IMG_1.jpg", "us-east-1",
-            "AKIDEXAMPLE", "wrongsecret", &payload, "20261220T084500Z", "20261220",
+            "PUT",
+            "minio.example.com:9000",
+            "/bucket/Kitchen-refit/2026-12-20/IMG_1.jpg",
+            "us-east-1",
+            "AKIDEXAMPLE",
+            "wrongsecret",
+            &payload,
+            "20261220T084500Z",
+            "20261220",
         );
         assert_ne!(auth, other);
     }
@@ -3423,7 +4120,9 @@ mod tests {
         let p = Project::from_json(
             r#"{"id":"x","name":"Old","created_at":0,"captures":[
                 {"id":"c","file_name":"IMG_9.jpg","taken_at":1,
-                 "latitude":null,"longitude":null}]}"#).unwrap();
+                 "latitude":null,"longitude":null}]}"#,
+        )
+        .unwrap();
         let c = &p.captures[0];
         assert_eq!(c.kind, "photo");
         assert!(c.markup_file.is_empty() && c.voice_file.is_empty());
@@ -3453,24 +4152,42 @@ mod tests {
         p.captures.push(after);
         let (b, a) = p.tagged_before_after().unwrap();
         assert_eq!((b.id.as_str(), a.id.as_str()), ("c1", "c2"));
-        assert!(p.add_pair(BeforeAfterPair {
-            id: "pr1".into(), label: "Boiler".into(),
-            before_id: "c1".into(), after_id: "c1".into(), created_at: 0,
-        }).is_err());
-        assert!(p.add_pair(BeforeAfterPair {
-            id: "pr1".into(), label: String::new(),
-            before_id: "c1".into(), after_id: "nope".into(), created_at: 0,
-        }).is_err());
+        assert!(p
+            .add_pair(BeforeAfterPair {
+                id: "pr1".into(),
+                label: "Boiler".into(),
+                before_id: "c1".into(),
+                after_id: "c1".into(),
+                created_at: 0,
+            })
+            .is_err());
+        assert!(p
+            .add_pair(BeforeAfterPair {
+                id: "pr1".into(),
+                label: String::new(),
+                before_id: "c1".into(),
+                after_id: "nope".into(),
+                created_at: 0,
+            })
+            .is_err());
         p.add_pair(BeforeAfterPair {
-            id: "pr1".into(), label: "Boiler".into(),
-            before_id: "c1".into(), after_id: "c2".into(), created_at: 0,
-        }).unwrap();
+            id: "pr1".into(),
+            label: "Boiler".into(),
+            before_id: "c1".into(),
+            after_id: "c2".into(),
+            created_at: 0,
+        })
+        .unwrap();
         assert_eq!(p.pair_for("c2").unwrap().id, "pr1");
         // Re-pairing replaces, and deleting a capture prunes the pair.
         p.add_pair(BeforeAfterPair {
-            id: "pr2".into(), label: String::new(),
-            before_id: "c2".into(), after_id: "c1".into(), created_at: 0,
-        }).unwrap();
+            id: "pr2".into(),
+            label: String::new(),
+            before_id: "c2".into(),
+            after_id: "c1".into(),
+            created_at: 0,
+        })
+        .unwrap();
         assert_eq!(p.pairs.len(), 1);
         p.remove_capture("c2");
         assert!(p.pairs.is_empty());
@@ -3492,14 +4209,32 @@ mod tests {
 
     #[test]
     fn measurement_validation_and_display() {
-        let m = Measurement { id: "m1".into(), label: "Wall".into(),
-            value: 2.400, unit: "m".into(), x1: 0.1, y1: 0.5, x2: 0.9, y2: 0.5 };
+        let m = Measurement {
+            id: "m1".into(),
+            label: "Wall".into(),
+            value: 2.400,
+            unit: "m".into(),
+            x1: 0.1,
+            y1: 0.5,
+            x2: 0.9,
+            y2: 0.5,
+        };
         assert!(m.is_valid());
         assert_eq!(m.display(), "Wall: 2.4 m");
-        let mut bad = m.clone(); bad.value = -1.0; assert!(!bad.is_valid());
-        let mut bad = m.clone(); bad.unit = "yards".into(); assert!(!bad.is_valid());
-        let mut bad = m.clone(); bad.x2 = 1.5; assert!(!bad.is_valid());
-        let plain = Measurement { label: String::new(), value: 15.0, ..m };
+        let mut bad = m.clone();
+        bad.value = -1.0;
+        assert!(!bad.is_valid());
+        let mut bad = m.clone();
+        bad.unit = "yards".into();
+        assert!(!bad.is_valid());
+        let mut bad = m.clone();
+        bad.x2 = 1.5;
+        assert!(!bad.is_valid());
+        let plain = Measurement {
+            label: String::new(),
+            value: 15.0,
+            ..m
+        };
         assert_eq!(plain.display(), "15 m");
     }
 
@@ -3511,11 +4246,17 @@ mod tests {
             c.id = id.into();
             p.captures.push(c);
         }
-        let mut seq = Walkthrough { id: "s1".into(), name: "Walk".into(),
+        let mut seq = Walkthrough {
+            id: "s1".into(),
+            name: "Walk".into(),
             capture_ids: vec!["c3".into(), "gone".into(), "c1".into(), "c3".into()],
-            created_at: 0 };
-        let ids: Vec<&str> = p.sequence_captures(&seq).iter()
-            .map(|c| c.id.as_str()).collect();
+            created_at: 0,
+        };
+        let ids: Vec<&str> = p
+            .sequence_captures(&seq)
+            .iter()
+            .map(|c| c.id.as_str())
+            .collect();
         assert_eq!(ids, ["c3", "c1"]);
         assert!(!seq.move_up(0));
         assert!(seq.move_up(2));
@@ -3541,20 +4282,49 @@ mod tests {
         p.captures[0].document_text = "Invoice 42".into();
         p.captures[0].add_code("EAN_13", "4006381333931", 0);
         p.captures[0].measurements.push(Measurement {
-            id: "m".into(), label: "Wall".into(), value: 2.4, unit: "m".into(),
-            x1: 0.0, y1: 0.0, x2: 1.0, y2: 0.0 });
-        p.add_pair(BeforeAfterPair { id: "pr".into(), label: "Boiler swap".into(),
-            before_id: "c1".into(), after_id: "c2".into(), created_at: 0 }).unwrap();
-        p.sequences.push(Walkthrough { id: "s".into(), name: "Arrival".into(),
-            capture_ids: vec!["c1".into(), "c2".into()], created_at: 0 });
-        let html = report_html_with_options(&p, &ReportOptions {
-            template: "detailed".into(), ..ReportOptions::default() });
-        for needle in ["IMG_1_markup.jpg", "Markup copy shown",
-                       "<audio controls", "IMG_1_voice.m4a",
-                       "boiler &lt;isolated&gt;", "Invoice 42",
-                       "4006381333931", "Measurement: Wall: 2.4 m",
-                       "Before / after", "Boiler swap",
-                       "Walkthrough: Arrival"] {
+            id: "m".into(),
+            label: "Wall".into(),
+            value: 2.4,
+            unit: "m".into(),
+            x1: 0.0,
+            y1: 0.0,
+            x2: 1.0,
+            y2: 0.0,
+        });
+        p.add_pair(BeforeAfterPair {
+            id: "pr".into(),
+            label: "Boiler swap".into(),
+            before_id: "c1".into(),
+            after_id: "c2".into(),
+            created_at: 0,
+        })
+        .unwrap();
+        p.sequences.push(Walkthrough {
+            id: "s".into(),
+            name: "Arrival".into(),
+            capture_ids: vec!["c1".into(), "c2".into()],
+            created_at: 0,
+        });
+        let html = report_html_with_options(
+            &p,
+            &ReportOptions {
+                template: "detailed".into(),
+                ..ReportOptions::default()
+            },
+        );
+        for needle in [
+            "IMG_1_markup.jpg",
+            "Markup copy shown",
+            "<audio controls",
+            "IMG_1_voice.m4a",
+            "boiler &lt;isolated&gt;",
+            "Invoice 42",
+            "4006381333931",
+            "Measurement: Wall: 2.4 m",
+            "Before / after",
+            "Boiler swap",
+            "Walkthrough: Arrival",
+        ] {
             assert!(html.contains(needle), "missing {needle}");
         }
         // Round-trip keeps the new fields.
@@ -3588,20 +4358,34 @@ mod tests {
 
     fn sample_invoice() -> Invoice {
         Invoice {
-            id: "inv1".into(), kind: "invoice".into(), number: "INV-001".into(),
-            client: "A. Client".into(), issue_date: "2026-12-20".into(),
-            due_date: "2027-01-03".into(), status: "draft".into(),
+            id: "inv1".into(),
+            kind: "invoice".into(),
+            number: "INV-001".into(),
+            client: "A. Client".into(),
+            issue_date: "2026-12-20".into(),
+            due_date: "2027-01-03".into(),
+            status: "draft".into(),
             currency: "£".into(),
             items: vec![
-                LineItem { description: "Labour".into(),
-                           qty_milli: 2500, unit_price_minor: 6000 },
-                LineItem { description: "Parts".into(),
-                           qty_milli: 1000, unit_price_minor: 4999 },
+                LineItem {
+                    description: "Labour".into(),
+                    qty_milli: 2500,
+                    unit_price_minor: 6000,
+                },
+                LineItem {
+                    description: "Parts".into(),
+                    qty_milli: 1000,
+                    unit_price_minor: 4999,
+                },
             ],
-            tax_rate_bps: 2000, discount_minor: 0,
-            bank_details: "Sort code 00-00-00".into(), notes: String::new(),
-            signoff_id: String::new(), created_at: 0,
-            author_id: String::new(), author_name: String::new(),
+            tax_rate_bps: 2000,
+            discount_minor: 0,
+            bank_details: "Sort code 00-00-00".into(),
+            notes: String::new(),
+            signoff_id: String::new(),
+            created_at: 0,
+            author_id: String::new(),
+            author_name: String::new(),
         }
     }
 
@@ -3616,10 +4400,16 @@ mod tests {
         assert_eq!(t.total_minor, 23999);
         // Line rounding half away from zero: 0.5 x 1p = 0.5p -> 1p;
         // credit line -0.5 x 1p -> -1p.
-        let half = LineItem { description: "x".into(),
-            qty_milli: 500, unit_price_minor: 1 };
+        let half = LineItem {
+            description: "x".into(),
+            qty_milli: 500,
+            unit_price_minor: 1,
+        };
         assert_eq!(half.total_minor(), 1);
-        let credit = LineItem { qty_milli: -500, ..half.clone() };
+        let credit = LineItem {
+            qty_milli: -500,
+            ..half.clone()
+        };
         assert_eq!(credit.total_minor(), -1);
         // Discount clamps at the subtotal; tax applies after discount.
         let mut inv2 = sample_invoice();
@@ -3649,28 +4439,48 @@ mod tests {
         let mut inv = sample_invoice();
         inv.signoff_id = "sig1".into();
         p.invoices.push(inv);
-        p.signoffs.push(Signoff { id: "sig1".into(), name: "J. Client".into(),
-            signed_at: 1_767_225_600, signature_file: "signature_1.png".into(),
-            context: "INV-001".into() });
-        let branding = Branding { company_name: "Acme <Plumbing>".into(),
-            header_colour: "#123456".into(), logo_data_uri: String::new() };
+        p.signoffs.push(Signoff {
+            id: "sig1".into(),
+            name: "J. Client".into(),
+            signed_at: 1_767_225_600,
+            signature_file: "signature_1.png".into(),
+            context: "INV-001".into(),
+        });
+        let branding = Branding {
+            company_name: "Acme <Plumbing>".into(),
+            header_colour: "#123456".into(),
+            logo_data_uri: String::new(),
+        };
         let html = invoice_html(&p, &p.invoices[0], &branding);
-        for needle in ["Invoice INV-001", "Acme &lt;Plumbing&gt;", "#123456",
-                       "£150.00", "£239.99", "Tax/VAT (20%)",
-                       "Sort code 00-00-00", "signature_1.png",
-                       "Signed by J. Client"] {
+        for needle in [
+            "Invoice INV-001",
+            "Acme &lt;Plumbing&gt;",
+            "#123456",
+            "£150.00",
+            "£239.99",
+            "Tax/VAT (20%)",
+            "Sort code 00-00-00",
+            "signature_1.png",
+            "Signed by J. Client",
+        ] {
             assert!(html.contains(needle), "missing {needle}");
         }
         // Bad colour falls back; estimate title differs.
-        let bad = Branding { header_colour: "red".into(), ..Branding::default() };
+        let bad = Branding {
+            header_colour: "red".into(),
+            ..Branding::default()
+        };
         assert_eq!(bad.colour(), "#E08A3C");
         let mut est = sample_invoice();
         est.kind = "estimate".into();
         assert_eq!(est.title(), "Estimate");
         // JSON entry point + unknown id.
         let via_json = invoice_html_from_json(
-            &p.to_json().unwrap(), "inv1",
-            &serde_json::to_string(&branding).unwrap()).unwrap();
+            &p.to_json().unwrap(),
+            "inv1",
+            &serde_json::to_string(&branding).unwrap(),
+        )
+        .unwrap();
         assert!(via_json.contains("INV-001"));
         assert!(invoice_html_from_json(&p.to_json().unwrap(), "nope", "").is_err());
     }
@@ -3687,7 +4497,9 @@ mod tests {
         form.items[0].done = true;
         assert!(!form.items[0].is_satisfied());
         assert!(form.items[0].tick_blocker().is_some());
-        assert!(form.validation_errors().iter()
+        assert!(form
+            .validation_errors()
+            .iter()
             .any(|e| e.contains("needs a photo")));
         form.items[0].photo_capture_id = "c1".into();
         assert!(form.items[0].is_satisfied());
@@ -3721,12 +4533,15 @@ mod tests {
 
     #[test]
     fn custom_template_line_parsing() {
-        let t = parse_template_lines("Boiler swap",
+        let t = parse_template_lines(
+            "Boiler swap",
             "Old boiler removed | check | required | photo\n\
              Serial number | text | required\n\
              Pressure (bar) | number\n\
              \n\
-             Customer happy | yesno | required").unwrap();
+             Customer happy | yesno | required",
+        )
+        .unwrap();
         assert_eq!(t.items.len(), 4);
         assert!(t.items[0].required && t.items[0].required_photo);
         assert_eq!(t.items[2].kind, "number");
@@ -3750,24 +4565,43 @@ mod tests {
         later.transcript = "secret transcript".into();
         p.captures.push(later);
         p.forms.push(FormInstance::from_template(
-            "f1", &builtin_form_templates()[2], 0));
-        p.signoffs.push(Signoff { id: "s1".into(), name: "J. Client".into(),
-            signed_at: 1_767_225_600, signature_file: "signature_1.png".into(),
-            context: String::new() });
-        let branding = Branding { company_name: "Acme Plumbing".into(),
+            "f1",
+            &builtin_form_templates()[2],
+            0,
+        ));
+        p.signoffs.push(Signoff {
+            id: "s1".into(),
+            name: "J. Client".into(),
+            signed_at: 1_767_225_600,
+            signature_file: "signature_1.png".into(),
+            context: String::new(),
+        });
+        let branding = Branding {
+            company_name: "Acme Plumbing".into(),
             header_colour: "#0055AA".into(),
-            logo_data_uri: "data:image/png;base64,iVBORw0=".into() };
+            logo_data_uri: "data:image/png;base64,iVBORw0=".into(),
+        };
 
         // Tag filter + transcripts off + client template.
         let opts = ReportOptions {
-            template: "client".into(), tag: "AFTER".into(),
-            include_transcripts: false, branding: branding.clone(),
-            ..ReportOptions::default() };
+            template: "client".into(),
+            tag: "AFTER".into(),
+            include_transcripts: false,
+            branding: branding.clone(),
+            ..ReportOptions::default()
+        };
         assert_eq!(opts.included_capture_ids(&p), ["c2"]);
         let html = report_html_with_options(&p, &opts);
-        for needle in ["Acme Plumbing", "#0055AA", "data:image/png",
-                       "client update", "Later note", "Form: Snagging",
-                       "signature_1.png", "1 of 2 capture(s)"] {
+        for needle in [
+            "Acme Plumbing",
+            "#0055AA",
+            "data:image/png",
+            "client update",
+            "Later note",
+            "Form: Snagging",
+            "signature_1.png",
+            "1 of 2 capture(s)",
+        ] {
             assert!(html.contains(needle), "missing {needle}");
         }
         assert!(!html.contains("secret transcript"));
@@ -3776,31 +4610,35 @@ mod tests {
 
         // Date range filter.
         let opts = ReportOptions {
-            from_at: Some(1_767_225_600), to_at: Some(1_767_225_600),
-            ..ReportOptions::default() };
+            from_at: Some(1_767_225_600),
+            to_at: Some(1_767_225_600),
+            ..ReportOptions::default()
+        };
         assert_eq!(opts.included_capture_ids(&p), ["c1"]);
 
         // Sections off.
         let opts = ReportOptions {
-            include_checklist: false, include_forms: false,
-            include_signoff: false, ..ReportOptions::default() };
+            include_checklist: false,
+            include_forms: false,
+            include_signoff: false,
+            ..ReportOptions::default()
+        };
         let html = report_html_with_options(&p, &opts);
         assert!(!html.contains("Isolate water"));
         assert!(!html.contains("Form: Snagging"));
         assert!(!html.contains("signature_1.png"));
 
         // JSON entry points agree.
-        let ids = report_capture_ids_from_json(&p.to_json().unwrap(),
-            r#"{"tag":"before"}"#).unwrap();
+        let ids =
+            report_capture_ids_from_json(&p.to_json().unwrap(), r#"{"tag":"before"}"#).unwrap();
         assert_eq!(ids, "[\"c1\"]");
-        let html = report_html_options_from_json(&p.to_json().unwrap(),
-            r#"{"template":"detailed"}"#).unwrap();
+        let html =
+            report_html_options_from_json(&p.to_json().unwrap(), r#"{"template":"detailed"}"#)
+                .unwrap();
         assert!(html.contains("detailed template"));
         // Old project JSON still loads with empty 0.4 collections.
-        let old = Project::from_json(
-            r#"{"id":"x","name":"Old","created_at":0}"#).unwrap();
-        assert!(old.forms.is_empty() && old.invoices.is_empty()
-            && old.signoffs.is_empty());
+        let old = Project::from_json(r#"{"id":"x","name":"Old","created_at":0}"#).unwrap();
+        assert!(old.forms.is_empty() && old.invoices.is_empty() && old.signoffs.is_empty());
         // Deleting a form's photo capture unticks the required item.
         let mut p2 = p.clone();
         p2.forms[0].items[0].done = true;
@@ -3811,8 +4649,13 @@ mod tests {
     }
 
     fn crew_member(id: &str, name: &str, role: &str) -> CrewMember {
-        CrewMember { id: id.into(), name: name.into(), role: role.into(),
-            colour: "#0055AA".into(), created_at: 0 }
+        CrewMember {
+            id: id.into(),
+            name: name.into(),
+            role: role.into(),
+            colour: "#0055AA".into(),
+            created_at: 0,
+        }
     }
 
     #[test]
@@ -3842,53 +4685,94 @@ mod tests {
         let ids = parse_mentions(
             "@Jo Smith and @sam please check; @\"Jane Smith\" too. \
              @Jo again, @nobody, mail jo@sam.example",
-            &crew);
+            &crew,
+        );
         assert_eq!(ids, ["jo", "sam", "jane"]);
         // Ambiguous first name resolves to nobody.
-        let crew2 = vec![crew_member("1", "Jo A", "crew"),
-                         crew_member("2", "Jo B", "crew")];
+        let crew2 = vec![
+            crew_member("1", "Jo A", "crew"),
+            crew_member("2", "Jo B", "crew"),
+        ];
         assert!(parse_mentions("@Jo hi", &crew2).is_empty());
-        assert_eq!(mentions_json("@Sam hi",
-            &serde_json::to_string(&crew).unwrap()), "[\"sam\"]");
+        assert_eq!(
+            mentions_json("@Sam hi", &serde_json::to_string(&crew).unwrap()),
+            "[\"sam\"]"
+        );
     }
 
     #[test]
     fn comments_feed_and_activity_cap() {
         let mut p = sample();
         p.crew.push(crew_member("jo", "Jo Smith", "admin"));
-        p.comments.push(Comment { id: "m2".into(), capture_id: "c1".into(),
-            author_id: "jo".into(), author_name: "Jo Smith".into(),
-            body: "second".into(), created_at: 20, edited_at: 0,
-            mentions: Vec::new() });
-        p.comments.push(Comment { id: "m1".into(), capture_id: "c1".into(),
-            author_id: "jo".into(), author_name: "Jo Smith".into(),
-            body: "first".into(), created_at: 10, edited_at: 15,
-            mentions: vec!["jo".into()] });
-        p.comments.push(Comment { id: "m3".into(), capture_id: String::new(),
-            author_id: String::new(), author_name: "Sam".into(),
-            body: "project note".into(), created_at: 30, edited_at: 0,
-            mentions: Vec::new() });
-        let thread: Vec<&str> = p.comments_for("c1").iter()
-            .map(|c| c.body.as_str()).collect();
+        p.comments.push(Comment {
+            id: "m2".into(),
+            capture_id: "c1".into(),
+            author_id: "jo".into(),
+            author_name: "Jo Smith".into(),
+            body: "second".into(),
+            created_at: 20,
+            edited_at: 0,
+            mentions: Vec::new(),
+        });
+        p.comments.push(Comment {
+            id: "m1".into(),
+            capture_id: "c1".into(),
+            author_id: "jo".into(),
+            author_name: "Jo Smith".into(),
+            body: "first".into(),
+            created_at: 10,
+            edited_at: 15,
+            mentions: vec!["jo".into()],
+        });
+        p.comments.push(Comment {
+            id: "m3".into(),
+            capture_id: String::new(),
+            author_id: String::new(),
+            author_name: "Sam".into(),
+            body: "project note".into(),
+            created_at: 30,
+            edited_at: 0,
+            mentions: Vec::new(),
+        });
+        let thread: Vec<&str> = p
+            .comments_for("c1")
+            .iter()
+            .map(|c| c.body.as_str())
+            .collect();
         assert_eq!(thread, ["first", "second"]);
         assert_eq!(p.comments_for("").len(), 1);
         for i in 0..505 {
-            p.log_activity(ActivityEvent { id: format!("e{i}"),
-                kind: "capture".into(), actor_id: String::new(),
-                actor_name: "Jo".into(), detail: format!("event {i}"),
-                capture_id: String::new(), created_at: i });
+            p.log_activity(ActivityEvent {
+                id: format!("e{i}"),
+                kind: "capture".into(),
+                actor_id: String::new(),
+                actor_name: "Jo".into(),
+                detail: format!("event {i}"),
+                capture_id: String::new(),
+                created_at: i,
+            });
         }
         assert_eq!(p.activity.len(), 500);
         assert_eq!(p.feed_newest_first()[0].detail, "event 504");
         // Report shows comments + author, client hides activity.
         p.captures[0].author_name = "Jo Smith".into();
         let html = report_html(&p);
-        for needle in ["By Jo Smith", "first", "project note",
-                       "Activity", "event 504"] {
+        for needle in [
+            "By Jo Smith",
+            "first",
+            "project note",
+            "Activity",
+            "event 504",
+        ] {
             assert!(html.contains(needle), "missing {needle}");
         }
-        let client = report_html_with_options(&p, &ReportOptions {
-            template: "client".into(), ..ReportOptions::default() });
+        let client = report_html_with_options(
+            &p,
+            &ReportOptions {
+                template: "client".into(),
+                ..ReportOptions::default()
+            },
+        );
         assert!(client.contains("project note"));
         assert!(!client.contains("event 504"));
         // Deleting a capture removes its comments, keeps project ones.
@@ -3896,10 +4780,13 @@ mod tests {
         assert!(p.comments_for("c1").is_empty());
         assert_eq!(p.comments_for("").len(), 1);
         // Old JSON defaults the 0.5 collections.
-        let old = Project::from_json(
-            r#"{"id":"x","name":"Old","created_at":0}"#).unwrap();
-        assert!(old.crew.is_empty() && old.comments.is_empty()
-            && old.activity.is_empty() && old.updated_at == 0);
+        let old = Project::from_json(r#"{"id":"x","name":"Old","created_at":0}"#).unwrap();
+        assert!(
+            old.crew.is_empty()
+                && old.comments.is_empty()
+                && old.activity.is_empty()
+                && old.updated_at == 0
+        );
     }
 
     #[test]
@@ -3920,15 +4807,23 @@ mod tests {
         assert_eq!(decide_sync("a", "b", "", 9, 5), ConflictPushWins);
         assert!(decide_sync("a", "b", "z", 9, 5).is_conflict());
         assert_eq!(sync_decision_str("a", "z", "z", 1, 1), "push");
-        assert_eq!(conflict_file_name("project.json", 1_767_225_600, "Jo Smith"),
-            "project.conflict-20260101-000000-jo-smith.json");
+        assert_eq!(
+            conflict_file_name("project.json", 1_767_225_600, "Jo Smith"),
+            "project.conflict-20260101-000000-jo-smith.json"
+        );
     }
 
     #[test]
     fn zip_validation_accepts_and_rejects() {
-        let ok: Vec<String> = ["sitecam-manifest.json", "project.json",
-            "IMG_1.jpg", "IMG_1.jpg.json"].iter().map(|s| s.to_string())
-            .collect();
+        let ok: Vec<String> = [
+            "sitecam-manifest.json",
+            "project.json",
+            "IMG_1.jpg",
+            "IMG_1.jpg.json",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
         assert!(validate_zip_entries(&ok, "project").is_ok());
         for bad in [
             vec!["project.json", "sitecam-manifest.json", "../evil"],
@@ -3937,18 +4832,23 @@ mod tests {
             vec!["project.json", "project.json", "sitecam-manifest.json"],
             vec!["IMG_1.jpg"],
         ] {
-            let entries: Vec<String> =
-                bad.iter().map(|s| s.to_string()).collect();
-            assert!(validate_zip_entries(&entries, "project").is_err(),
-                "should reject {bad:?}");
+            let entries: Vec<String> = bad.iter().map(|s| s.to_string()).collect();
+            assert!(
+                validate_zip_entries(&entries, "project").is_err(),
+                "should reject {bad:?}"
+            );
         }
-        let backup: Vec<String> = ["sitecam-backup.json",
-            "projects/p1/project.json", "projects/p1/IMG_1.jpg"]
-            .iter().map(|s| s.to_string()).collect();
+        let backup: Vec<String> = [
+            "sitecam-backup.json",
+            "projects/p1/project.json",
+            "projects/p1/IMG_1.jpg",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
         assert!(validate_zip_entries(&backup, "backup").is_ok());
         assert!(validate_zip_entries(&backup, "project").is_err());
-        let json = zip_validation_json(
-            r#"["project.json","sitecam-manifest.json"]"#, "project");
+        let json = zip_validation_json(r#"["project.json","sitecam-manifest.json"]"#, "project");
         assert!(json.contains("\"ok\":true"), "{json}");
     }
 
@@ -3971,14 +4871,15 @@ mod tests {
         hashes.insert("IMG_1.jpg".to_string(), sha256_hex(b"fake-jpeg"));
         hashes.insert("IMG_4.jpg".to_string(), sha256_hex(b"whatever"));
         let report = integrity_report(&p, &hashes);
-        let statuses: Vec<&str> = report.iter()
-            .map(|e| e.status.as_str()).collect();
+        let statuses: Vec<&str> = report.iter().map(|e| e.status.as_str()).collect();
         assert_eq!(statuses, ["ok", "missing", "removed", "no_hash"]);
         // Tampered file is a mismatch.
         hashes.insert("IMG_1.jpg".to_string(), sha256_hex(b"tampered"));
         assert_eq!(integrity_report(&p, &hashes)[0].status, "mismatch");
-        let json = integrity_report_json(&p.to_json().unwrap(),
-            &serde_json::to_string(&hashes).unwrap());
+        let json = integrity_report_json(
+            &p.to_json().unwrap(),
+            &serde_json::to_string(&hashes).unwrap(),
+        );
         assert!(json.contains("\"mismatch\":1"), "{json}");
         assert!(json.contains("\"removed\":1"), "{json}");
     }
@@ -4012,10 +4913,12 @@ mod tests {
         </ListBucketResult>"#;
         let entries = parse_s3_listing(s3);
         assert_eq!(entries.len(), 3);
-        assert!(entries.iter().any(|e| e.is_dir
-            && e.path == "Kitchen-refit/"));
-        assert!(entries.iter().any(|e| e.name == "project.json"
-            && e.size == 4321));
+        assert!(entries
+            .iter()
+            .any(|e| e.is_dir && e.path == "Kitchen-refit/"));
+        assert!(entries
+            .iter()
+            .any(|e| e.name == "project.json" && e.size == 4321));
         assert!(webdav_listing_json(dav).contains("Kitchen refit"));
         assert!(s3_listing_json(s3).contains("IMG_1.jpg"));
     }
@@ -4023,25 +4926,63 @@ mod tests {
     #[test]
     fn sigv4_query_signing_and_share_urls() {
         // Empty query must reproduce the pre-0.5 signature exactly.
-        let plain = sigv4_authorization("GET", "example.com", "/bucket",
-            "us-east-1", "AKID", "secret", &sha256_hex(b""),
-            "20261220T090000Z", "20261220");
-        let empty_query = sigv4_authorization_query("GET", "example.com",
-            "/bucket", "", "us-east-1", "AKID", "secret",
-            &sha256_hex(b""), "20261220T090000Z", "20261220");
+        let plain = sigv4_authorization(
+            "GET",
+            "example.com",
+            "/bucket",
+            "us-east-1",
+            "AKID",
+            "secret",
+            &sha256_hex(b""),
+            "20261220T090000Z",
+            "20261220",
+        );
+        let empty_query = sigv4_authorization_query(
+            "GET",
+            "example.com",
+            "/bucket",
+            "",
+            "us-east-1",
+            "AKID",
+            "secret",
+            &sha256_hex(b""),
+            "20261220T090000Z",
+            "20261220",
+        );
         assert_eq!(plain, empty_query);
-        let listed = sigv4_authorization_query("GET", "example.com",
-            "/bucket", "delimiter=%2F&list-type=2", "us-east-1", "AKID",
-            "secret", &sha256_hex(b""), "20261220T090000Z", "20261220");
+        let listed = sigv4_authorization_query(
+            "GET",
+            "example.com",
+            "/bucket",
+            "delimiter=%2F&list-type=2",
+            "us-east-1",
+            "AKID",
+            "secret",
+            &sha256_hex(b""),
+            "20261220T090000Z",
+            "20261220",
+        );
         assert_ne!(plain, listed);
         assert!(listed.starts_with("AWS4-HMAC-SHA256 Credential=AKID/"));
 
-        assert_eq!(server_file_url("webdav", "https://dav.example.com/files/",
-            "", "Kitchen refit/2026-12-20/IMG 1.jpg"),
-            "https://dav.example.com/files/Kitchen%20refit/2026-12-20/IMG%201.jpg");
-        assert_eq!(server_file_url("s3", "https://minio.example.com:9000",
-            "site photos", "Kitchen/project.json"),
-            "https://minio.example.com:9000/site%20photos/Kitchen/project.json");
+        assert_eq!(
+            server_file_url(
+                "webdav",
+                "https://dav.example.com/files/",
+                "",
+                "Kitchen refit/2026-12-20/IMG 1.jpg"
+            ),
+            "https://dav.example.com/files/Kitchen%20refit/2026-12-20/IMG%201.jpg"
+        );
+        assert_eq!(
+            server_file_url(
+                "s3",
+                "https://minio.example.com:9000",
+                "site photos",
+                "Kitchen/project.json"
+            ),
+            "https://minio.example.com:9000/site%20photos/Kitchen/project.json"
+        );
         assert_eq!(format_bytes(512), "512 B");
         assert_eq!(format_bytes(12_400), "12.4 KB");
         assert_eq!(format_bytes(3_100_000), "3.1 MB");
@@ -4053,27 +4994,39 @@ mod tests {
         use SyncDecision::*;
         // Local activity-log append after a pull: local differs from
         // remote but neither side changed since the recorded state.
-        assert_eq!(decide_sync_state("l2", "r1", "l2", "r1", 5, 5),
-            UpToDate);
+        assert_eq!(decide_sync_state("l2", "r1", "l2", "r1", 5, 5), UpToDate);
         assert_eq!(decide_sync_state("l3", "r1", "l2", "r1", 6, 5), Push);
         assert_eq!(decide_sync_state("l2", "r2", "l2", "r1", 5, 6), Pull);
-        assert_eq!(decide_sync_state("l3", "r2", "l2", "r1", 9, 6),
-            ConflictPushWins);
-        assert_eq!(decide_sync_state("a", "b", "", "", 1, 9),
-            ConflictPullWins);
+        assert_eq!(
+            decide_sync_state("l3", "r2", "l2", "r1", 9, 6),
+            ConflictPushWins
+        );
+        assert_eq!(decide_sync_state("a", "b", "", "", 1, 9), ConflictPullWins);
     }
     fn capture(id: &str, note: &str, taken_at: i64) -> Capture {
         Capture {
-            id: id.into(), file_name: format!("{id}.jpg"),
-            stamped_file: String::new(), taken_at,
-            latitude: None, longitude: None, note: note.into(),
-            tags: Vec::new(), sha256: String::new(), kind: "photo".into(),
-            markup_file: String::new(), scan_file: String::new(),
-            voice_file: String::new(), transcript: String::new(),
-            document_text: String::new(), codes: Vec::new(),
-            measurements: Vec::new(), author_id: String::new(),
-            author_name: String::new(), thumbnail_file: String::new(),
-            original_removed: false, favourite: false,
+            id: id.into(),
+            file_name: format!("{id}.jpg"),
+            stamped_file: String::new(),
+            taken_at,
+            latitude: None,
+            longitude: None,
+            note: note.into(),
+            tags: Vec::new(),
+            sha256: String::new(),
+            kind: "photo".into(),
+            markup_file: String::new(),
+            scan_file: String::new(),
+            voice_file: String::new(),
+            transcript: String::new(),
+            document_text: String::new(),
+            codes: Vec::new(),
+            measurements: Vec::new(),
+            author_id: String::new(),
+            author_name: String::new(),
+            thumbnail_file: String::new(),
+            original_removed: false,
+            favourite: false,
         }
     }
 
@@ -4091,7 +5044,9 @@ mod tests {
         let p = Project::from_json(
             r#"{"id":"x","name":"Old","created_at":0,
                 "captures":[{"id":"c","file_name":"a.jpg","taken_at":1,
-                             "latitude":null,"longitude":null}]}"#).unwrap();
+                             "latitude":null,"longitude":null}]}"#,
+        )
+        .unwrap();
         assert_eq!(p.status, "active");
         assert!(p.cover_capture_id.is_empty() && !p.captures[0].favourite);
     }
@@ -4109,13 +5064,22 @@ mod tests {
         let mut p = sample(); // Kitchen refit, client A. Client, capture "Before & after"
         p.captures[0].tags = vec!["boiler".into()];
         p.captures[0].codes.push(CodeScan {
-            format: "QR_CODE".into(), value: "BOILER-42".into(), scanned_at: 1 });
+            format: "QR_CODE".into(),
+            value: "BOILER-42".into(),
+            scanned_at: 1,
+        });
         let mut q = Project::new("p2", "Bathroom", 10);
         q.captures.push(capture("c9", "boiler room door", 99));
         q.comments.push(Comment {
-            id: "m1".into(), capture_id: String::new(), author_id: "u1".into(),
-            author_name: "Sam".into(), body: "Boiler serviced".into(),
-            created_at: 50, edited_at: 0, mentions: Vec::new() });
+            id: "m1".into(),
+            capture_id: String::new(),
+            author_id: "u1".into(),
+            author_name: "Sam".into(),
+            body: "Boiler serviced".into(),
+            created_at: 50,
+            edited_at: 0,
+            mentions: Vec::new(),
+        });
         let projects = vec![p, q];
 
         assert!(search_projects(&projects, "  ").is_empty());
@@ -4132,7 +5096,8 @@ mod tests {
         assert!(search_projects(&projects, "kitchen bathroom").is_empty());
         // Code value is searchable, punctuation splits tokens.
         assert!(search_projects(&projects, "BOILER-42")
-            .iter().any(|h| h.capture_id == "c1"));
+            .iter()
+            .any(|h| h.capture_id == "c1"));
         // JSON wrapper round-trips and tolerates junk.
         let json = serde_json::to_string(&projects).unwrap();
         assert!(search_json(&json, "boiler").contains("\"c1\""));
@@ -4143,15 +5108,27 @@ mod tests {
     fn search_finds_invoices() {
         let mut p = sample();
         p.invoices.push(Invoice {
-            id: "i1".into(), kind: "invoice".into(), number: "INV-7".into(),
-            client: "A. Client".into(), issue_date: "2026-12-20".into(),
-            due_date: String::new(), status: "sent".into(),
+            id: "i1".into(),
+            kind: "invoice".into(),
+            number: "INV-7".into(),
+            client: "A. Client".into(),
+            issue_date: "2026-12-20".into(),
+            due_date: String::new(),
+            status: "sent".into(),
             currency: "\u{00a3}".into(),
-            items: vec![LineItem { description: "Replace boiler".into(),
-                qty_milli: 1000, unit_price_minor: 50_000 }],
-            tax_rate_bps: 2000, discount_minor: 0, bank_details: String::new(),
-            notes: String::new(), signoff_id: String::new(), created_at: 5,
-            author_id: String::new(), author_name: String::new(),
+            items: vec![LineItem {
+                description: "Replace boiler".into(),
+                qty_milli: 1000,
+                unit_price_minor: 50_000,
+            }],
+            tax_rate_bps: 2000,
+            discount_minor: 0,
+            bank_details: String::new(),
+            notes: String::new(),
+            signoff_id: String::new(),
+            created_at: 5,
+            author_id: String::new(),
+            author_name: String::new(),
         });
         let hits = search_projects(&[p], "INV-7");
         assert_eq!(hits.len(), 1);
@@ -4163,36 +5140,59 @@ mod tests {
     fn capture_filter_combinations_and_sort() {
         let mut p = Project::new("p", "P", 0);
         let mut a = capture("a", "", 100);
-        a.tags = vec!["Before".into()]; a.author_name = "Sam".into();
+        a.tags = vec!["Before".into()];
+        a.author_name = "Sam".into();
         let mut b = capture("b", "", 200);
-        b.kind = "video".into(); b.file_name = "b.mp4".into();
-        b.favourite = true; b.author_name = "Jo".into();
+        b.kind = "video".into();
+        b.file_name = "b.mp4".into();
+        b.favourite = true;
+        b.author_name = "Jo".into();
         let mut c = capture("c", "", 300);
-        c.tags = vec!["before".into()]; c.favourite = true;
+        c.tags = vec!["before".into()];
+        c.favourite = true;
         p.captures = vec![a, b, c];
 
         let all = CaptureFilter::default();
         assert_eq!(filter_capture_ids(&p, &all), ["c", "b", "a"]);
-        let oldest = CaptureFilter { sort: "oldest".into(), ..Default::default() };
+        let oldest = CaptureFilter {
+            sort: "oldest".into(),
+            ..Default::default()
+        };
         assert_eq!(filter_capture_ids(&p, &oldest), ["a", "b", "c"]);
-        let fav = CaptureFilter { favourites_only: true, ..Default::default() };
+        let fav = CaptureFilter {
+            favourites_only: true,
+            ..Default::default()
+        };
         assert_eq!(filter_capture_ids(&p, &fav), ["c", "b"]);
-        let tagged = CaptureFilter { tag: "before".into(),
-            favourites_only: true, ..Default::default() };
+        let tagged = CaptureFilter {
+            tag: "before".into(),
+            favourites_only: true,
+            ..Default::default()
+        };
         assert_eq!(filter_capture_ids(&p, &tagged), ["c"]);
-        let range = CaptureFilter { from_at: Some(150), to_at: Some(250),
-            ..Default::default() };
+        let range = CaptureFilter {
+            from_at: Some(150),
+            to_at: Some(250),
+            ..Default::default()
+        };
         assert_eq!(filter_capture_ids(&p, &range), ["b"]);
-        let video = CaptureFilter { kind: "video".into(), ..Default::default() };
+        let video = CaptureFilter {
+            kind: "video".into(),
+            ..Default::default()
+        };
         assert_eq!(filter_capture_ids(&p, &video), ["b"]);
-        let author = CaptureFilter { author: "sa".into(), ..Default::default() };
+        let author = CaptureFilter {
+            author: "sa".into(),
+            ..Default::default()
+        };
         assert_eq!(filter_capture_ids(&p, &author), ["a"]);
-        let fav_first = CaptureFilter { sort: "favourites_first".into(),
-            ..Default::default() };
+        let fav_first = CaptureFilter {
+            sort: "favourites_first".into(),
+            ..Default::default()
+        };
         assert_eq!(filter_capture_ids(&p, &fav_first), ["c", "b", "a"]);
         // JSON wrapper.
-        let ids = filter_capture_ids_json(&p.to_json().unwrap(),
-            r#"{"favourites_only":true}"#);
+        let ids = filter_capture_ids_json(&p.to_json().unwrap(), r#"{"favourites_only":true}"#);
         assert_eq!(ids, "[\"c\",\"b\"]");
         assert_eq!(filter_capture_ids_json("junk", "{}"), "[]");
     }
@@ -4200,10 +5200,13 @@ mod tests {
     #[test]
     fn duplicates_group_by_hash_across_projects() {
         let mut p = Project::new("p1", "One", 0);
-        let mut a = capture("a", "", 10); a.sha256 = "ABC".into();
-        let mut b = capture("b", "", 20); b.sha256 = "abc".into();
+        let mut a = capture("a", "", 10);
+        a.sha256 = "ABC".into();
+        let mut b = capture("b", "", 20);
+        b.sha256 = "abc".into();
         let no_hash = capture("c", "", 30);
-        let mut no_hash2 = capture("d", "", 40); no_hash2.sha256 = "  ".into();
+        let mut no_hash2 = capture("d", "", 40);
+        no_hash2.sha256 = "  ".into();
         p.captures = vec![a, no_hash];
         let mut q = Project::new("p2", "Two", 0);
         q.captures = vec![b, no_hash2];
@@ -4246,8 +5249,9 @@ mod tests {
     #[test]
     fn pin_hash_and_verify() {
         assert!(pin_valid("1234") && pin_valid("12345678"));
-        assert!(!pin_valid("123") && !pin_valid("123456789")
-            && !pin_valid("12a4") && !pin_valid(""));
+        assert!(
+            !pin_valid("123") && !pin_valid("123456789") && !pin_valid("12a4") && !pin_valid("")
+        );
         let hash = hash_pin("2468", "aabbcc");
         assert_eq!(hash.len(), 64);
         assert!(verify_pin("2468", "aabbcc", &hash));
@@ -4260,14 +5264,59 @@ mod tests {
     #[test]
     fn stamp_formats() {
         let at = 1_767_225_600; // 2026-01-01 00:00:00 UTC
-        assert_eq!(stamp_text_with_format(at, Some(1.0), Some(2.0), "date_gps"),
-            "2026-01-01 \u{00b7} 1.000000, 2.000000");
-        assert_eq!(stamp_text_with_format(at, None, None, "datetime"),
-            "2026-01-01 00:00:00 UTC");
+        assert_eq!(
+            stamp_text_with_format(at, Some(1.0), Some(2.0), "date_gps"),
+            "2026-01-01 \u{00b7} 1.000000, 2.000000"
+        );
+        assert_eq!(
+            stamp_text_with_format(at, None, None, "datetime"),
+            "2026-01-01 00:00:00 UTC"
+        );
         assert_eq!(stamp_text_with_format(at, None, None, "date"), "2026-01-01");
-        assert_eq!(stamp_text_with_format(at, Some(1.0), Some(2.0), "gps"),
-            "1.000000, 2.000000");
-        assert_eq!(stamp_text_with_format(at, None, None, "bogus"),
-            stamp_text(at, None, None));
+        assert_eq!(
+            stamp_text_with_format(at, Some(1.0), Some(2.0), "gps"),
+            "1.000000, 2.000000"
+        );
+        assert_eq!(
+            stamp_text_with_format(at, None, None, "bogus"),
+            stamp_text(at, None, None)
+        );
+    }
+
+    #[test]
+    fn corrupt_and_empty_json_never_panics() {
+        // 1.0.0 hardening: every JSON entry point must degrade to an
+        // error/empty result on empty, truncated or wrong-shape
+        // input (e.g. a project.json damaged by process death in an
+        // older version), never panic across the JNI boundary.
+        for bad in ["", " ", "{", "[]", "null", "not json", "{\"id\":}"] {
+            assert!(report_html_from_json(bad).is_err() || bad == "[]");
+            let totals = invoice_totals_json(bad);
+            assert!(totals.contains("total_minor"), "{bad}: {totals}");
+            let form = form_validation_json(bad);
+            assert!(form.contains("percent"), "{bad}: {form}");
+            assert_eq!(search_json(bad, "boiler"), "[]");
+            assert_eq!(duplicates_json(bad), "[]");
+            assert_eq!(filter_capture_ids_json(bad, "{}"), "[]");
+            let integrity = integrity_report_json(bad, bad);
+            assert!(integrity.starts_with('[') || integrity.starts_with('{'));
+            let zip = zip_validation_json(bad, "project");
+            assert!(zip.contains("ok") || zip.contains("error"));
+        }
+        // Listing parsers on garbage/empty XML.
+        assert_eq!(webdav_listing_json(""), "[]");
+        assert_eq!(s3_listing_json("<broken"), "[]");
+        // Mentions with corrupt crew JSON resolve to nobody.
+        assert_eq!(mentions_json("hi @Sam", "{"), "[]");
+    }
+
+    #[test]
+    fn old_project_json_missing_new_fields_still_parses() {
+        // Forward/backward tolerance: a 0.1-era project.json with
+        // only the original fields must load with defaults.
+        let p = Project::from_json(r#"{"id":"x","name":"Old","created_at":0}"#).unwrap();
+        assert_eq!(p.status, "active");
+        assert!(p.captures.is_empty());
+        assert!(p.invoices.is_empty());
     }
 }

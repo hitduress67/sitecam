@@ -5,7 +5,6 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.Intent;
 import android.content.pm.PackageManager;
-import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.location.Location;
 import android.location.LocationListener;
@@ -72,6 +71,11 @@ import java.util.UUID;
  * search, project status/cover/archive, favourites, capture
  * filters/sort, duplicate detection, map + timeline, settings hub,
  * onboarding and app lock (PIN/biometric).
+ *
+ * 1.0.0 "Site Ready": hardening — pending captures survive process
+ * death (persisted + orphan recovery), atomic JSON writes with
+ * backup/quarantine, streaming hashes and S3 uploads, markup and
+ * invoice drafts, permission-denial paths.
  */
 public class MainActivity extends Activity {
     static final String EXTRA_OPEN_PROJECT = "open_project_id";
@@ -211,8 +215,16 @@ public class MainActivity extends Activity {
         root.setPadding(48, 48, 48, 48);
         scroll.addView(root);
         setContentView(scroll);
+        // Ask for location once (1.0.0): denied means captures stamp
+        // date/time only, and re-asking every launch helps nobody.
+        // It can be granted later in Android Settings > Apps >
+        // SiteCam > Permissions.
         if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION)
-                != PackageManager.PERMISSION_GRANTED) {
+                != PackageManager.PERMISSION_GRANTED
+                && !getSharedPreferences("app", MODE_PRIVATE)
+                        .getBoolean("asked_location", false)) {
+            getSharedPreferences("app", MODE_PRIVATE).edit()
+                    .putBoolean("asked_location", true).apply();
             requestPermissions(
                     new String[]{Manifest.permission.ACCESS_FINE_LOCATION}, REQ_LOCATION);
         }
@@ -229,8 +241,22 @@ public class MainActivity extends Activity {
                     REQ_NOTIFICATIONS);
         }
         AppLock.install(getApplication());
+        restorePendingCapture();
         showProjects();
         handleOpenIntent(getIntent());
+        if (savedInstanceState != null) {
+            String restoredProject =
+                    savedInstanceState.getString("open_project_id");
+            if (restoredProject != null && openProjectId == null
+                    && loadProject(restoredProject) != null) {
+                showProject(restoredProject);
+            }
+            // Recreated after process death: a camera result may
+            // still be delivered to onActivityResult, and the
+            // restored pending fields make that work.
+        } else {
+            offerPendingRecovery();
+        }
         if (!AppSettings.onboardingDone(this)) {
             Onboarding.show(this, () -> {
                 if (CrewStore.isAdmin(this)) serverSettingsDialog();
@@ -242,6 +268,137 @@ public class MainActivity extends Activity {
         if (ServerSettings.load(this).autoUpload) {
             UploadQueue.process(this, false);
         }
+    }
+
+    @Override
+    protected void onSaveInstanceState(Bundle outState) {
+        super.onSaveInstanceState(outState);
+        // Rotation is handled via configChanges; this covers process
+        // death while the app is backgrounded (1.0.0).
+        outState.putString("open_project_id", openProjectId);
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode,
+            String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions,
+                grantResults);
+        if (requestCode == REQ_LOCATION
+                && (grantResults.length == 0
+                        || grantResults[0]
+                                != PackageManager.PERMISSION_GRANTED)) {
+            toast("No location permission — captures will stamp "
+                    + "date/time only. You can grant it later in "
+                    + "Android Settings > Apps > SiteCam > Permissions.");
+        }
+        // Notification denial needs no message: uploads still run,
+        // there are just no notifications (documented in Settings).
+    }
+
+    // ---------- pending capture persistence (1.0.0) ----------
+
+    /**
+     * Persist the in-flight capture so process death while the
+     * camera (in-app or system) is open does not orphan the file:
+     * on recreation the fields are restored before the result is
+     * delivered, and on a fresh launch a completed file is offered
+     * for recovery instead of being silently stranded.
+     */
+    private void persistPendingCapture() {
+        getSharedPreferences("pending_capture", MODE_PRIVATE).edit()
+                .putString("project_id", pendingProjectId)
+                .putString("file_name", pendingPhotoName)
+                .putBoolean("is_video", pendingIsVideo)
+                .putBoolean("is_document", pendingIsDocument)
+                .putLong("started_at", System.currentTimeMillis())
+                .commit();
+    }
+
+    private void clearPendingCapture() {
+        pendingProjectId = null;
+        pendingPhotoName = null;
+        pendingIsDocument = false;
+        getSharedPreferences("pending_capture", MODE_PRIVATE)
+                .edit().clear().commit();
+    }
+
+    private void restorePendingCapture() {
+        android.content.SharedPreferences prefs =
+                getSharedPreferences("pending_capture", MODE_PRIVATE);
+        String projectId = prefs.getString("project_id", null);
+        String fileName = prefs.getString("file_name", null);
+        if (projectId == null || fileName == null) return;
+        pendingProjectId = projectId;
+        pendingPhotoName = fileName;
+        pendingIsVideo = prefs.getBoolean("is_video", false);
+        pendingIsDocument = prefs.getBoolean("is_document", false);
+    }
+
+    /** Fresh launch with a stranded completed capture: offer it. */
+    private void offerPendingRecovery() {
+        if (pendingProjectId == null || pendingPhotoName == null) return;
+        String projectId = pendingProjectId;
+        String photoName = pendingPhotoName;
+        boolean isVideo = pendingIsVideo;
+        boolean isDocument = pendingIsDocument;
+        File photo = new File(ProjectStore.projectDir(this, projectId),
+                photoName);
+        JSONObject project = loadProject(projectId);
+        boolean alreadySaved = false;
+        if (project != null) {
+            JSONArray captures = project.optJSONArray("captures");
+            if (captures != null) {
+                for (int i = 0; i < captures.length(); i++) {
+                    JSONObject c = captures.optJSONObject(i);
+                    if (c != null && photoName.equals(
+                            c.optString("file_name"))) {
+                        alreadySaved = true;
+                    }
+                }
+            }
+        }
+        if (project == null || alreadySaved || !photo.exists()
+                || photo.length() == 0) {
+            // Nothing to recover: capture never happened, was
+            // cancelled, or was already saved before the app died.
+            if (photo.exists() && photo.length() == 0) photo.delete();
+            clearPendingCapture();
+            return;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("Recover capture?")
+                .setMessage("SiteCam was closed while a "
+                        + (isVideo ? "video" : "photo")
+                        + " capture was in progress, but the file was "
+                        + "saved. Add it to \u201c"
+                        + project.optString("name") + "\u201d?")
+                .setPositiveButton("Add to project", (d, w) -> {
+                    clearPendingCapture();
+                    long takenAt = photo.lastModified() / 1000;
+                    if (takenAt <= 0) {
+                        takenAt = System.currentTimeMillis() / 1000;
+                    }
+                    if (isDocument) {
+                        Intent intent = new Intent(this,
+                                DocumentActivity.class);
+                        intent.putExtra(DocumentActivity.EXTRA_PROJECT_ID,
+                                projectId);
+                        intent.putExtra(DocumentActivity.EXTRA_FILE_NAME,
+                                photoName);
+                        intent.putExtra(DocumentActivity.EXTRA_TAKEN_AT,
+                                takenAt);
+                        startActivityForResult(intent, REQ_VIEWER);
+                    } else {
+                        promptNoteTags(projectId, photoName, takenAt,
+                                isVideo);
+                    }
+                })
+                .setNegativeButton("Discard file", (d, w) -> {
+                    photo.delete();
+                    clearPendingCapture();
+                })
+                .setCancelable(false)
+                .show();
     }
 
     @Override
@@ -1223,6 +1380,7 @@ public class MainActivity extends Activity {
         } else {
             pendingPhotoName = "DOC_" + System.currentTimeMillis() + ".jpg";
         }
+        persistPendingCapture();
         startLiveFix();
         if (AppSettings.inAppCamera(this)) {
             Intent intent = new Intent(this, CameraActivity.class);
@@ -1256,9 +1414,7 @@ public class MainActivity extends Activity {
         if (intent.resolveActivity(getPackageManager()) == null) {
             toast(pendingIsVideo ? "No video camera app found on this device."
                     : "No camera app found on this device.");
-            pendingProjectId = null;
-            pendingPhotoName = null;
-            pendingIsDocument = false;
+            clearPendingCapture();
             stopLiveFix();
             return;
         }
@@ -1304,9 +1460,7 @@ public class MainActivity extends Activity {
         String photoName = pendingPhotoName;
         boolean isVideo = pendingIsVideo;
         boolean isDocument = pendingIsDocument;
-        pendingProjectId = null;
-        pendingPhotoName = null;
-        pendingIsDocument = false;
+        clearPendingCapture();
         pendingTakenAt = System.currentTimeMillis() / 1000;
         File photo = new File(ProjectStore.projectDir(this, projectId), photoName);
         if (resultCode != RESULT_OK || !photo.exists() || photo.length() == 0) {
@@ -1324,8 +1478,17 @@ public class MainActivity extends Activity {
             startActivityForResult(intent, REQ_VIEWER);
             return;
         }
-        // Note + tags prompt (the live fix keeps running meanwhile),
-        // then the metadata sidecar and stamped copy are written.
+        promptNoteTags(projectId, photoName, pendingTakenAt, isVideo);
+    }
+
+    /**
+     * Note + tags prompt after a capture (or a recovered capture,
+     * 1.0.0); the live fix keeps running meanwhile, then the
+     * metadata sidecar and stamped copy are written.
+     */
+    private void promptNoteTags(String projectId, String photoName,
+                                long takenAt, boolean isVideo) {
+        pendingTakenAt = takenAt;
         LinearLayout form = new LinearLayout(this);
         form.setOrientation(LinearLayout.VERTICAL);
         EditText note = new EditText(this);
@@ -1354,6 +1517,21 @@ public class MainActivity extends Activity {
             try {
                 JSONObject p = loadProject(projectId);
                 if (p == null) return;
+                // Duplicate guard (1.0.0): a recovered capture whose
+                // save actually completed before process death must
+                // not be added twice.
+                JSONArray existing = p.optJSONArray("captures");
+                if (existing != null) {
+                    for (int i = 0; i < existing.length(); i++) {
+                        JSONObject c = existing.optJSONObject(i);
+                        if (c != null && photoName.equals(
+                                c.optString("file_name"))) {
+                            runOnUiThread(() -> toast(
+                                    "That capture is already saved."));
+                            return;
+                        }
+                    }
+                }
                 File dir = ProjectStore.projectDir(this, projectId);
                 File photo = new File(dir, photoName);
                 String stamp = AppSettings.stamp(this, takenAt,
@@ -1389,7 +1567,7 @@ public class MainActivity extends Activity {
                 capture.put("favourite", false);
                 CrewStore.stampAuthor(this, capture);
                 // Hash pins the original; the stamped copy is derived.
-                capture.put("sha256", Native.sha256Hex(ProjectStore.readBytes(photo)));
+                capture.put("sha256", ProjectStore.sha256File(photo));
 
                 JSONArray captures = p.optJSONArray("captures");
                 if (captures == null) {

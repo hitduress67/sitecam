@@ -272,8 +272,8 @@ public class DocumentActivity extends Activity {
                 }
                 if (!hasDocumentTag) tagArray.put("document");
                 capture.put("tags", tagArray);
-                capture.put("sha256", Native.sha256Hex(
-                        ProjectStore.readBytes(new File(dir, fileName))));
+                capture.put("sha256",
+                        ProjectStore.sha256File(new File(dir, fileName)));
                 JSONArray captures = project.optJSONArray("captures");
                 if (captures == null) {
                     captures = new JSONArray();

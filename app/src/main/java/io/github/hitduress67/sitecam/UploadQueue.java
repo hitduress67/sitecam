@@ -52,7 +52,8 @@ final class UploadQueue {
         try {
             File f = queueFile(context);
             if (!f.exists()) return new JSONArray();
-            JSONArray entries = new JSONArray(ProjectStore.readText(f));
+            JSONArray entries = ProjectStore.readJsonArray(f);
+            if (entries == null) return new JSONArray();
             boolean reset = false;
             for (int i = 0; i < entries.length(); i++) {
                 JSONObject e = entries.optJSONObject(i);

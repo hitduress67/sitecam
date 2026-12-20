@@ -5,8 +5,9 @@ import android.app.AlertDialog;
 import android.content.Intent;
 import android.net.Uri;
 import android.os.Bundle;
+import android.text.Editable;
 import android.text.InputType;
-import android.view.View;
+import android.text.TextWatcher;
 import android.widget.ArrayAdapter;
 import android.widget.Button;
 import android.widget.EditText;
@@ -54,6 +55,7 @@ public class InvoicesActivity extends Activity {
     private LinearLayout linesBox;
     private TextView totalsView;
     private final List<EditText[]> lineFields = new ArrayList<>();
+    private boolean editorDirty; // unsaved edits (1.0.0 draft)
     private String editorKind = "invoice";
     private String editorSignoffId = "";
     private long editorCreatedAt;
@@ -70,13 +72,174 @@ public class InvoicesActivity extends Activity {
         scroll.addView(root);
         setContentView(scroll);
         showList();
+        offerDraftResume();
+    }
+
+    // ---------- unsaved-editor draft (1.0.0) ----------
+    // Raw field texts are saved on pause when the editor is dirty,
+    // so process death (or leaving unsaved) does not lose a
+    // half-typed invoice. Saving clears the draft; reopening the
+    // documents screen offers resume/discard. Forms and checklists
+    // already save every change straight to project.json.
+
+    private File draftFile() {
+        File dir = new File(getFilesDir(), "drafts");
+        dir.mkdirs();
+        return new File(dir, "invoice-" + projectId + ".json");
+    }
+
+    private final TextWatcher dirtyWatcher = new TextWatcher() {
+        @Override public void beforeTextChanged(CharSequence s,
+                int start, int count, int after) {}
+        @Override public void onTextChanged(CharSequence s,
+                int start, int before, int count) {}
+        @Override public void afterTextChanged(Editable s) {
+            editorDirty = true;
+        }
+    };
+
+    private void watchDirty(EditText field) {
+        if (field != null) field.addTextChangedListener(dirtyWatcher);
+    }
+
+    @Override
+    protected void onPause() {
+        super.onPause();
+        if (editorDirty && numberField != null
+                && openInvoiceId != null) {
+            saveDraft();
+        }
+    }
+
+    private void saveDraft() {
+        try {
+            JSONObject draft = new JSONObject();
+            draft.put("project_id", projectId);
+            draft.put("open_invoice_id", openInvoiceId);
+            draft.put("kind_index",
+                    kindSpinner.getSelectedItemPosition());
+            draft.put("status_index",
+                    statusSpinner.getSelectedItemPosition());
+            draft.put("number", numberField.getText().toString());
+            draft.put("client", clientField.getText().toString());
+            draft.put("issue_date", issueField.getText().toString());
+            draft.put("due_date", dueField.getText().toString());
+            draft.put("currency", currencyField.getText().toString());
+            draft.put("tax", taxField.getText().toString());
+            draft.put("discount", discountField.getText().toString());
+            draft.put("bank_details", bankField.getText().toString());
+            draft.put("notes", notesField.getText().toString());
+            draft.put("signoff_id", editorSignoffId);
+            draft.put("created_at", editorCreatedAt);
+            JSONArray lines = new JSONArray();
+            for (EditText[] fields : lineFields) {
+                JSONObject line = new JSONObject();
+                line.put("description", fields[0].getText().toString());
+                line.put("qty", fields[1].getText().toString());
+                line.put("unit_price", fields[2].getText().toString());
+                lines.put(line);
+            }
+            draft.put("lines", lines);
+            ProjectStore.writeText(draftFile(), draft.toString());
+        } catch (Exception ignored) {
+            // Draft is best-effort.
+        }
+    }
+
+    private void clearDraft() {
+        editorDirty = false;
+        try {
+            draftFile().delete();
+            new File(draftFile().getParentFile(),
+                    draftFile().getName() + ".bak").delete();
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void offerDraftResume() {
+        if (!CrewStore.canWrite(this)) return;
+        JSONObject draft = ProjectStore.readJsonObject(draftFile());
+        if (draft == null
+                || !projectId.equals(draft.optString("project_id"))) {
+            return;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("Resume unsaved document?")
+                .setMessage("You left \u201c"
+                        + draft.optString("number", "a document")
+                        + "\u201d with unsaved changes. Resume editing "
+                        + "it, or discard the draft?")
+                .setPositiveButton("Resume", (d, w) -> resumeDraft(draft))
+                .setNegativeButton("Discard draft",
+                        (d, w) -> clearDraft())
+                .setCancelable(false)
+                .show();
+    }
+
+    private void resumeDraft(JSONObject draft) {
+        try {
+            JSONObject invoice = new JSONObject();
+            String openId = draft.optString("open_invoice_id");
+            invoice.put("id", openId);
+            invoice.put("kind", draft.optInt("kind_index") == 1
+                    ? "estimate" : "invoice");
+            invoice.put("number", draft.optString("number"));
+            invoice.put("client", draft.optString("client"));
+            invoice.put("issue_date", draft.optString("issue_date"));
+            invoice.put("due_date", draft.optString("due_date"));
+            String[] statuses = {"draft", "sent", "paid", "accepted"};
+            int statusIndex = draft.optInt("status_index");
+            invoice.put("status", statuses[
+                    Math.max(0, Math.min(statuses.length - 1,
+                            statusIndex))]);
+            invoice.put("currency", draft.optString("currency", "£"));
+            invoice.put("items", new JSONArray());
+            invoice.put("tax_rate_bps", 0);
+            invoice.put("discount_minor", 0);
+            invoice.put("bank_details",
+                    draft.optString("bank_details"));
+            invoice.put("notes", draft.optString("notes"));
+            invoice.put("signoff_id", draft.optString("signoff_id"));
+            invoice.put("created_at", draft.optLong("created_at",
+                    System.currentTimeMillis() / 1000));
+            openInvoiceId = openId;
+            buildEditor(invoice);
+            // Restore the exact texts typed (buildEditor formats
+            // tax/discount from parsed values, which would lose a
+            // half-typed number).
+            taxField.setText(draft.optString("tax"));
+            discountField.setText(draft.optString("discount"));
+            linesBox.removeAllViews();
+            lineFields.clear();
+            JSONArray lines = draft.optJSONArray("lines");
+            if (lines != null) {
+                for (int i = 0; i < lines.length(); i++) {
+                    JSONObject line = lines.optJSONObject(i);
+                    if (line != null) {
+                        addLineRow(line.optString("description"),
+                                line.optString("qty", "1"),
+                                line.optString("unit_price"));
+                    }
+                }
+            }
+            if (lineFields.isEmpty()) addLineRow("", "1", "");
+            editorDirty = true;
+            refreshTotals();
+            toast("Draft restored — Save to keep it.");
+        } catch (Exception e) {
+            toast("Draft could not be restored.");
+            showList();
+        }
     }
 
     @Override
     protected void onResume() {
         super.onResume();
         // Returning from sign-off: refresh so the signature shows.
-        if (openInvoiceId != null && !openInvoiceId.isEmpty()) {
+        // Never rebuild over unsaved edits (1.0.0): backgrounding
+        // the app mid-edit must not discard them.
+        if (!editorDirty && openInvoiceId != null
+                && !openInvoiceId.isEmpty()) {
             showEditor(openInvoiceId);
         }
     }
@@ -271,8 +434,10 @@ public class InvoicesActivity extends Activity {
             }
         }
         if (lineFields.isEmpty()) addLineRow("", "1", "");
-        root.addView(Ui.button(this, "+ Add line item",
-                v -> addLineRow("", "1", "")));
+        root.addView(Ui.button(this, "+ Add line item", v -> {
+            addLineRow("", "1", "");
+            editorDirty = true;
+        }));
 
         totalsView = Ui.text(this, "", 15, Ui.ACCENT);
         root.addView(totalsView);
@@ -333,6 +498,16 @@ public class InvoicesActivity extends Activity {
             }
         }
         root.addView(Ui.button(this, "← All documents", v -> showList()));
+        watchDirty(numberField);
+        watchDirty(clientField);
+        watchDirty(issueField);
+        watchDirty(dueField);
+        watchDirty(currencyField);
+        watchDirty(taxField);
+        watchDirty(discountField);
+        watchDirty(bankField);
+        watchDirty(notesField);
+        editorDirty = false;
         refreshTotals();
     }
 
@@ -392,9 +567,13 @@ public class InvoicesActivity extends Activity {
         numbers.addView(priceField);
         row.addView(numbers);
         EditText[] fields = {desc, qtyField, priceField};
+        watchDirty(desc);
+        watchDirty(qtyField);
+        watchDirty(priceField);
         Button remove = Ui.button(this, "Remove line", v -> {
             linesBox.removeView(row);
             lineFields.remove(fields);
+            editorDirty = true;
             refreshTotals();
         });
         row.addView(remove);
@@ -560,6 +739,7 @@ public class InvoicesActivity extends Activity {
                                 + " marked sent", "");
             }
             ProjectStore.save(this, project);
+            clearDraft();
             openInvoiceId = invoice.optString("id");
             if (announce) {
                 toast("Saved · Total " + Native.formatMoney(

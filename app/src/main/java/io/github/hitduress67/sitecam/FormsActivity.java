@@ -12,14 +12,12 @@ import android.provider.MediaStore;
 import android.text.InputType;
 import android.view.View;
 import android.widget.ArrayAdapter;
-import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.Spinner;
-import android.widget.TextView;
 import android.widget.Toast;
 
 import org.json.JSONArray;
@@ -639,8 +637,7 @@ public class FormsActivity extends Activity {
                 capture.put("thumbnail_file", "");
                 capture.put("original_removed", false);
                 CrewStore.stampAuthor(this, capture);
-                capture.put("sha256",
-                        Native.sha256Hex(ProjectStore.readBytes(photo)));
+                capture.put("sha256", ProjectStore.sha256File(photo));
                 JSONArray captures = project.optJSONArray("captures");
                 if (captures == null) {
                     captures = new JSONArray();
