@@ -29,7 +29,7 @@ jobs:
         run: |
           chmod +x build.sh
           set -o pipefail
-          ./build.sh 2>&1 | tee build.log || { tail -n 60 build.log | while IFS= read -r line; do echo "::error::$line"; done; exit 1; }
+          ./build.sh 2>&1 | tee build.log || { grep -iE 'error|failed|exception|cannot|undefined|no such' build.log | tail -n 9 | while IFS= read -r line; do echo "::error::$line"; done; exit 1; }
       - uses: actions/upload-artifact@v4
         with:
           name: sitecam-apk
