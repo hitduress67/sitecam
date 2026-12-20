@@ -4354,7 +4354,7 @@ pub fn suggest_tags(project: &Project, capture_id: &str) -> Vec<TagSuggestion> {
                 let (Some(olat), Some(olon)) = (other.latitude, other.longitude) else {
                     continue;
                 };
-                if haversine_m(lat, lon, olat, olon).map_or(false, |m| m <= 25.0) {
+                if haversine_m(lat, lon, olat, olon).is_some_and(|m| m <= 25.0) {
                     for tag in &other.tags {
                         let key = tag.trim().to_ascii_lowercase();
                         if !key.is_empty() {
@@ -4471,7 +4471,7 @@ pub fn suggest_tags(project: &Project, capture_id: &str) -> Vec<TagSuggestion> {
         && capture
             .latitude
             .zip(capture.longitude)
-            .map_or(true, |(a, o)| !valid_coords(a, o))
+            .is_none_or(|(a, o)| !valid_coords(a, o))
     {
         push("no-gps", "no GPS fix recorded".into(), &mut out);
     }
@@ -4562,11 +4562,9 @@ pub fn project_summary_at(project: &Project, now: i64) -> ProjectSummary {
 
     let checklist_total = project.checklist.len();
     let checklist_done = project.checklist.iter().filter(|i| i.done).count();
-    let checklist_percent = if checklist_total == 0 {
-        0
-    } else {
-        (checklist_done * 100 / checklist_total) as u32
-    };
+    let checklist_percent = (checklist_done * 100)
+        .checked_div(checklist_total)
+        .unwrap_or(0) as u32;
     let forms_complete = project.forms.iter().filter(|f| f.is_complete()).count();
     let forms_average_percent = if project.forms.is_empty() {
         0
@@ -4641,7 +4639,7 @@ pub fn project_summary_at(project: &Project, now: i64) -> ProjectSummary {
         .iter()
         .filter(|c| {
             c.sharpness
-                .map_or(false, |s| s.is_finite() && s < BLUR_THRESHOLD)
+                .is_some_and(|s| s.is_finite() && s < BLUR_THRESHOLD)
         })
         .count();
     let analysed_captures = captures.iter().filter(|c| c.sharpness.is_some()).count();
@@ -4655,7 +4653,7 @@ pub fn project_summary_at(project: &Project, now: i64) -> ProjectSummary {
                     .eq_ignore_ascii_case(captures[j].sha256.trim());
             if !exact
                 && phash_distance(&captures[i].phash, &captures[j].phash)
-                    .map_or(false, |d| d <= NEAR_DUPLICATE_MAX_DISTANCE)
+                    .is_some_and(|d| d <= NEAR_DUPLICATE_MAX_DISTANCE)
             {
                 near_duplicate_pairs += 1;
             }
@@ -4773,7 +4771,7 @@ pub fn project_summary_at(project: &Project, now: i64) -> ProjectSummary {
             .filter(|c| {
                 c.latitude
                     .zip(c.longitude)
-                    .map_or(false, |(a, o)| valid_coords(a, o))
+                    .is_some_and(|(a, o)| valid_coords(a, o))
             })
             .count(),
         analysed_captures,
@@ -4886,7 +4884,7 @@ fn csv_cell(value: &str) -> String {
     let guarded = if value
         .chars()
         .next()
-        .map_or(false, |c| matches!(c, '=' | '+' | '-' | '@' | '\t' | '\r'))
+        .is_some_and(|c| matches!(c, '=' | '+' | '-' | '@' | '\t' | '\r'))
     {
         format!("'{value}")
     } else {
@@ -5107,8 +5105,7 @@ fn ics_escape(value: &str) -> String {
         .replace(';', "\\;")
         .replace(',', "\\,")
         .replace("\r\n", "\\n")
-        .replace('\n', "\\n")
-        .replace('\r', "\\n")
+        .replace(['\n', '\r'], "\\n")
 }
 
 /// RFC 5545 line folding: no line over 75 octets, continuations
@@ -5137,8 +5134,7 @@ pub fn deadline_ics(project: &Project, dtstamp: i64) -> Option<String> {
     let stamp = format!(
         "{}Z",
         format_utc(dtstamp)
-            .replace('-', "")
-            .replace(':', "")
+            .replace(['-', ':'], "")
             .replace(' ', "T")
     );
     let uid = format!(
@@ -8418,7 +8414,7 @@ mod tests {
         let mut px = vec![0u8; w * h];
         for y in 0..h {
             for x in 0..w {
-                px[y * w + x] = if (x / cell + y / cell) % 2 == 0 {
+                px[y * w + x] = if (x / cell + y / cell).is_multiple_of(2) {
                     30
                 } else {
                     220
