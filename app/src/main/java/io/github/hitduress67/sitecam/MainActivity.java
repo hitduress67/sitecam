@@ -49,6 +49,11 @@ import java.util.UUID;
  * original is untouched), a live GPS fix is requested while the camera
  * runs, captures show as a photo grid with a full-screen pinch-zoom
  * viewer, and note/tags can be edited or a capture deleted afterwards.
+ *
+ * 0.3.0 "Markup": annotation/measurement (MarkupActivity), voice notes
+ * and speech-to-text, before/after pairing + compare, document
+ * scanning (rectangular crop + enhance, manual document text — no
+ * bundled OCR), barcode/QR codes, and walkthrough sequences.
  */
 public class MainActivity extends Activity {
     private static final int REQ_CAMERA = 1;
@@ -67,6 +72,7 @@ public class MainActivity extends Activity {
     private String pendingProjectId;   // capture in flight
     private String pendingPhotoName;
     private boolean pendingIsVideo;
+    private boolean pendingIsDocument;
     private long pendingTakenAt;
 
     // Live GPS fix state.
@@ -265,6 +271,8 @@ public class MainActivity extends Activity {
                         p.put("created_at", System.currentTimeMillis() / 1000);
                         p.put("captures", new JSONArray());
                         p.put("checklist", new JSONArray());
+                        p.put("pairs", new JSONArray());
+                        p.put("sequences", new JSONArray());
                         saveProject(p);
                         showProject(p.getString("id"));
                     } catch (Exception e) {
@@ -296,6 +304,7 @@ public class MainActivity extends Activity {
 
         root.addView(button("📷 Capture photo", v -> capturePhoto(id, false)));
         root.addView(button("🎥 Record video", v -> capturePhoto(id, true)));
+        root.addView(button("📄 Scan document", v -> captureDocument(id)));
         root.addView(button("Share HTML report", v -> shareReport(id)));
         int[] counts = UploadQueue.counts(this, id);
         root.addView(text("Uploads: " + counts[2] + " done · " + counts[0]
@@ -371,14 +380,17 @@ public class MainActivity extends Activity {
                     .show();
         }));
 
+        addPairSection(id, p);
+        addWalkthroughSection(id, p);
+
         // Captures: photo grid, newest first.
         root.addView(text("Captures", 19, TEXT));
         JSONArray captures = p.optJSONArray("captures");
         if (captures == null || captures.length() == 0) {
             root.addView(text("No captures yet.", 15, MUTED));
         } else {
-            root.addView(text("Tap a photo to view it · long-press to edit or delete",
-                    13, MUTED));
+            root.addView(text("Tap a photo to view it · long-press to edit, "
+                    + "mark up or delete", 13, MUTED));
             List<JSONObject> newestFirst = new ArrayList<>();
             for (int i = captures.length() - 1; i >= 0; i--) {
                 JSONObject c = captures.optJSONObject(i);
@@ -433,9 +445,16 @@ public class MainActivity extends Activity {
                 : UploadQueue.UPLOADING.equals(uploadState) ? "\n⬆ uploading"
                 : UploadQueue.FAILED.equals(uploadState) ? "\n⚠ upload failed"
                 : "\n… upload pending";
-        boolean isVideo = capture.optString("file_name").toLowerCase().endsWith(".mp4");
+        boolean isVideo = "video".equals(capture.optString("kind"))
+                || capture.optString("file_name").toLowerCase().endsWith(".mp4");
+        String badges = (isVideo ? " 🎥" : "")
+                + ("document".equals(capture.optString("kind")) ? " 📄" : "")
+                + (!capture.optString("markup_file").trim().isEmpty() ? " ✏" : "")
+                + (!capture.optString("voice_file").trim().isEmpty() ? " 🎙" : "")
+                + (capture.optJSONArray("codes") != null
+                        && capture.optJSONArray("codes").length() > 0 ? " ▦" : "");
         TextView caption = text((stamp.length() >= 10 ? stamp.substring(0, 10) : stamp)
-                + (isVideo ? " 🎥" : "") + uploadLabel, 11, MUTED);
+                + badges + uploadLabel, 11, MUTED);
         caption.setGravity(android.view.Gravity.CENTER);
         cell.addView(caption);
 
@@ -597,11 +616,21 @@ public class MainActivity extends Activity {
 
     // ---------- capture ----------
 
+    private void captureDocument(String projectId) {
+        pendingIsDocument = true;
+        capturePhoto(projectId, false);
+        if (pendingProjectId == null) pendingIsDocument = false;
+    }
+
     private void capturePhoto(String projectId, boolean video) {
         pendingProjectId = projectId;
         pendingIsVideo = video;
-        pendingPhotoName = (video ? "VID_" : "IMG_")
-                + System.currentTimeMillis() + (video ? ".mp4" : ".jpg");
+        if (!pendingIsDocument) {
+            pendingPhotoName = (video ? "VID_" : "IMG_")
+                    + System.currentTimeMillis() + (video ? ".mp4" : ".jpg");
+        } else {
+            pendingPhotoName = "DOC_" + System.currentTimeMillis() + ".jpg";
+        }
         Uri uri = ProofProvider.uriFor(projectId, pendingPhotoName);
         Intent intent = new Intent(video
                 ? MediaStore.ACTION_VIDEO_CAPTURE
@@ -618,6 +647,7 @@ public class MainActivity extends Activity {
                     : "No camera app found on this device.");
             pendingProjectId = null;
             pendingPhotoName = null;
+            pendingIsDocument = false;
             return;
         }
         startLiveFix();
@@ -638,14 +668,25 @@ public class MainActivity extends Activity {
         String projectId = pendingProjectId;
         String photoName = pendingPhotoName;
         boolean isVideo = pendingIsVideo;
+        boolean isDocument = pendingIsDocument;
         pendingProjectId = null;
         pendingPhotoName = null;
+        pendingIsDocument = false;
         pendingTakenAt = System.currentTimeMillis() / 1000;
         File photo = new File(ProjectStore.projectDir(this, projectId), photoName);
         if (resultCode != RESULT_OK || !photo.exists() || photo.length() == 0) {
             if (photo.exists()) photo.delete();
             stopLiveFix();
             toast("Capture cancelled.");
+            return;
+        }
+        if (isDocument) {
+            stopLiveFix();
+            Intent intent = new Intent(this, DocumentActivity.class);
+            intent.putExtra(DocumentActivity.EXTRA_PROJECT_ID, projectId);
+            intent.putExtra(DocumentActivity.EXTRA_FILE_NAME, photoName);
+            intent.putExtra(DocumentActivity.EXTRA_TAKEN_AT, pendingTakenAt);
+            startActivityForResult(intent, REQ_VIEWER);
             return;
         }
         // Note + tags prompt (the live fix keeps running meanwhile),
@@ -700,6 +741,14 @@ public class MainActivity extends Activity {
                 capture.put("longitude", loc == null ? JSONObject.NULL : loc.getLongitude());
                 capture.put("note", note);
                 capture.put("tags", ProjectStore.parseTags(tagsCsv));
+                capture.put("kind", isVideo ? "video" : "photo");
+                capture.put("markup_file", "");
+                capture.put("scan_file", "");
+                capture.put("voice_file", "");
+                capture.put("transcript", "");
+                capture.put("document_text", "");
+                capture.put("codes", new JSONArray());
+                capture.put("measurements", new JSONArray());
                 // Hash pins the original; the stamped copy is derived.
                 capture.put("sha256", Native.sha256Hex(ProjectStore.readBytes(photo)));
 
@@ -864,6 +913,321 @@ public class MainActivity extends Activity {
         settings.autoUpload = autoUpload.isChecked();
         settings.wifiOnly = wifiOnly.isChecked();
         return settings;
+    }
+
+
+    // ---------- before/after pairs (0.3.0) ----------
+
+    private String captureLabel(JSONObject capture) {
+        if (capture == null) return "(missing capture)";
+        boolean hasGps = !capture.isNull("latitude")
+                && !capture.isNull("longitude");
+        return Native.stamp(capture.optLong("taken_at"),
+                hasGps ? capture.optDouble("latitude") : 0,
+                hasGps ? capture.optDouble("longitude") : 0, hasGps)
+                + (capture.optString("note").isEmpty() ? ""
+                        : " · " + capture.optString("note"));
+    }
+
+    private void addPairSection(String projectId, JSONObject project) {
+        JSONArray pairs = project.optJSONArray("pairs");
+        JSONArray captures = project.optJSONArray("captures");
+        JSONObject taggedBefore = latestTagged(captures, "before");
+        JSONObject taggedAfter = latestTagged(captures, "after");
+        boolean suggestion = taggedBefore != null && taggedAfter != null
+                && !taggedBefore.optString("id")
+                        .equals(taggedAfter.optString("id"))
+                && !alreadyPaired(pairs, taggedBefore.optString("id"),
+                        taggedAfter.optString("id"));
+        if ((pairs == null || pairs.length() == 0) && !suggestion) return;
+        root.addView(text("Before / after", 19, TEXT));
+        if (pairs != null) {
+            for (int i = 0; i < pairs.length(); i++) {
+                JSONObject pair = pairs.optJSONObject(i);
+                if (pair == null) continue;
+                JSONObject before = ProjectStore.findCapture(project,
+                        pair.optString("before_id"));
+                JSONObject after = ProjectStore.findCapture(project,
+                        pair.optString("after_id"));
+                if (before == null || after == null) continue;
+                String beforeId = pair.optString("before_id");
+                String afterId = pair.optString("after_id");
+                root.addView(button("⇋ Compare\nBefore: " + captureLabel(before)
+                        + "\nAfter: " + captureLabel(after), v -> {
+                    Intent intent = new Intent(this, CompareActivity.class);
+                    intent.putExtra(CompareActivity.EXTRA_PROJECT_ID, projectId);
+                    intent.putExtra(CompareActivity.EXTRA_BEFORE_ID, beforeId);
+                    intent.putExtra(CompareActivity.EXTRA_AFTER_ID, afterId);
+                    startActivity(intent);
+                }));
+            }
+        }
+        if (suggestion) {
+            root.addView(button("Pair latest “before” / “after” tagged photos",
+                    v -> {
+                        JSONObject fresh = loadProject(projectId);
+                        if (fresh == null) return;
+                        try {
+                            JSONArray freshPairs = fresh.optJSONArray("pairs");
+                            if (freshPairs == null) {
+                                freshPairs = new JSONArray();
+                                fresh.put("pairs", freshPairs);
+                            }
+                            String beforeId = taggedBefore.optString("id");
+                            String afterId = taggedAfter.optString("id");
+                            for (int i = freshPairs.length() - 1; i >= 0; i--) {
+                                JSONObject pair = freshPairs.optJSONObject(i);
+                                if (pair != null
+                                        && (beforeId.equals(pair.optString("before_id"))
+                                        || beforeId.equals(pair.optString("after_id"))
+                                        || afterId.equals(pair.optString("before_id"))
+                                        || afterId.equals(pair.optString("after_id")))) {
+                                    freshPairs.remove(i);
+                                }
+                            }
+                            JSONObject pair = new JSONObject();
+                            pair.put("id", UUID.randomUUID().toString());
+                            pair.put("label", "");
+                            pair.put("before_id", beforeId);
+                            pair.put("after_id", afterId);
+                            pair.put("created_at",
+                                    System.currentTimeMillis() / 1000);
+                            freshPairs.put(pair);
+                            saveProject(fresh);
+                            toast("Before/after pair saved from tags.");
+                            showProject(projectId);
+                        } catch (Exception e) {
+                            toast("Could not save pair.");
+                        }
+                    }));
+        }
+    }
+
+    private JSONObject latestTagged(JSONArray captures, String tag) {
+        if (captures == null) return null;
+        JSONObject best = null;
+        for (int i = 0; i < captures.length(); i++) {
+            JSONObject c = captures.optJSONObject(i);
+            if (c == null) continue;
+            JSONArray tags = c.optJSONArray("tags");
+            if (tags == null) continue;
+            for (int j = 0; j < tags.length(); j++) {
+                if (tag.equalsIgnoreCase(tags.optString(j).trim())
+                        && (best == null
+                                || c.optLong("taken_at") >= best.optLong("taken_at"))) {
+                    best = c;
+                }
+            }
+        }
+        return best;
+    }
+
+    private boolean alreadyPaired(JSONArray pairs, String a, String b) {
+        if (pairs == null) return false;
+        for (int i = 0; i < pairs.length(); i++) {
+            JSONObject pair = pairs.optJSONObject(i);
+            if (pair != null && a.equals(pair.optString("before_id"))
+                    && b.equals(pair.optString("after_id"))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // ---------- walkthrough sequences (0.3.0) ----------
+
+    private void addWalkthroughSection(String projectId, JSONObject project) {
+        root.addView(text("Walkthroughs", 19, TEXT));
+        JSONArray sequences = project.optJSONArray("sequences");
+        if (sequences != null) {
+            for (int i = 0; i < sequences.length(); i++) {
+                JSONObject sequence = sequences.optJSONObject(i);
+                if (sequence == null) continue;
+                String sequenceId = sequence.optString("id");
+                int count = sequence.optJSONArray("capture_ids") == null ? 0
+                        : sequence.optJSONArray("capture_ids").length();
+                LinearLayout row = new LinearLayout(this);
+                row.setOrientation(LinearLayout.HORIZONTAL);
+                Button play = button("▶ " + sequence.optString("name")
+                        + " (" + count + ")", v -> {
+                    Intent intent = new Intent(this, WalkthroughActivity.class);
+                    intent.putExtra(WalkthroughActivity.EXTRA_PROJECT_ID,
+                            projectId);
+                    intent.putExtra(WalkthroughActivity.EXTRA_SEQUENCE_ID,
+                            sequenceId);
+                    startActivity(intent);
+                });
+                play.setLayoutParams(new LinearLayout.LayoutParams(
+                        0, LinearLayout.LayoutParams.WRAP_CONTENT, 2f));
+                Button order = button("Order…",
+                        v -> sequenceOrderDialog(projectId, sequenceId));
+                order.setLayoutParams(new LinearLayout.LayoutParams(
+                        0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+                row.addView(play);
+                row.addView(order);
+                root.addView(row);
+            }
+        }
+        root.addView(button("+ New walkthrough", v -> newWalkthroughDialog(projectId)));
+    }
+
+    private void newWalkthroughDialog(String projectId) {
+        JSONObject project = loadProject(projectId);
+        JSONArray captures = project == null ? null
+                : project.optJSONArray("captures");
+        if (captures == null || captures.length() == 0) {
+            toast("Take some captures first.");
+            return;
+        }
+        EditText name = new EditText(this);
+        name.setHint("Walkthrough name (e.g. Arrival to handover)");
+        new AlertDialog.Builder(this)
+                .setTitle("New walkthrough")
+                .setView(name)
+                .setPositiveButton("Pick captures", (d, w) -> {
+                    String sequenceName = name.getText().toString().trim();
+                    if (sequenceName.isEmpty()) {
+                        toast("Give the walkthrough a name first.");
+                        return;
+                    }
+                    pickWalkthroughCaptures(projectId, sequenceName);
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void pickWalkthroughCaptures(String projectId, String sequenceName) {
+        JSONObject project = loadProject(projectId);
+        JSONArray captures = project == null ? null
+                : project.optJSONArray("captures");
+        if (captures == null) return;
+        // Chronological order is the natural walkthrough order.
+        List<JSONObject> chronological = new ArrayList<>();
+        for (int i = 0; i < captures.length(); i++) {
+            JSONObject c = captures.optJSONObject(i);
+            if (c != null) chronological.add(c);
+        }
+        chronological.sort((a, b) -> Long.compare(a.optLong("taken_at"),
+                b.optLong("taken_at")));
+        String[] labels = new String[chronological.size()];
+        boolean[] checked = new boolean[chronological.size()];
+        for (int i = 0; i < chronological.size(); i++) {
+            labels[i] = captureLabel(chronological.get(i)) + "\n"
+                    + chronological.get(i).optString("file_name");
+            checked[i] = true;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("Captures in “" + sequenceName + "”")
+                .setMultiChoiceItems(labels, checked,
+                        (dialog, which, isChecked) -> checked[which] = isChecked)
+                .setPositiveButton("Create", (d, w) -> {
+                    JSONObject fresh = loadProject(projectId);
+                    if (fresh == null) return;
+                    try {
+                        JSONArray ids = new JSONArray();
+                        for (int i = 0; i < chronological.size(); i++) {
+                            if (checked[i]) {
+                                ids.put(chronological.get(i).optString("id"));
+                            }
+                        }
+                        if (ids.length() == 0) {
+                            toast("Pick at least one capture.");
+                            return;
+                        }
+                        JSONArray sequences = fresh.optJSONArray("sequences");
+                        if (sequences == null) {
+                            sequences = new JSONArray();
+                            fresh.put("sequences", sequences);
+                        }
+                        JSONObject sequence = new JSONObject();
+                        sequence.put("id", UUID.randomUUID().toString());
+                        sequence.put("name", sequenceName);
+                        sequence.put("capture_ids", ids);
+                        sequence.put("created_at",
+                                System.currentTimeMillis() / 1000);
+                        sequences.put(sequence);
+                        saveProject(fresh);
+                        toast("Walkthrough created.");
+                        showProject(projectId);
+                    } catch (Exception e) {
+                        toast("Could not create walkthrough.");
+                    }
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void sequenceOrderDialog(String projectId, String sequenceId) {
+        JSONObject project = loadProject(projectId);
+        JSONObject sequence = findSequence(project, sequenceId);
+        if (sequence == null) return;
+        JSONArray ids = sequence.optJSONArray("capture_ids");
+        if (ids == null || ids.length() == 0) {
+            toast("This walkthrough is empty.");
+            return;
+        }
+        String[] labels = new String[ids.length()];
+        for (int i = 0; i < ids.length(); i++) {
+            JSONObject capture = ProjectStore.findCapture(project,
+                    ids.optString(i));
+            labels[i] = (i + 1) + ". " + captureLabel(capture);
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("Order: " + sequence.optString("name")
+                        + "\nTap an item to move it up")
+                .setItems(labels, (d, which) -> {
+                    if (which == 0) {
+                        sequenceOrderDialog(projectId, sequenceId);
+                        return;
+                    }
+                    JSONObject fresh = loadProject(projectId);
+                    JSONObject freshSequence = findSequence(fresh, sequenceId);
+                    if (fresh == null || freshSequence == null) return;
+                    try {
+                        JSONArray freshIds =
+                                freshSequence.optJSONArray("capture_ids");
+                        String moved = freshIds.optString(which);
+                        freshIds.put(which, freshIds.optString(which - 1));
+                        freshIds.put(which - 1, moved);
+                        saveProject(fresh);
+                    } catch (Exception e) {
+                        toast("Could not reorder.");
+                    }
+                    sequenceOrderDialog(projectId, sequenceId);
+                })
+                .setPositiveButton("Done", (d, w) -> showProject(projectId))
+                .setNegativeButton("Delete walkthrough", (d, w) -> {
+                    JSONObject fresh = loadProject(projectId);
+                    if (fresh == null) return;
+                    JSONArray sequences = fresh.optJSONArray("sequences");
+                    if (sequences != null) {
+                        for (int i = sequences.length() - 1; i >= 0; i--) {
+                            JSONObject seq = sequences.optJSONObject(i);
+                            if (seq != null && sequenceId.equals(
+                                    seq.optString("id"))) {
+                                sequences.remove(i);
+                            }
+                        }
+                    }
+                    saveProject(fresh);
+                    toast("Walkthrough deleted (captures kept).");
+                    showProject(projectId);
+                })
+                .show();
+    }
+
+    private JSONObject findSequence(JSONObject project, String sequenceId) {
+        JSONArray sequences = project == null ? null
+                : project.optJSONArray("sequences");
+        if (sequences == null) return null;
+        for (int i = 0; i < sequences.length(); i++) {
+            JSONObject sequence = sequences.optJSONObject(i);
+            if (sequence != null
+                    && sequenceId.equals(sequence.optString("id"))) {
+                return sequence;
+            }
+        }
+        return null;
     }
 
     // ---------- report ----------

@@ -26,6 +26,33 @@ public class ZoomImageView extends ImageView {
     private float scale = 1f;
     private boolean dragging;
     private OnSwipeListener swipeListener;
+    private ZoomImageView syncPeer;
+    private boolean applyingSync;
+
+    /** Mirror zoom/pan to another view (before/after compare). */
+    void setSyncPeer(ZoomImageView peer) { syncPeer = peer; }
+
+    private void notifySync() {
+        if (syncPeer == null || applyingSync || getWidth() == 0) return;
+        float[] values = new float[9];
+        matrix.getValues(values);
+        syncPeer.applySync(fitScale == 0 ? 1f : scale / fitScale,
+                values[Matrix.MTRANS_X] / getWidth(),
+                values[Matrix.MTRANS_Y] / getHeight());
+    }
+
+    private void applySync(float relativeScale, float txFraction, float tyFraction) {
+        Drawable drawable = getDrawable();
+        if (drawable == null || getWidth() == 0 || fitScale == 0) return;
+        applyingSync = true;
+        scale = clamp(fitScale * relativeScale, fitScale, fitScale * 6f);
+        matrix.reset();
+        matrix.setScale(scale, scale);
+        matrix.postTranslate(txFraction * getWidth(), tyFraction * getHeight());
+        clampTranslation();
+        setImageMatrix(matrix);
+        applyingSync = false;
+    }
 
     private final ScaleGestureDetector scaleDetector;
     private final GestureDetector gestureDetector;
@@ -45,6 +72,7 @@ public class ZoomImageView extends ImageView {
                                 detector.getFocusX(), detector.getFocusY());
                         clampTranslation();
                         setImageMatrix(matrix);
+                        notifySync();
                         return true;
                     }
                 });
@@ -54,6 +82,7 @@ public class ZoomImageView extends ImageView {
                     public boolean onDoubleTap(MotionEvent e) {
                         if (scale > fitScale * 1.05f) {
                             fitToView();
+                            notifySync();
                         } else {
                             float target = fitScale * 2.5f;
                             float factor = target / scale;
@@ -61,6 +90,7 @@ public class ZoomImageView extends ImageView {
                             matrix.postScale(factor, factor, e.getX(), e.getY());
                             clampTranslation();
                             setImageMatrix(matrix);
+                            notifySync();
                         }
                         return true;
                     }
@@ -156,6 +186,7 @@ public class ZoomImageView extends ImageView {
                             event.getY() - lastTouch.y);
                     clampTranslation();
                     setImageMatrix(matrix);
+                    notifySync();
                 }
                 lastTouch.set(event.getX(), event.getY());
                 break;

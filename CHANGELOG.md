@@ -6,6 +6,80 @@ and versions follow semantic versioning with a codename per minor
 release. Android `versionCode = major*10000 + minor*100 + patch`
 going forward (the initial 0.1.0 build used versionCode 1).
 
+## [0.3.0 "Markup"] - 2026-12-20
+
+Annotate, measure, dictate, scan and compare — on top of the same
+own-server model. New copies (markup, scan, voice) upload through the
+same persistent queue to the server you configure.
+
+### Added
+- **Markup/annotation.** Draw over a photo in the viewer (or by
+  long-pressing in the grid): freehand pen, arrow, rectangle, circle
+  and text labels, with a colour palette, three stroke widths,
+  undo/redo and clear. Saving writes `<name>_markup.jpg` over the
+  stamped/original base — the original is never modified — records
+  `markup_file` in the capture metadata, and queues the copy for
+  upload. Grid, viewer and HTML report prefer markup > document scan
+  > stamped > original. Re-marking replaces the previous markup
+  instead of stacking annotations.
+- **Measurement notes.** The Measure tool drags a dimension line with
+  end ticks and prompts for the value you measured on site
+  (mm/cm/m/in/ft) plus an optional label. Measurements are stored in
+  capture metadata (`measurements`, normalised coordinates) and shown
+  in the viewer and report. SiteCam does not estimate dimensions from
+  the photo.
+- **Before/after pairing + compare.** Pair two captures in the viewer
+  ("Pair as before/after…") or pair the latest `before`/`after`
+  tagged photos from the project screen. The compare view shows both
+  side by side with synced pinch zoom and pan; pairs are recorded in
+  project data (`pairs`) and get a Before/after section in the HTML
+  report. A capture belongs to at most one pair.
+- **Voice notes.** Record an AAC voice note (`<name>_voice.m4a`) on
+  any capture and play it back in the viewer; the file uploads with
+  the capture and is embedded as an audio player in the HTML report.
+  `RECORD_AUDIO` is requested only when you record, and denial leaves
+  everything else working.
+- **Speech-to-text.** "Dictate transcript" uses Android's speech
+  recogniser with offline recognition requested; the transcript is
+  stored on the capture and shown in the viewer and report. If no
+  recogniser is available the app says so plainly. SiteCam itself
+  sends no audio anywhere; whether recognition runs on-device depends
+  on the device's recogniser service.
+- **Document scanning.** "Scan document" photographs a page, then lets
+  you drag the crop corners, rotate, and apply grayscale + contrast
+  enhancement, saving a `document` capture with a `<name>_scan.jpg`
+  copy beside the untouched original. Honest limits: the crop is
+  rectangular (no perspective correction) and no OCR engine is
+  bundled — Android has no built-in OCR API without ML Kit — so
+  document text is a manual field, stored and reported, rather than
+  faked recognition.
+- **Barcode/QR codes.** Scan with an installed scanner app (ZXing
+  intent) or enter a code manually; codes (`format`, `value`,
+  `scanned_at`) are stored on the capture and shown in the viewer and
+  report. ZXing core was not vendored: a bundled engine plus camera
+  pipeline was judged too heavy and risky to ship untested.
+- **Walkthrough sequences.** Create a named sequence from a project's
+  captures (chronological by default), reorder it, and play it as a
+  slideshow with auto-advance, prev/next, stamps and notes.
+  Sequences are recorded in project data and listed in the report.
+- Rust core: capture `kind`, `markup_file`, `scan_file`, `voice_file`,
+  `transcript`, `document_text`, `codes` and `measurements`; project
+  `pairs` and `sequences`; markup/scan/voice naming, display-file
+  priority, pairing rules, tag suggestion, transcript appending, code
+  de-duplication, measurement validation/display and sequence
+  ordering — all with serde defaults so pre-0.3.0 project files keep
+  working. 24 tests total.
+- Upload queue now includes markup/scan/voice files, and mutable
+  files (sidecar, markup, scan, voice) already marked uploaded are
+  re-queued when they change, so updated copies reach your server.
+  Deleting a capture also removes its markup/scan/voice files and
+  prunes pairs and walkthroughs that referenced it.
+
+### Notes
+- In-app camera controls (torch/zoom/grid) were planned for 0.3 and
+  are deferred to 0.6; capture still uses your system camera app.
+  FEATURES.md records this and the OCR/barcode equivalents honestly.
+
 ## [0.2.0 "Capture"] - 2026-12-20
 
 Capture gets serious: the stamp lands on the photo itself, GPS is

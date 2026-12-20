@@ -245,6 +245,7 @@ final class Uploader {
         String lower = name.toLowerCase(Locale.US);
         if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return "image/jpeg";
         if (lower.endsWith(".mp4")) return "video/mp4";
+        if (lower.endsWith(".m4a")) return "audio/mp4";
         if (lower.endsWith(".mov")) return "video/quicktime";
         if (lower.endsWith(".json")) return "application/json";
         if (lower.endsWith(".html")) return "text/html";

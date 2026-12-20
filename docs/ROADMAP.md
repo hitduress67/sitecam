@@ -18,14 +18,21 @@ Codenames are assigned when a release is cut.
 - Stream large files on the S3 path instead of loading them in memory.
 - Real-device pass over camera intents, GPS and server types.
 
-## 0.3 — Markup, voice & documents
-- Markup/annotation: pen, arrows/shapes, text, colours, undo.
-- Before/after pairing with side-by-side compare.
-- Voice notes with on-device speech-to-text (no cloud AI).
-- Document scanning (crop/enhance; on-device OCR if a
-  licence-compatible engine fits), barcode/QR (ZXing core).
-- Measurement notes, walkthrough video sequences.
-- In-app camera controls: torch, zoom, front/back, grid overlay.
+## 0.3 — Markup ✓ done (0.3.0, 2026-12-20)
+- [x] Markup/annotation: pen, arrow, rectangle, circle, text,
+      colours, stroke width, undo/redo, clear; saved as a copy.
+- [x] Before/after pairing (manual or tags) with side-by-side
+      compare and synced pinch zoom.
+- [x] Voice notes (record/playback) with speech-to-text via the
+      Android recogniser, offline requested, graceful when absent.
+- [x] Document scanning: rectangular corner crop, rotate,
+      grayscale + contrast enhance. No OCR engine bundled — manual
+      document-text field instead (see FEATURES.md).
+- [x] Barcode/QR via installed scanner app (ZXing intent) or manual
+      entry; no bundled engine.
+- [x] Measurement dimension lines with manual value + unit.
+- [x] Walkthrough sequences: named, ordered, slideshow player.
+- In-app camera controls moved to 0.6.
 
 ## 0.4 — Reports, forms & invoices
 - PDF reports alongside HTML, templates, date/tag/type filters,
@@ -49,6 +56,8 @@ Codenames are assigned when a release is cut.
   favourites; archive; duplicate detection by hash.
 - Map equivalent: coordinate list, plotted canvas, open-in-maps
   (no bundled offline tiles — see FEATURES.md).
+- In-app camera controls: torch, zoom, front/back, grid overlay
+  (deferred from 0.3).
 - Project status/cover, settings (stamp, units, storage),
   onboarding, help/about, accessibility, integrity verify, app lock.
 

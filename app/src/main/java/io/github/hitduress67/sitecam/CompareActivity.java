@@ -1,0 +1,115 @@
+package io.github.hitduress67.sitecam;
+
+import android.app.Activity;
+import android.graphics.Bitmap;
+import android.graphics.Color;
+import android.os.Bundle;
+import android.view.Gravity;
+import android.widget.LinearLayout;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import org.json.JSONObject;
+
+import java.io.File;
+
+/**
+ * Before/after side-by-side compare. Pinch zoom and pan are synced
+ * between the two panes (same relative zoom and pan fraction), so
+ * details line up while inspecting.
+ */
+public class CompareActivity extends Activity {
+    static final String EXTRA_PROJECT_ID = "project_id";
+    static final String EXTRA_BEFORE_ID = "before_id";
+    static final String EXTRA_AFTER_ID = "after_id";
+
+    private static final int BG = Color.rgb(0x11, 0x13, 0x16);
+    private static final int TEXT = Color.rgb(0xEC, 0xEE, 0xF1);
+    private static final int MUTED = Color.rgb(0x9A, 0xA3, 0xAF);
+    private static final int ACCENT = Color.rgb(0xE0, 0x8A, 0x3C);
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        String projectId = getIntent().getStringExtra(EXTRA_PROJECT_ID);
+        String beforeId = getIntent().getStringExtra(EXTRA_BEFORE_ID);
+        String afterId = getIntent().getStringExtra(EXTRA_AFTER_ID);
+        JSONObject project = ProjectStore.load(this, projectId);
+        JSONObject before = project == null ? null
+                : ProjectStore.findCapture(project, beforeId);
+        JSONObject after = project == null ? null
+                : ProjectStore.findCapture(project, afterId);
+        if (before == null || after == null) {
+            Toast.makeText(this, "Pair captures not found.",
+                    Toast.LENGTH_LONG).show();
+            finish();
+            return;
+        }
+
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackgroundColor(BG);
+        TextView title = new TextView(this);
+        title.setText("Before / after — pinch zoom is synced");
+        title.setTextColor(TEXT);
+        title.setTextSize(16);
+        title.setPadding(24, 16, 24, 8);
+        root.addView(title);
+
+        LinearLayout panes = new LinearLayout(this);
+        panes.setOrientation(LinearLayout.HORIZONTAL);
+        ZoomImageView beforeView = pane(panes, "BEFORE", before);
+        ZoomImageView afterView = pane(panes, "AFTER", after);
+        beforeView.setSyncPeer(afterView);
+        afterView.setSyncPeer(beforeView);
+        root.addView(panes, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+        setContentView(root);
+
+        loadInto(projectId, before, beforeView);
+        loadInto(projectId, after, afterView);
+    }
+
+    private ZoomImageView pane(LinearLayout parent, String label,
+                               JSONObject capture) {
+        LinearLayout column = new LinearLayout(this);
+        column.setOrientation(LinearLayout.VERTICAL);
+        column.setLayoutParams(new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.MATCH_PARENT, 1f));
+        TextView head = new TextView(this);
+        boolean hasGps = !capture.isNull("latitude")
+                && !capture.isNull("longitude");
+        head.setText(label + "\n" + Native.stamp(capture.optLong("taken_at"),
+                hasGps ? capture.optDouble("latitude") : 0,
+                hasGps ? capture.optDouble("longitude") : 0, hasGps)
+                + (capture.optString("note").isEmpty() ? ""
+                        : "\n" + capture.optString("note")));
+        head.setTextColor(ACCENT);
+        head.setTextSize(13);
+        head.setGravity(Gravity.CENTER);
+        head.setPadding(8, 8, 8, 8);
+        column.addView(head);
+        ZoomImageView view = new ZoomImageView(this);
+        view.setLayoutParams(new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+        column.addView(view);
+        parent.addView(column);
+        return view;
+    }
+
+    private void loadInto(String projectId, JSONObject capture,
+                          ZoomImageView view) {
+        File file = ProjectStore.displayFile(this, projectId, capture);
+        boolean isVideo = capture.optString("file_name")
+                .toLowerCase(java.util.Locale.US).endsWith(".mp4");
+        new Thread(() -> {
+            Bitmap bitmap = isVideo ? PhotoFiles.videoFrame(file, 1280)
+                    : PhotoFiles.decodeDownsampled(file, 1600);
+            runOnUiThread(() -> {
+                if (bitmap != null) view.setImageBitmap(bitmap);
+                else Toast.makeText(this, "Could not decode "
+                        + capture.optString("file_name"), Toast.LENGTH_LONG).show();
+            });
+        }).start();
+    }
+}

@@ -1,9 +1,20 @@
 package io.github.hitduress67.sitecam;
 
+import android.Manifest;
 import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
 import android.graphics.Color;
+import android.media.MediaPlayer;
+import android.media.MediaRecorder;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.speech.RecognizerIntent;
+import android.speech.SpeechRecognizer;
+import android.widget.EditText;
 import android.view.Gravity;
 import android.widget.Button;
 import android.widget.FrameLayout;
@@ -21,7 +32,10 @@ import java.util.List;
 /**
  * Full-screen capture viewer: pinch zoom / pan, prev/next buttons and
  * swipe, stamp + note + tags overlay, edit and delete. Shows the
- * stamped copy when there is one, otherwise the original.
+ * markup copy when there is one, else the scan/stamped copy, else the
+ * original. 0.3.0 adds markup/measure, voice notes with playback and
+ * speech-to-text, before/after pairing + compare, and barcode/QR
+ * codes (external scanner app if present, else manual entry).
  */
 public class PhotoViewerActivity extends Activity {
     static final String EXTRA_PROJECT_ID = "project_id";
@@ -42,6 +56,27 @@ public class PhotoViewerActivity extends Activity {
     private Button playButton;
     private Button prevButton;
     private Button nextButton;
+
+    private static final int REQ_MARKUP = 10;
+    private static final int REQ_SPEECH = 11;
+    private static final int REQ_SCAN = 12;
+    private static final int REQ_AUDIO_PERMISSION = 13;
+
+    private MediaRecorder recorder;
+    private File recordingFile;
+    private String recordingCaptureId;
+    private long recordingStartedAt;
+    private AlertDialog recordingDialog;
+    private MediaPlayer player;
+    private final Handler handler = new Handler(Looper.getMainLooper());
+    private final Runnable recordingTick = new Runnable() {
+        @Override public void run() {
+            if (recorder == null || recordingDialog == null) return;
+            long secs = (System.currentTimeMillis() - recordingStartedAt) / 1000;
+            recordingDialog.setMessage("Recording… " + secs + "s");
+            handler.postDelayed(this, 1000);
+        }
+    };
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -109,6 +144,24 @@ public class PhotoViewerActivity extends Activity {
         });
         overlay.addView(playButton);
         overlay.addView(row);
+        LinearLayout row2 = new LinearLayout(this);
+        row2.setOrientation(LinearLayout.HORIZONTAL);
+        row2.addView(rowButton("✏ Markup", v -> {
+            JSONObject capture = current();
+            if (capture == null) return;
+            if (isVideo(capture)) {
+                toast("Markup applies to photos and documents, not video.");
+                return;
+            }
+            Intent intent = new Intent(this, MarkupActivity.class);
+            intent.putExtra(MarkupActivity.EXTRA_PROJECT_ID, projectId);
+            intent.putExtra(MarkupActivity.EXTRA_CAPTURE_ID,
+                    capture.optString("id"));
+            startActivityForResult(intent, REQ_MARKUP);
+        }));
+        row2.addView(rowButton("🎙 Voice", v -> voiceDialog()));
+        row2.addView(rowButton("More…", v -> moreMenu()));
+        overlay.addView(row2);
 
         FrameLayout.LayoutParams overlayParams = new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
@@ -175,6 +228,7 @@ public class PhotoViewerActivity extends Activity {
 
     private void show(int newIndex) {
         if (newIndex < 0 || newIndex >= captures.size()) return;
+        stopPlayback();
         index = newIndex;
         JSONObject capture = captures.get(index);
         String captureId = capture.optString("id");
@@ -193,8 +247,50 @@ public class PhotoViewerActivity extends Activity {
         String tags = ProjectStore.tagsCsv(capture);
         if (!tags.isEmpty()) info.append("Tags: ").append(tags).append("\n");
         info.append(capture.optString("file_name"));
-        String stamped = capture.optString("stamped_file");
-        if (!stamped.trim().isEmpty()) info.append(" · stamped copy shown");
+        if (!capture.optString("markup_file").trim().isEmpty()) {
+            info.append(" · markup copy shown");
+        } else if (!capture.optString("scan_file").trim().isEmpty()) {
+            info.append(" · document scan shown");
+        } else if (!capture.optString("stamped_file").trim().isEmpty()) {
+            info.append(" · stamped copy shown");
+        }
+        if ("document".equals(capture.optString("kind"))) {
+            info.append(" · document");
+        }
+        if (!capture.optString("voice_file").trim().isEmpty()) {
+            info.append("\n🎙 Voice note attached");
+        }
+        if (!capture.optString("transcript").trim().isEmpty()) {
+            info.append("\nTranscript: ").append(capture.optString("transcript"));
+        }
+        if (!capture.optString("document_text").trim().isEmpty()) {
+            info.append("\nDocument text: ")
+                    .append(capture.optString("document_text"));
+        }
+        JSONArray codes = capture.optJSONArray("codes");
+        if (codes != null) {
+            for (int i = 0; i < codes.length(); i++) {
+                JSONObject code = codes.optJSONObject(i);
+                if (code != null) {
+                    info.append("\nCode (").append(code.optString("format"))
+                            .append("): ").append(code.optString("value"));
+                }
+            }
+        }
+        JSONArray measurements = capture.optJSONArray("measurements");
+        if (measurements != null) {
+            for (int i = 0; i < measurements.length(); i++) {
+                JSONObject m = measurements.optJSONObject(i);
+                if (m != null) {
+                    info.append("\nMeasurement: ");
+                    if (!m.optString("label").isEmpty()) {
+                        info.append(m.optString("label")).append(": ");
+                    }
+                    info.append(trimNumber(m.optDouble("value")))
+                            .append(" ").append(m.optString("unit"));
+                }
+            }
+        }
         String hash = capture.optString("sha256");
         if (hash.length() >= 12) {
             info.append("\nOriginal SHA-256 ").append(hash.substring(0, 12)).append("…");
@@ -204,8 +300,7 @@ public class PhotoViewerActivity extends Activity {
         prevButton.setEnabled(index > 0);
         nextButton.setEnabled(index < captures.size() - 1);
 
-        boolean isVideo = capture.optString("file_name")
-                .toLowerCase().endsWith(".mp4");
+        boolean isVideo = isVideo(capture);
         playButton.setVisibility(isVideo
                 ? android.view.View.VISIBLE : android.view.View.GONE);
         File file = ProjectStore.displayFile(this, projectId, capture);
@@ -221,5 +316,510 @@ public class PhotoViewerActivity extends Activity {
                 }
             });
         }).start();
+    }
+
+    // ---------- 0.3.0 actions ----------
+
+    private boolean isVideo(JSONObject capture) {
+        return "video".equals(capture.optString("kind"))
+                || capture.optString("file_name")
+                        .toLowerCase(java.util.Locale.US).endsWith(".mp4");
+    }
+
+    private static String trimNumber(double v) {
+        String s = String.format(java.util.Locale.US, "%.3f", v);
+        while (s.contains(".") && s.endsWith("0")) s = s.substring(0, s.length() - 1);
+        if (s.endsWith(".")) s = s.substring(0, s.length() - 1);
+        return s;
+    }
+
+    private void toast(String message) {
+        Toast.makeText(this, message, Toast.LENGTH_LONG).show();
+    }
+
+    private void moreMenu() {
+        JSONObject capture = current();
+        if (capture == null) return;
+        String[] items = {
+                "Compare before/after",
+                "Pair as before/after…",
+                "Scan barcode/QR (scanner app)",
+                "Enter code manually",
+                "Dictate transcript (speech-to-text)",
+                "Play voice note",
+        };
+        new AlertDialog.Builder(this)
+                .setTitle(capture.optString("file_name"))
+                .setItems(items, (dialog, which) -> {
+                    switch (which) {
+                        case 0: openCompare(capture); break;
+                        case 1: pairDialog(capture); break;
+                        case 2: scanCode(); break;
+                        case 3: manualCodeDialog(capture); break;
+                        case 4: dictate(); break;
+                        case 5: playVoice(capture); break;
+                        default: break;
+                    }
+                })
+                .show();
+    }
+
+    // ----- voice notes -----
+
+    private void voiceDialog() {
+        JSONObject capture = current();
+        if (capture == null) return;
+        boolean hasVoice = !capture.optString("voice_file").trim().isEmpty();
+        String[] items = hasVoice
+                ? new String[]{"▶ Play voice note", "Record again (replaces)",
+                        "Dictate transcript", "Delete voice note"}
+                : new String[]{"● Record voice note", "Dictate transcript"};
+        new AlertDialog.Builder(this)
+                .setTitle("Voice note")
+                .setItems(items, (dialog, which) -> {
+                    if (hasVoice) {
+                        switch (which) {
+                            case 0: playVoice(capture); break;
+                            case 1: startRecording(capture); break;
+                            case 2: dictate(); break;
+                            case 3: deleteVoice(capture); break;
+                            default: break;
+                        }
+                    } else if (which == 0) {
+                        startRecording(capture);
+                    } else {
+                        dictate();
+                    }
+                })
+                .show();
+    }
+
+    private void startRecording(JSONObject capture) {
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO)
+                != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO},
+                    REQ_AUDIO_PERMISSION);
+            toast("Microphone permission is needed for voice notes.");
+            return;
+        }
+        stopPlayback();
+        String voiceName = PhotoFiles.voiceName(capture.optString("file_name"));
+        recordingFile = new File(ProjectStore.projectDir(this, projectId), voiceName);
+        recordingCaptureId = capture.optString("id");
+        try {
+            recorder = new MediaRecorder();
+            recorder.setAudioSource(MediaRecorder.AudioSource.MIC);
+            recorder.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4);
+            recorder.setAudioEncoder(MediaRecorder.AudioEncoder.AAC);
+            recorder.setAudioEncodingBitRate(64_000);
+            recorder.setAudioSamplingRate(44_100);
+            recorder.setOutputFile(recordingFile.getAbsolutePath());
+            recorder.prepare();
+            recorder.start();
+        } catch (Exception e) {
+            releaseRecorder();
+            toast("Could not start recording: " + e.getMessage());
+            return;
+        }
+        recordingStartedAt = System.currentTimeMillis();
+        recordingDialog = new AlertDialog.Builder(this)
+                .setTitle("🎙 Voice note")
+                .setMessage("Recording… 0s")
+                .setPositiveButton("Stop & save", (d, w) -> finishRecording(true))
+                .setNegativeButton("Discard", (d, w) -> finishRecording(false))
+                .setCancelable(false)
+                .show();
+        handler.postDelayed(recordingTick, 1000);
+    }
+
+    private void finishRecording(boolean save) {
+        handler.removeCallbacks(recordingTick);
+        recordingDialog = null;
+        boolean ok = false;
+        if (recorder != null) {
+            try {
+                recorder.stop();
+                ok = true;
+            } catch (Exception e) {
+                ok = false; // e.g. stopped too quickly; no usable audio
+            }
+        }
+        releaseRecorder();
+        if (!save || !ok || recordingFile == null
+                || !recordingFile.exists() || recordingFile.length() == 0) {
+            if (recordingFile != null) recordingFile.delete();
+            // If a previous voice note was overwritten, clear the field
+            // rather than pointing at a deleted file.
+            JSONObject capture = current();
+            if (save && capture != null
+                    && recordingCaptureId != null
+                    && recordingCaptureId.equals(capture.optString("id"))
+                    && !capture.optString("voice_file").trim().isEmpty()) {
+                try {
+                    JSONObject patch = new JSONObject();
+                    patch.put("voice_file", "");
+                    ProjectStore.updateCapture(this, projectId,
+                            recordingCaptureId, patch);
+                    reload(recordingCaptureId);
+                } catch (Exception ignored) {
+                }
+            }
+            toast(save ? "Recording too short — nothing saved."
+                    : "Voice note discarded.");
+            recordingFile = null;
+            recordingCaptureId = null;
+            return;
+        }
+        try {
+            JSONObject patch = new JSONObject();
+            patch.put("voice_file", recordingFile.getName());
+            JSONObject updated = ProjectStore.updateCapture(
+                    this, projectId, recordingCaptureId, patch);
+            ProjectStore.maybeAutoUpload(this, projectId, updated);
+            toast("Voice note saved.");
+            reload(recordingCaptureId);
+        } catch (Exception e) {
+            toast("Could not save voice note metadata.");
+        }
+        recordingFile = null;
+        recordingCaptureId = null;
+    }
+
+    private void releaseRecorder() {
+        if (recorder != null) {
+            try { recorder.release(); } catch (Exception ignored) {}
+            recorder = null;
+        }
+    }
+
+    private void playVoice(JSONObject capture) {
+        String voice = capture.optString("voice_file");
+        if (voice.trim().isEmpty()) {
+            toast("No voice note on this capture yet.");
+            return;
+        }
+        File file = new File(ProjectStore.projectDir(this, projectId), voice);
+        if (!file.exists()) {
+            toast("Voice note file is missing.");
+            return;
+        }
+        stopPlayback();
+        try {
+            player = new MediaPlayer();
+            player.setDataSource(file.getAbsolutePath());
+            player.setOnCompletionListener(mp -> stopPlayback());
+            player.prepare();
+            player.start();
+            toast("Playing voice note…");
+        } catch (Exception e) {
+            stopPlayback();
+            toast("Could not play voice note: " + e.getMessage());
+        }
+    }
+
+    private void stopPlayback() {
+        if (player != null) {
+            try { player.stop(); } catch (Exception ignored) {}
+            try { player.release(); } catch (Exception ignored) {}
+            player = null;
+        }
+    }
+
+    private void deleteVoice(JSONObject capture) {
+        String voice = capture.optString("voice_file");
+        stopPlayback();
+        if (!voice.trim().isEmpty()) {
+            new File(ProjectStore.projectDir(this, projectId), voice).delete();
+        }
+        try {
+            JSONObject patch = new JSONObject();
+            patch.put("voice_file", "");
+            JSONObject updated = ProjectStore.updateCapture(this, projectId,
+                    capture.optString("id"), patch);
+            ProjectStore.maybeAutoUpload(this, projectId, updated);
+        } catch (Exception ignored) {
+        }
+        toast("Voice note deleted.");
+        reload(capture.optString("id"));
+    }
+
+    // ----- speech-to-text -----
+
+    private void dictate() {
+        if (current() == null) return;
+        Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+        intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL,
+                RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+        intent.putExtra(RecognizerIntent.EXTRA_PROMPT,
+                "Dictate a note for this capture");
+        // Ask for on-device recognition; the recogniser service decides
+        // what it can do offline. SiteCam itself sends nothing anywhere.
+        intent.putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true);
+        if (!SpeechRecognizer.isRecognitionAvailable(this)
+                || intent.resolveActivity(getPackageManager()) == null) {
+            toast("No speech recogniser is available on this device. "
+                    + "You can still record a voice note and type the note.");
+            return;
+        }
+        try {
+            startActivityForResult(intent, REQ_SPEECH);
+        } catch (Exception e) {
+            toast("Speech recogniser could not start: " + e.getMessage());
+        }
+    }
+
+    // ----- barcode / QR -----
+
+    private void scanCode() {
+        if (current() == null) return;
+        // ZXing scanner-app intent. SiteCam does not bundle a barcode
+        // engine (see FEATURES.md); any installed scanner app that
+        // answers this intent works, otherwise manual entry is offered.
+        Intent intent = new Intent("com.google.zxing.client.android.SCAN");
+        intent.putExtra("SCAN_MODE", "QR_CODE_MODE,PRODUCT_MODE,ONE_D_MODE");
+        if (intent.resolveActivity(getPackageManager()) == null) {
+            toast("No barcode scanner app found. Install one (e.g. a ZXing "
+                    + "scanner) or enter the code manually.");
+            manualCodeDialog(current());
+            return;
+        }
+        try {
+            startActivityForResult(intent, REQ_SCAN);
+        } catch (Exception e) {
+            toast("Scanner could not start: " + e.getMessage());
+        }
+    }
+
+    private void manualCodeDialog(JSONObject capture) {
+        if (capture == null) return;
+        EditText input = new EditText(this);
+        input.setHint("Code value (e.g. serial number under the barcode)");
+        new AlertDialog.Builder(this)
+                .setTitle("Enter code manually")
+                .setView(input)
+                .setPositiveButton("Save", (d, w) ->
+                        addCode(capture, "manual", input.getText().toString()))
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void addCode(JSONObject capture, String format, String value) {
+        if (capture == null || value == null || value.trim().isEmpty()) {
+            toast("Empty code — nothing saved.");
+            return;
+        }
+        try {
+            JSONArray codes = capture.optJSONArray("codes");
+            if (codes == null) codes = new JSONArray();
+            for (int i = 0; i < codes.length(); i++) {
+                JSONObject existing = codes.optJSONObject(i);
+                if (existing != null
+                        && format.equals(existing.optString("format"))
+                        && value.trim().equals(existing.optString("value"))) {
+                    toast("That code is already recorded.");
+                    return;
+                }
+            }
+            JSONObject code = new JSONObject();
+            code.put("format", format);
+            code.put("value", value.trim());
+            code.put("scanned_at", System.currentTimeMillis() / 1000);
+            codes.put(code);
+            JSONObject patch = new JSONObject();
+            patch.put("codes", codes);
+            JSONObject updated = ProjectStore.updateCapture(this, projectId,
+                    capture.optString("id"), patch);
+            ProjectStore.maybeAutoUpload(this, projectId, updated);
+            toast("Code saved: " + value.trim());
+            reload(capture.optString("id"));
+        } catch (Exception e) {
+            toast("Could not save code.");
+        }
+    }
+
+    // ----- before/after pairing -----
+
+    private JSONObject pairFor(String captureId) {
+        JSONObject project = ProjectStore.load(this, projectId);
+        JSONArray pairs = project == null ? null : project.optJSONArray("pairs");
+        if (pairs == null) return null;
+        for (int i = 0; i < pairs.length(); i++) {
+            JSONObject pair = pairs.optJSONObject(i);
+            if (pair != null && (captureId.equals(pair.optString("before_id"))
+                    || captureId.equals(pair.optString("after_id")))) {
+                return pair;
+            }
+        }
+        return null;
+    }
+
+    private void openCompare(JSONObject capture) {
+        JSONObject pair = pairFor(capture.optString("id"));
+        if (pair == null) {
+            toast("This capture is not paired yet. Use "
+                    + "\"Pair as before/after…\" first.");
+            return;
+        }
+        Intent intent = new Intent(this, CompareActivity.class);
+        intent.putExtra(CompareActivity.EXTRA_PROJECT_ID, projectId);
+        intent.putExtra(CompareActivity.EXTRA_BEFORE_ID,
+                pair.optString("before_id"));
+        intent.putExtra(CompareActivity.EXTRA_AFTER_ID,
+                pair.optString("after_id"));
+        startActivity(intent);
+    }
+
+    private void pairDialog(JSONObject capture) {
+        String captureId = capture.optString("id");
+        List<JSONObject> others = new ArrayList<>();
+        for (JSONObject c : captures) {
+            if (!captureId.equals(c.optString("id"))) others.add(c);
+        }
+        if (others.isEmpty()) {
+            toast("Take another capture first — a pair needs two.");
+            return;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("This capture is the…")
+                .setItems(new String[]{"Before photo", "After photo"},
+                        (dialog, which) -> {
+                            boolean thisIsBefore = which == 0;
+                            String[] labels = new String[others.size()];
+                            for (int i = 0; i < others.size(); i++) {
+                                JSONObject other = others.get(i);
+                                boolean hasGps = !other.isNull("latitude")
+                                        && !other.isNull("longitude");
+                                labels[i] = Native.stamp(other.optLong("taken_at"),
+                                        hasGps ? other.optDouble("latitude") : 0,
+                                        hasGps ? other.optDouble("longitude") : 0,
+                                        hasGps)
+                                        + (other.optString("note").isEmpty() ? ""
+                                                : " · " + other.optString("note"))
+                                        + "\n" + other.optString("file_name");
+                            }
+                            new AlertDialog.Builder(this)
+                                    .setTitle(thisIsBefore
+                                            ? "Pick the after photo"
+                                            : "Pick the before photo")
+                                    .setItems(labels, (d2, picked) -> {
+                                        JSONObject other = others.get(picked);
+                                        savePair(thisIsBefore ? captureId
+                                                        : other.optString("id"),
+                                                thisIsBefore
+                                                        ? other.optString("id")
+                                                        : captureId);
+                                    })
+                                    .show();
+                        })
+                .show();
+    }
+
+    private void savePair(String beforeId, String afterId) {
+        JSONObject project = ProjectStore.load(this, projectId);
+        if (project == null) return;
+        try {
+            JSONArray pairs = project.optJSONArray("pairs");
+            if (pairs == null) {
+                pairs = new JSONArray();
+                project.put("pairs", pairs);
+            }
+            // A capture belongs to at most one pair (mirrors Rust core).
+            for (int i = pairs.length() - 1; i >= 0; i--) {
+                JSONObject pair = pairs.optJSONObject(i);
+                if (pair != null && (beforeId.equals(pair.optString("before_id"))
+                        || beforeId.equals(pair.optString("after_id"))
+                        || afterId.equals(pair.optString("before_id"))
+                        || afterId.equals(pair.optString("after_id")))) {
+                    pairs.remove(i);
+                }
+            }
+            JSONObject pair = new JSONObject();
+            pair.put("id", java.util.UUID.randomUUID().toString());
+            pair.put("label", "");
+            pair.put("before_id", beforeId);
+            pair.put("after_id", afterId);
+            pair.put("created_at", System.currentTimeMillis() / 1000);
+            pairs.put(pair);
+            ProjectStore.save(this, project);
+            toast("Before/after pair saved.");
+            JSONObject capture = current();
+            if (capture != null) openCompare(capture);
+        } catch (Exception e) {
+            toast("Could not save pair.");
+        }
+    }
+
+    // ----- results / lifecycle -----
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        JSONObject capture = current();
+        if (requestCode == REQ_MARKUP) {
+            if (capture != null) reload(capture.optString("id"));
+            return;
+        }
+        if (resultCode != RESULT_OK || capture == null) return;
+        if (requestCode == REQ_SPEECH && data != null) {
+            ArrayList<String> results = data.getStringArrayListExtra(
+                    RecognizerIntent.EXTRA_RESULTS);
+            if (results == null || results.isEmpty()
+                    || results.get(0).trim().isEmpty()) {
+                toast("Nothing was recognised.");
+                return;
+            }
+            String dictated = results.get(0).trim();
+            String transcript = capture.optString("transcript").trim();
+            transcript = transcript.isEmpty() ? dictated
+                    : transcript + " " + dictated;
+            try {
+                JSONObject patch = new JSONObject();
+                patch.put("transcript", transcript);
+                JSONObject updated = ProjectStore.updateCapture(this, projectId,
+                        capture.optString("id"), patch);
+                ProjectStore.maybeAutoUpload(this, projectId, updated);
+                toast("Transcript saved.");
+                reload(capture.optString("id"));
+            } catch (Exception e) {
+                toast("Could not save transcript.");
+            }
+        } else if (requestCode == REQ_SCAN && data != null) {
+            String contents = data.getStringExtra("SCAN_RESULT");
+            String format = data.getStringExtra("SCAN_RESULT_FORMAT");
+            if (contents == null || contents.trim().isEmpty()) {
+                toast("Scan returned no code.");
+                return;
+            }
+            addCode(capture, format == null || format.trim().isEmpty()
+                    ? "scanned" : format.trim(), contents);
+        }
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode,
+                                           String[] permissions,
+                                           int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == REQ_AUDIO_PERMISSION) {
+            boolean granted = grantResults.length > 0
+                    && grantResults[0] == PackageManager.PERMISSION_GRANTED;
+            JSONObject capture = current();
+            if (granted && capture != null) startRecording(capture);
+            else if (!granted) {
+                toast("Microphone permission denied — voice notes are off, "
+                        + "everything else still works.");
+            }
+        }
+    }
+
+    @Override
+    protected void onDestroy() {
+        handler.removeCallbacks(recordingTick);
+        if (recorder != null) {
+            try { recorder.stop(); } catch (Exception ignored) {}
+            releaseRecorder();
+        }
+        stopPlayback();
+        super.onDestroy();
     }
 }

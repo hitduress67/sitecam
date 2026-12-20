@@ -1,0 +1,590 @@
+package io.github.hitduress67.sitecam;
+
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.Context;
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.Paint;
+import android.graphics.Path;
+import android.graphics.PointF;
+import android.graphics.RectF;
+import android.os.Bundle;
+import android.view.MotionEvent;
+import android.view.View;
+import android.widget.ArrayAdapter;
+import android.widget.Button;
+import android.widget.EditText;
+import android.widget.LinearLayout;
+import android.widget.Spinner;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.File;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.UUID;
+
+/**
+ * Markup/annotation over a photo: freehand pen, arrow, rectangle,
+ * circle, text label and measurement dimension lines, with colours,
+ * stroke width, undo/redo and clear. Saving writes a
+ * {@code <name>_markup.jpg} copy (the original — and the stamped
+ * copy used as the drawing base — are untouched), records
+ * {@code markup_file} and any measurements in the capture metadata,
+ * and queues the copy for upload to the user's server.
+ */
+public class MarkupActivity extends Activity {
+    static final String EXTRA_PROJECT_ID = "project_id";
+    static final String EXTRA_CAPTURE_ID = "capture_id";
+
+    private static final int BG = Color.rgb(0x11, 0x13, 0x16);
+    private static final int CARD = Color.rgb(0x1C, 0x20, 0x26);
+    private static final int TEXT = Color.rgb(0xEC, 0xEE, 0xF1);
+    private static final int MUTED = Color.rgb(0x9A, 0xA3, 0xAF);
+    private static final int ACCENT = Color.rgb(0xE0, 0x8A, 0x3C);
+
+    enum Tool { PEN, ARROW, RECT, CIRCLE, TEXT, MEASURE }
+
+    /** One annotation, in bitmap coordinates. */
+    static final class Shape {
+        Tool tool;
+        int color;
+        float width; // fraction of bitmap width
+        final List<PointF> points = new ArrayList<>();
+        String text = "";
+        JSONObject measurement; // for MEASURE, filled on save prompt
+    }
+
+    private String projectId;
+    private String captureId;
+    private JSONObject capture;
+    private Bitmap base;
+    private DrawView drawView;
+    private Tool tool = Tool.PEN;
+    private int color = Color.rgb(0xE0, 0x3C, 0x3C);
+    private float widthFraction = 0.006f;
+    private final List<Shape> shapes = new ArrayList<>();
+    private final List<Shape> redoStack = new ArrayList<>();
+    private TextView status;
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        projectId = getIntent().getStringExtra(EXTRA_PROJECT_ID);
+        captureId = getIntent().getStringExtra(EXTRA_CAPTURE_ID);
+        setResult(RESULT_OK);
+        JSONObject project = ProjectStore.load(this, projectId);
+        capture = project == null ? null
+                : ProjectStore.findCapture(project, captureId);
+        if (capture == null) {
+            toast("Capture not found.");
+            finish();
+            return;
+        }
+        File baseFile = ProjectStore.markupBaseFile(this, projectId, capture);
+        base = PhotoFiles.decodeDownsampled(baseFile, 2560);
+        if (base == null) {
+            toast("Could not decode photo for markup.");
+            finish();
+            return;
+        }
+
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackgroundColor(BG);
+
+        LinearLayout tools = new LinearLayout(this);
+        tools.setOrientation(LinearLayout.HORIZONTAL);
+        tools.addView(toolButton("Pen", Tool.PEN));
+        tools.addView(toolButton("Arrow", Tool.ARROW));
+        tools.addView(toolButton("Rect", Tool.RECT));
+        tools.addView(toolButton("Circle", Tool.CIRCLE));
+        tools.addView(toolButton("Text", Tool.TEXT));
+        tools.addView(toolButton("Measure", Tool.MEASURE));
+        root.addView(tools);
+
+        LinearLayout colours = new LinearLayout(this);
+        colours.setOrientation(LinearLayout.HORIZONTAL);
+        int[] palette = {Color.rgb(0xE0, 0x3C, 0x3C), Color.rgb(0xFF, 0xC1, 0x07),
+                Color.rgb(0x2E, 0xCC, 0x71), Color.rgb(0x35, 0x98, 0xDB),
+                Color.WHITE, Color.BLACK, ACCENT};
+        String[] names = {"Red", "Yellow", "Green", "Blue", "White", "Black", "Orange"};
+        for (int i = 0; i < palette.length; i++) {
+            final int c = palette[i];
+            Button b = smallButton("●");
+            b.setTextColor(c);
+            b.setContentDescription(names[i]);
+            b.setOnClickListener(v -> {
+                color = c;
+                updateStatus();
+            });
+            colours.addView(b);
+        }
+        Button width = smallButton("Width");
+        width.setOnClickListener(v -> {
+            widthFraction = widthFraction < 0.005f ? 0.006f
+                    : widthFraction < 0.01f ? 0.012f : 0.003f;
+            updateStatus();
+        });
+        colours.addView(width);
+        root.addView(colours);
+
+        drawView = new DrawView(this);
+        root.addView(drawView, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        status = new TextView(this);
+        status.setTextColor(MUTED);
+        status.setPadding(24, 8, 24, 8);
+        root.addView(status);
+
+        LinearLayout actions = new LinearLayout(this);
+        actions.setOrientation(LinearLayout.HORIZONTAL);
+        Button undo = smallButton("Undo");
+        undo.setOnClickListener(v -> {
+            if (!shapes.isEmpty()) {
+                redoStack.add(shapes.remove(shapes.size() - 1));
+                drawView.invalidate();
+                updateStatus();
+            }
+        });
+        Button redo = smallButton("Redo");
+        redo.setOnClickListener(v -> {
+            if (!redoStack.isEmpty()) {
+                shapes.add(redoStack.remove(redoStack.size() - 1));
+                drawView.invalidate();
+                updateStatus();
+            }
+        });
+        Button clear = smallButton("Clear");
+        clear.setOnClickListener(v -> {
+            if (shapes.isEmpty()) return;
+            new AlertDialog.Builder(this)
+                    .setTitle("Clear all markup?")
+                    .setPositiveButton("Clear", (d, w) -> {
+                        redoStack.clear();
+                        redoStack.addAll(shapes);
+                        shapes.clear();
+                        drawView.invalidate();
+                        updateStatus();
+                    })
+                    .setNegativeButton("Cancel", null)
+                    .show();
+        });
+        Button cancel = smallButton("Cancel");
+        cancel.setOnClickListener(v -> finish());
+        Button save = smallButton("Save markup");
+        save.setTextColor(ACCENT);
+        save.setOnClickListener(v -> saveMarkup());
+        actions.addView(undo);
+        actions.addView(redo);
+        actions.addView(clear);
+        actions.addView(cancel);
+        actions.addView(save);
+        root.addView(actions);
+
+        setContentView(root);
+        updateStatus();
+        if (!capture.optString("markup_file").trim().isEmpty()) {
+            toast("Existing markup will be replaced; drawing starts from "
+                    + "the stamped/original photo so annotations don't stack.");
+        }
+    }
+
+    private Button toolButton(String label, Tool t) {
+        Button b = smallButton(label);
+        b.setOnClickListener(v -> {
+            tool = t;
+            updateStatus();
+        });
+        return b;
+    }
+
+    private Button smallButton(String label) {
+        Button b = new Button(this);
+        b.setText(label);
+        b.setTextSize(13);
+        b.setTextColor(TEXT);
+        b.setBackgroundColor(CARD);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        lp.setMargins(3, 6, 3, 6);
+        b.setLayoutParams(lp);
+        return b;
+    }
+
+    private void updateStatus() {
+        String widthName = widthFraction < 0.005f ? "thin"
+                : widthFraction < 0.01f ? "medium" : "thick";
+        status.setText("Tool: " + tool.name().toLowerCase(java.util.Locale.US)
+                + " · " + widthName + " · " + shapes.size() + " annotation(s)"
+                + (tool == Tool.MEASURE
+                        ? " · drag a dimension line, then enter its value" : "")
+                + (tool == Tool.TEXT ? " · tap where the label goes" : ""));
+    }
+
+    private void toast(String s) {
+        Toast.makeText(this, s, Toast.LENGTH_LONG).show();
+    }
+
+    /** Prompt for a text label at a bitmap point. */
+    private void promptText(PointF at) {
+        EditText input = new EditText(this);
+        input.setHint("Label text");
+        new AlertDialog.Builder(this)
+                .setTitle("Text label")
+                .setView(input)
+                .setPositiveButton("Add", (d, w) -> {
+                    String text = input.getText().toString().trim();
+                    if (text.isEmpty()) return;
+                    Shape shape = newShape(Tool.TEXT);
+                    shape.points.add(at);
+                    shape.text = text;
+                    shapes.add(shape);
+                    redoStack.clear();
+                    drawView.invalidate();
+                    updateStatus();
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    /** Prompt for the manual value of a measurement line. */
+    private void promptMeasurement(Shape shape) {
+        LinearLayout form = new LinearLayout(this);
+        form.setOrientation(LinearLayout.VERTICAL);
+        EditText label = new EditText(this);
+        label.setHint("Label (e.g. Wall length)");
+        EditText value = new EditText(this);
+        value.setHint("Value (e.g. 2.4)");
+        value.setInputType(android.text.InputType.TYPE_CLASS_NUMBER
+                | android.text.InputType.TYPE_NUMBER_FLAG_DECIMAL);
+        Spinner unit = new Spinner(this);
+        String[] units = {"m", "cm", "mm", "ft", "in"};
+        unit.setAdapter(new ArrayAdapter<>(this,
+                android.R.layout.simple_spinner_dropdown_item, units));
+        form.addView(label);
+        form.addView(value);
+        form.addView(unit);
+        new AlertDialog.Builder(this)
+                .setTitle("Measurement")
+                .setMessage("Enter the dimension you measured on site. "
+                        + "SiteCam does not estimate it from the photo.")
+                .setView(form)
+                .setPositiveButton("Add", (d, w) -> {
+                    double parsed;
+                    try {
+                        parsed = Double.parseDouble(value.getText().toString().trim());
+                    } catch (Exception e) {
+                        toast("Enter a numeric value; measurement discarded.");
+                        drawView.invalidate();
+                        return;
+                    }
+                    if (!(parsed > 0) || Double.isInfinite(parsed)) {
+                        toast("Value must be positive; measurement discarded.");
+                        drawView.invalidate();
+                        return;
+                    }
+                    String unitName = units[unit.getSelectedItemPosition()];
+                    shape.text = (label.getText().toString().trim().isEmpty()
+                            ? "" : label.getText().toString().trim() + ": ")
+                            + trimNumber(parsed) + " " + unitName;
+                    try {
+                        JSONObject m = new JSONObject();
+                        m.put("id", UUID.randomUUID().toString());
+                        m.put("label", label.getText().toString().trim());
+                        m.put("value", parsed);
+                        m.put("unit", unitName);
+                        PointF a = shape.points.get(0);
+                        PointF b = shape.points.get(1);
+                        m.put("x1", clamp01(a.x / base.getWidth()));
+                        m.put("y1", clamp01(a.y / base.getHeight()));
+                        m.put("x2", clamp01(b.x / base.getWidth()));
+                        m.put("y2", clamp01(b.y / base.getHeight()));
+                        shape.measurement = m;
+                    } catch (Exception ignored) {
+                    }
+                    shapes.add(shape);
+                    redoStack.clear();
+                    drawView.invalidate();
+                    updateStatus();
+                })
+                .setNegativeButton("Discard", (d, w) -> drawView.invalidate())
+                .setCancelable(false)
+                .show();
+    }
+
+    private static double clamp01(float v) {
+        return Math.max(0, Math.min(1, v));
+    }
+
+    private static String trimNumber(double v) {
+        String s = String.format(java.util.Locale.US, "%.3f", v);
+        while (s.contains(".") && s.endsWith("0")) s = s.substring(0, s.length() - 1);
+        if (s.endsWith(".")) s = s.substring(0, s.length() - 1);
+        return s;
+    }
+
+    private Shape newShape(Tool t) {
+        Shape shape = new Shape();
+        shape.tool = t;
+        shape.color = color;
+        shape.width = widthFraction;
+        return shape;
+    }
+
+    private void saveMarkup() {
+        if (shapes.isEmpty()) {
+            toast("Draw something first, or Cancel.");
+            return;
+        }
+        String markupName = PhotoFiles.markupName(capture.optString("file_name"));
+        File out = new File(ProjectStore.projectDir(this, projectId), markupName);
+        new Thread(() -> {
+            Bitmap rendered = base.copy(Bitmap.Config.ARGB_8888, true);
+            boolean ok = false;
+            if (rendered != null) {
+                Canvas canvas = new Canvas(rendered);
+                for (Shape shape : shapes) drawShape(canvas, shape, 1f, 0f, 0f);
+                ok = PhotoFiles.writeJpeg(rendered, out, 92);
+                rendered.recycle();
+            }
+            if (!ok) {
+                runOnUiThread(() -> toast("Could not write markup copy."));
+                return;
+            }
+            try {
+                JSONObject patch = new JSONObject();
+                patch.put("markup_file", markupName);
+                // Measurements drawn now replace the stored set, matching
+                // the replaced markup image.
+                JSONArray measurements = new JSONArray();
+                for (Shape shape : shapes) {
+                    if (shape.tool == Tool.MEASURE && shape.measurement != null) {
+                        measurements.put(shape.measurement);
+                    }
+                }
+                patch.put("measurements", measurements);
+                JSONObject updated = ProjectStore.updateCapture(
+                        this, projectId, captureId, patch);
+                ProjectStore.maybeAutoUpload(this, projectId, updated);
+                runOnUiThread(() -> {
+                    toast("Markup saved as " + markupName
+                            + " (original untouched).");
+                    finish();
+                });
+            } catch (Exception e) {
+                runOnUiThread(() -> toast("Markup written but metadata failed: "
+                        + e.getMessage()));
+            }
+        }).start();
+    }
+
+    /** Draw one shape; scale/offset map bitmap coords to the canvas. */
+    private void drawShape(Canvas canvas, Shape shape, float scale,
+                           float offsetX, float offsetY) {
+        if (shape.points.isEmpty()) return;
+        Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        paint.setColor(shape.color);
+        paint.setStyle(Paint.Style.STROKE);
+        paint.setStrokeCap(Paint.Cap.ROUND);
+        paint.setStrokeJoin(Paint.Join.ROUND);
+        float stroke = Math.max(2f, shape.width * base.getWidth() * scale);
+        paint.setStrokeWidth(stroke);
+
+        PointF a = map(shape.points.get(0), scale, offsetX, offsetY);
+        switch (shape.tool) {
+            case PEN: {
+                Path path = new Path();
+                path.moveTo(a.x, a.y);
+                for (int i = 1; i < shape.points.size(); i++) {
+                    PointF p = map(shape.points.get(i), scale, offsetX, offsetY);
+                    path.lineTo(p.x, p.y);
+                }
+                if (shape.points.size() == 1) path.lineTo(a.x + 0.1f, a.y);
+                canvas.drawPath(path, paint);
+                break;
+            }
+            case ARROW:
+            case MEASURE: {
+                if (shape.points.size() < 2) break;
+                PointF b = map(shape.points.get(1), scale, offsetX, offsetY);
+                canvas.drawLine(a.x, a.y, b.x, b.y, paint);
+                double angle = Math.atan2(b.y - a.y, b.x - a.x);
+                float head = Math.max(14f * scale, stroke * 4f);
+                if (shape.tool == Tool.ARROW) {
+                    for (double spread : new double[]{2.65, -2.65}) {
+                        canvas.drawLine(b.x, b.y,
+                                b.x + (float) (head * Math.cos(angle + spread)),
+                                b.y + (float) (head * Math.sin(angle + spread)),
+                                paint);
+                    }
+                } else {
+                    // Dimension ticks perpendicular at both ends + label.
+                    double perp = angle + Math.PI / 2;
+                    float tick = head * 0.7f;
+                    for (PointF end : new PointF[]{a, b}) {
+                        canvas.drawLine(
+                                end.x - (float) (tick * Math.cos(perp)),
+                                end.y - (float) (tick * Math.sin(perp)),
+                                end.x + (float) (tick * Math.cos(perp)),
+                                end.y + (float) (tick * Math.sin(perp)), paint);
+                    }
+                    drawLabel(canvas, shape, (a.x + b.x) / 2f,
+                            (a.y + b.y) / 2f - head * 0.6f, scale);
+                }
+                break;
+            }
+            case RECT: {
+                if (shape.points.size() < 2) break;
+                PointF b = map(shape.points.get(1), scale, offsetX, offsetY);
+                canvas.drawRect(new RectF(Math.min(a.x, b.x), Math.min(a.y, b.y),
+                        Math.max(a.x, b.x), Math.max(a.y, b.y)), paint);
+                break;
+            }
+            case CIRCLE: {
+                if (shape.points.size() < 2) break;
+                PointF b = map(shape.points.get(1), scale, offsetX, offsetY);
+                canvas.drawOval(new RectF(Math.min(a.x, b.x), Math.min(a.y, b.y),
+                        Math.max(a.x, b.x), Math.max(a.y, b.y)), paint);
+                break;
+            }
+            case TEXT:
+                drawLabel(canvas, shape, a.x, a.y, scale);
+                break;
+        }
+    }
+
+    private void drawLabel(Canvas canvas, Shape shape, float x, float y, float scale) {
+        if (shape.text.isEmpty()) return;
+        Paint text = new Paint(Paint.ANTI_ALIAS_FLAG);
+        float size = Math.max(18f, base.getWidth() * 0.035f) * scale;
+        text.setTextSize(size);
+        text.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        float w = text.measureText(shape.text);
+        Paint bg = new Paint();
+        bg.setColor(Color.argb(190, 0, 0, 0));
+        float pad = size * 0.3f;
+        canvas.drawRect(x - pad, y - size - pad, x + w + pad, y + pad, bg);
+        text.setColor(shape.color);
+        canvas.drawText(shape.text, x, y, text);
+    }
+
+    private static PointF map(PointF p, float scale, float ox, float oy) {
+        return new PointF(p.x * scale + ox, p.y * scale + oy);
+    }
+
+    /** Canvas view: photo fitted, annotations drawn over it. */
+    private final class DrawView extends View {
+        private Shape current;
+        private float scale = 1f;
+        private float offsetX;
+        private float offsetY;
+
+        DrawView(Context context) {
+            super(context);
+            setBackgroundColor(BG);
+        }
+
+        private void computeFit() {
+            if (getWidth() == 0 || getHeight() == 0) return;
+            scale = Math.min((float) getWidth() / base.getWidth(),
+                    (float) getHeight() / base.getHeight());
+            offsetX = (getWidth() - base.getWidth() * scale) / 2f;
+            offsetY = (getHeight() - base.getHeight() * scale) / 2f;
+        }
+
+        private PointF toBitmap(float x, float y) {
+            computeFit();
+            float bx = (x - offsetX) / scale;
+            float by = (y - offsetY) / scale;
+            return new PointF(
+                    Math.max(0, Math.min(base.getWidth(), bx)),
+                    Math.max(0, Math.min(base.getHeight(), by)));
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            super.onDraw(canvas);
+            computeFit();
+            Paint paint = new Paint(Paint.FILTER_BITMAP_FLAG);
+            canvas.save();
+            canvas.translate(offsetX, offsetY);
+            canvas.scale(scale, scale);
+            canvas.drawBitmap(base, 0, 0, paint);
+            canvas.restore();
+            for (Shape shape : shapes) drawShape(canvas, shape, scale, offsetX, offsetY);
+            if (current != null) drawShape(canvas, current, scale, offsetX, offsetY);
+        }
+
+        @Override
+        public boolean onTouchEvent(MotionEvent event) {
+            PointF at = toBitmap(event.getX(), event.getY());
+            switch (event.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    if (tool == Tool.TEXT) {
+                        promptText(at);
+                        return true;
+                    }
+                    current = newShape(tool);
+                    current.points.add(at);
+                    if (tool != Tool.PEN) current.points.add(at);
+                    invalidate();
+                    return true;
+                case MotionEvent.ACTION_MOVE:
+                    if (current == null) return true;
+                    if (current.tool == Tool.PEN) {
+                        PointF last = current.points.get(current.points.size() - 1);
+                        if (Math.hypot(at.x - last.x, at.y - last.y)
+                                > base.getWidth() * 0.002f) {
+                            current.points.add(at);
+                        }
+                    } else {
+                        current.points.set(1, at);
+                    }
+                    invalidate();
+                    return true;
+                case MotionEvent.ACTION_UP:
+                case MotionEvent.ACTION_CANCEL:
+                    if (current == null) return true;
+                    Shape done = current;
+                    current = null;
+                    boolean tiny = done.tool != Tool.PEN && done.points.size() >= 2
+                            && Math.hypot(done.points.get(1).x - done.points.get(0).x,
+                                    done.points.get(1).y - done.points.get(0).y)
+                                    < base.getWidth() * 0.01f;
+                    if (tiny) {
+                        invalidate();
+                        return true;
+                    }
+                    if (done.tool == Tool.MEASURE) {
+                        // Held out of `shapes` until a value is entered;
+                        // drawn meanwhile via a redraw after the prompt.
+                        shapes.add(done);
+                        invalidate();
+                        shapes.remove(done);
+                        promptMeasurement(done);
+                    } else {
+                        shapes.add(done);
+                        redoStack.clear();
+                        invalidate();
+                        updateStatus();
+                    }
+                    performClick();
+                    return true;
+                default:
+                    return true;
+            }
+        }
+
+        @Override
+        public boolean performClick() {
+            return super.performClick();
+        }
+    }
+}

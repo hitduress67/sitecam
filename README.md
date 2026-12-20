@@ -16,7 +16,7 @@ only network traffic SiteCam ever makes is to the endpoint you
 configure in Server settings. Until you configure one, everything
 stays on the phone and the app works fully offline.
 
-## What it does (0.2.0 "Capture")
+## What it does (0.3.0 "Markup")
 
 - **Projects** — one per job, with client and site address.
 - **Your server, auto-upload** — configure a WebDAV, S3-compatible or
@@ -34,6 +34,29 @@ stays on the phone and the app works fully offline.
 - **Photo grid and viewer** — captures as thumbnails per project, with a
   full-screen pinch-zoom viewer, prev/next navigation, and edit or
   delete for each capture's note and tags.
+- **Markup & measurements** — draw on a photo with pen, arrow,
+  rectangle, circle and text labels (colours, stroke width, undo/redo,
+  clear), or drag a dimension line and enter the value you measured
+  (mm/cm/m/in/ft). Saved as a `<name>_markup.jpg` copy; the original
+  is untouched. Grid, viewer, report and upload prefer the markup copy.
+- **Before/after** — pair two captures manually in the viewer or from
+  `before`/`after` tags, then compare side by side with synced pinch
+  zoom. Pairs get their own section in the HTML report.
+- **Voice notes** — record an audio note on any capture (microphone
+  permission, only when you record), play it back in the viewer, and
+  dictate a transcript with Android's speech recogniser (offline
+  recognition requested; availability depends on the device — SiteCam
+  itself sends nothing anywhere). Audio uploads with the capture.
+- **Document scanning** — photograph a document, drag the crop corners
+  to the page, rotate, and save a grayscale/contrast-enhanced scan
+  copy as a document capture. The crop is rectangular (no perspective
+  correction) and no OCR engine is bundled, so document text is a
+  manual field rather than faked recognition.
+- **Barcode/QR codes** — scan with an installed scanner app (ZXing
+  intent) or enter a code manually; codes are stored on the capture
+  and shown in the viewer and report. No barcode engine is bundled.
+- **Walkthroughs** — order captures into a named sequence and play it
+  as a slideshow with stamps and notes.
 - **Checklists** — per-project items you can tick off as the job goes.
 - **HTML reports** — one self-contained report file per project with
   stamps, notes, tags, checklist state and hashes, shareable through
@@ -61,11 +84,15 @@ Use **Test connection** before saving. Prefer `https://` endpoints:
 unencrypted, and the app warns when you save one. Credentials are
 stored encrypted via AndroidKeyStore (AES-GCM) and are never logged.
 
-Known 0.2.0 limits, honestly: uploads run while the app process is
-alive (the queue persists across restarts and resumes on next open;
-there is no background service yet), video captures carry their stamp
-in metadata and reports rather than burned into frames, and very
-large files are hashed/uploaded from memory on the S3 path.
+Known limits, honestly: uploads run while the app process is alive
+(the queue persists across restarts and resumes on next open; there
+is no background service yet), video captures carry their stamp in
+metadata and reports rather than burned into frames, very large files
+are hashed/uploaded from memory on the S3 path, document crop is
+rectangular with no perspective correction or OCR, barcode scanning
+needs an installed scanner app (or manual entry), speech-to-text
+depends on the device's recogniser service, and capture still uses
+your system camera app (in-app camera controls are planned).
 
 Screenshots will be added once the first release has been used on a real
 device; placeholder images would not be honest.
@@ -100,7 +127,7 @@ releases supply `KEYSTORE`, `KS_PASS` and `KS_ALIAS` via the environment.
 ## Versioning
 
 Semantic versioning with a codename per minor release, e.g.
-**0.2.0 "Capture"**. Android `versionCode` is derived from the
+**0.3.0 "Markup"**. Android `versionCode` is derived from the
 version: `major*10000 + minor*100 + patch` (0.1.0 → 100 going forward;
 the initial 0.1.0 build shipped with versionCode 1 before the scheme
 was written down, and codes only ever increase from there).

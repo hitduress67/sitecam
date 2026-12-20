@@ -30,6 +30,58 @@ final class PhotoFiles {
         return fileName + "_stamped.jpg";
     }
 
+    private static String derivedName(String fileName, String suffix, String ext) {
+        int dot = fileName.lastIndexOf('.');
+        if (dot > 0) return fileName.substring(0, dot) + suffix + "." + ext;
+        return fileName + suffix + "." + ext;
+    }
+
+    static String markupName(String fileName) {
+        return derivedName(fileName, "_markup", "jpg");
+    }
+
+    static String scanName(String fileName) {
+        return derivedName(fileName, "_scan", "jpg");
+    }
+
+    static String voiceName(String fileName) {
+        return derivedName(fileName, "_voice", "m4a");
+    }
+
+    /**
+     * Document enhancement: grayscale + contrast stretch, drawn into a
+     * new bitmap. The source is left untouched.
+     */
+    static Bitmap enhanceDocument(Bitmap source) {
+        Bitmap out = Bitmap.createBitmap(source.getWidth(), source.getHeight(),
+                Bitmap.Config.ARGB_8888);
+        Canvas canvas = new Canvas(out);
+        Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        android.graphics.ColorMatrix matrix = new android.graphics.ColorMatrix();
+        matrix.setSaturation(0f);
+        // Contrast 1.45 around mid-grey, slight brightness lift.
+        android.graphics.ColorMatrix contrast = new android.graphics.ColorMatrix(
+                new float[]{
+                        1.45f, 0, 0, 0, -52f,
+                        0, 1.45f, 0, 0, -52f,
+                        0, 0, 1.45f, 0, -52f,
+                        0, 0, 0, 1, 0});
+        matrix.postConcat(contrast);
+        paint.setColorFilter(new android.graphics.ColorMatrixColorFilter(matrix));
+        canvas.drawBitmap(source, 0, 0, paint);
+        return out;
+    }
+
+    static boolean writeJpeg(Bitmap bitmap, File file, int quality) {
+        try (FileOutputStream out = new FileOutputStream(file)) {
+            return bitmap.compress(Bitmap.CompressFormat.JPEG, quality, out)
+                    && file.exists() && file.length() > 0;
+        } catch (Exception e) {
+            file.delete();
+            return false;
+        }
+    }
+
     /**
      * Decode downsampled so the longest side is about {@code maxDim},
      * applying EXIF orientation. Null if the file cannot be decoded.

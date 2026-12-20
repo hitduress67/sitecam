@@ -70,15 +70,67 @@ final class ProjectStore {
         }
     }
 
-    /** Stamped copy when there is one (and it exists), else the original. */
+    /**
+     * Display priority (mirrors the Rust core): markup copy, document
+     * scan, stamped copy, original — each only if it exists on disk.
+     */
     static File displayFile(Context context, String projectId, JSONObject capture) {
         File dir = projectDir(context, projectId);
-        String stamped = capture.optString("stamped_file");
-        if (!stamped.trim().isEmpty()) {
-            File f = new File(dir, stamped);
-            if (f.exists()) return f;
+        for (String key : new String[]{"markup_file", "scan_file", "stamped_file"}) {
+            String name = capture.optString(key);
+            if (!name.trim().isEmpty()) {
+                File f = new File(dir, name);
+                if (f.exists()) return f;
+            }
         }
         return new File(dir, capture.optString("file_name"));
+    }
+
+    /** Base image for new markup: stamped copy if any, else original
+     *  (never the previous markup, so annotations don't stack). */
+    static File markupBaseFile(Context context, String projectId, JSONObject capture) {
+        File dir = projectDir(context, projectId);
+        for (String key : new String[]{"scan_file", "stamped_file"}) {
+            String name = capture.optString(key);
+            if (!name.trim().isEmpty()) {
+                File f = new File(dir, name);
+                if (f.exists()) return f;
+            }
+        }
+        return new File(dir, capture.optString("file_name"));
+    }
+
+    /**
+     * Merge {@code patch} keys into a capture in project.json and its
+     * sidecar. Returns the updated capture, or null if not found.
+     */
+    static JSONObject updateCapture(Context context, String projectId,
+                                    String captureId, JSONObject patch) {
+        JSONObject project = load(context, projectId);
+        if (project == null) return null;
+        JSONObject capture = findCapture(project, captureId);
+        if (capture == null) return null;
+        try {
+            java.util.Iterator<String> keys = patch.keys();
+            while (keys.hasNext()) {
+                String key = keys.next();
+                capture.put(key, patch.get(key));
+            }
+            save(context, project);
+            writeSidecar(context, projectId, capture);
+            return capture;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /** Enqueue a capture's files for upload if auto-upload is on. */
+    static void maybeAutoUpload(Context context, String projectId, JSONObject capture) {
+        if (capture == null) return;
+        if (ServerSettings.load(context).autoUpload) {
+            UploadQueue.enqueueCapture(context, projectId, capture);
+            UploadQueue.process(context, false);
+        }
     }
 
     static JSONObject findCapture(JSONObject project, String captureId) {
@@ -157,10 +209,42 @@ final class ProjectStore {
             } catch (Exception e) {
                 return false;
             }
+            // Prune before/after pairs and walkthroughs referencing it.
+            try {
+                JSONArray pairs = project.optJSONArray("pairs");
+                if (pairs != null) {
+                    for (int j = pairs.length() - 1; j >= 0; j--) {
+                        JSONObject pair = pairs.optJSONObject(j);
+                        if (pair != null && (captureId.equals(pair.optString("before_id"))
+                                || captureId.equals(pair.optString("after_id")))) {
+                            pairs.remove(j);
+                        }
+                    }
+                }
+                JSONArray sequences = project.optJSONArray("sequences");
+                if (sequences != null) {
+                    for (int j = 0; j < sequences.length(); j++) {
+                        JSONObject seq = sequences.optJSONObject(j);
+                        JSONArray ids = seq == null ? null
+                                : seq.optJSONArray("capture_ids");
+                        if (ids != null) {
+                            for (int k = ids.length() - 1; k >= 0; k--) {
+                                if (captureId.equals(ids.optString(k))) ids.remove(k);
+                            }
+                        }
+                    }
+                }
+                save(context, project);
+            } catch (Exception ignored) {
+                // Capture entry is already removed; pruning is best effort.
+            }
             File dir = projectDir(context, projectId);
             deleteQuietly(new File(dir, c.optString("file_name")));
-            String stamped = c.optString("stamped_file");
-            if (!stamped.trim().isEmpty()) deleteQuietly(new File(dir, stamped));
+            for (String key : new String[]{"stamped_file", "markup_file",
+                    "scan_file", "voice_file"}) {
+                String name = c.optString(key);
+                if (!name.trim().isEmpty()) deleteQuietly(new File(dir, name));
+            }
             deleteQuietly(new File(dir, c.optString("file_name") + ".json"));
             return true;
         }

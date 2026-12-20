@@ -21,15 +21,15 @@ targeted) · **Equivalent** (different mechanism, same job) ·
 | Timestamp/GPS stamp in metadata + report | Done 0.1.0 |
 | Stamp burned into a copy of the photo | Done 0.2.0 |
 | Live GPS fix at capture | Done 0.2.0 |
-| In-app camera (torch, zoom, front/back, grid overlay) | Planned 0.3 |
-| Before/after pairing + side-by-side compare | Planned 0.3 |
-| Markup/annotation (pen, arrows/shapes, text, colours, undo) | Planned 0.3 |
-| Voice notes + on-device speech-to-text | Planned 0.3 (Equivalent: on-device recogniser, no cloud AI) |
-| Document scanning (crop/enhance) | Planned 0.3 |
-| On-device OCR of scanned docs | Planned 0.3 if a licence-compatible on-device engine fits; otherwise documented |
-| Barcode/QR scanning | Planned 0.3 (ZXing core, Apache-2.0, if size/licence checks pass) |
-| Measurement notes (manual dimensions on photo) | Planned 0.3 |
-| Walkthrough video sequences | Planned 0.3 |
+| In-app camera (torch, zoom, front/back, grid overlay) | Planned 0.6 (deferred from 0.3; system camera app used meanwhile) |
+| Before/after pairing + side-by-side compare | Done 0.3.0 (manual pairing or before/after tags; synced pinch zoom; report section) |
+| Markup/annotation (pen, arrows/shapes, text, colours, undo) | Done 0.3.0 (pen, arrow, rectangle, circle, text, colours, stroke width, undo/redo, clear; `<name>_markup.jpg` copy) |
+| Voice notes + speech-to-text | Done 0.3.0 as Equivalent: voice notes recorded/played in-app; transcript via Android speech recogniser with offline recognition requested — availability and on-device processing depend on the device's recogniser service, no cloud AI from SiteCam |
+| Document scanning (crop/enhance) | Done 0.3.0 (rectangular corner crop, rotate, grayscale + contrast enhance; no perspective correction) |
+| On-device OCR of scanned docs | Not done: no licence-compatible on-device OCR engine is bundled (Android has no built-in OCR API without ML Kit). Equivalent for now: manual document-text field stored/shown/reported. Revisit if a suitable engine fits |
+| Barcode/QR scanning | Done 0.3.0 as Equivalent: scan via an installed scanner app (ZXing intent) or manual entry, stored on the capture. ZXing core was not vendored — a bundled engine plus camera pipeline was judged too heavy/risky to ship untested; revisit later |
+| Measurement notes (manual dimensions on photo) | Done 0.3.0 (dimension lines in markup, manual value + unit, stored in metadata, shown in viewer/report; no photo-based estimation) |
+| Walkthrough sequences | Done 0.3.0 (named ordered sequences, reorder, slideshow player with auto-advance; not rendered to a video file) |
 
 ## Organise
 
@@ -67,7 +67,7 @@ targeted) · **Equivalent** (different mechanism, same job) ·
 |---|---|
 | HTML report per project | Done 0.1.0 (video embedded 0.2.0) |
 | PDF reports + templates | Planned 0.4 |
-| Report filters, before/after sections | Planned 0.4 |
+| Report filters, before/after sections | Before/after + walkthrough sections Done 0.3.0 (HTML); filters/templates Planned 0.4 |
 | Checklist results in report | Done 0.1.0 (HTML) |
 | Checklist templates, required photos/fields | Planned 0.4 |
 | Forms | Planned 0.4 |
@@ -108,9 +108,11 @@ targeted) · **Equivalent** (different mechanism, same job) ·
 
 - **0.2 Capture** (shipped): rename, own-server upload, burned-in
   stamp, live GPS, grid/viewer, edit/delete, video.
-- **0.3 Markup, voice & documents**: annotation, before/after,
-  voice notes + speech-to-text, document scan, barcode/QR,
-  measurements, walkthroughs, in-app camera controls.
+- **0.3 Markup** (shipped): annotation + measurements, before/after
+  compare, voice notes + speech-to-text, document scan (rect crop +
+  enhance, manual text — no OCR engine), barcode/QR via scanner app
+  or manual entry, walkthrough sequences. In-app camera controls
+  deferred to 0.6.
 - **0.4 Reports, forms & invoices**: PDF/templates/filters,
   checklist templates + required fields, forms, signatures,
   estimates/invoices.

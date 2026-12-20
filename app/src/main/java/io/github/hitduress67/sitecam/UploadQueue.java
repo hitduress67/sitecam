@@ -76,18 +76,39 @@ final class UploadQueue {
 
     /**
      * Queue every file of a capture that is not already queued/done:
-     * original, stamped copy (if any) and metadata sidecar.
+     * original, stamped/markup/scan copies, voice note and sidecar.
+     * Mutable files (sidecar, markup, scan, voice) that were already
+     * uploaded are reset to pending so the new version reaches the
+     * server; the immutable original/stamped copy are not re-sent.
      */
     static void enqueueCapture(Context context, String projectId, JSONObject capture) {
         synchronized (LOCK) {
             JSONArray entries = load(context);
             List<String> files = new ArrayList<>();
             files.add(capture.optString("file_name"));
-            String stamped = capture.optString("stamped_file");
-            if (!stamped.trim().isEmpty()) files.add(stamped);
+            for (String key : new String[]{"stamped_file", "markup_file",
+                    "scan_file", "voice_file"}) {
+                String name = capture.optString(key);
+                if (!name.trim().isEmpty()) files.add(name);
+            }
             files.add(capture.optString("file_name") + ".json");
             for (String fileName : files) {
-                if (find(entries, projectId, fileName) != null) continue;
+                JSONObject existing = find(entries, projectId, fileName);
+                if (existing != null) {
+                    boolean mutable = fileName.endsWith(".json")
+                            || fileName.contains("_markup.")
+                            || fileName.contains("_scan.")
+                            || fileName.contains("_voice.");
+                    if (mutable && DONE.equals(existing.optString("state"))) {
+                        try {
+                            existing.put("state", PENDING);
+                            existing.put("attempts", 0);
+                            existing.put("next_retry_at", 0);
+                        } catch (Exception ignored) {
+                        }
+                    }
+                    continue;
+                }
                 try {
                     JSONObject e = new JSONObject();
                     e.put("id", UUID.randomUUID().toString());

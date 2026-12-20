@@ -10,8 +10,8 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-pub const VERSION: &str = "0.2.0";
-pub const CODENAME: &str = "Capture";
+pub const VERSION: &str = "0.3.0";
+pub const CODENAME: &str = "Markup";
 
 pub fn version_string() -> String {
     format!("SiteCam {VERSION} \"{CODENAME}\" (core)")
@@ -32,6 +32,12 @@ pub struct Project {
     pub captures: Vec<Capture>,
     #[serde(default)]
     pub checklist: Vec<ChecklistItem>,
+    /// Before/after pairs referencing capture ids (0.3.0).
+    #[serde(default)]
+    pub pairs: Vec<BeforeAfterPair>,
+    /// Named walkthrough sequences of capture ids (0.3.0).
+    #[serde(default)]
+    pub sequences: Vec<Walkthrough>,
 }
 
 impl Project {
@@ -44,6 +50,8 @@ impl Project {
             created_at,
             captures: Vec::new(),
             checklist: Vec::new(),
+            pairs: Vec::new(),
+            sequences: Vec::new(),
         }
     }
     pub fn to_json(&self) -> Result<String, serde_json::Error> {
@@ -67,11 +75,61 @@ impl Project {
             .filter(|c| c.tags.iter().any(|t| t.trim().eq_ignore_ascii_case(want)))
             .collect()
     }
+    pub fn capture(&self, id: &str) -> Option<&Capture> {
+        self.captures.iter().find(|c| c.id == id)
+    }
+    /// Add/replace a before/after pair. Both captures must exist and
+    /// differ; any existing pair touching either capture is replaced,
+    /// so a capture belongs to at most one pair.
+    pub fn add_pair(&mut self, pair: BeforeAfterPair) -> Result<(), String> {
+        if pair.before_id == pair.after_id {
+            return Err("before and after must be different captures".into());
+        }
+        for id in [&pair.before_id, &pair.after_id] {
+            if self.capture(id).is_none() {
+                return Err(format!("unknown capture {id}"));
+            }
+        }
+        self.pairs.retain(|p| {
+            p.before_id != pair.before_id && p.after_id != pair.before_id
+                && p.before_id != pair.after_id && p.after_id != pair.after_id
+        });
+        self.pairs.push(pair);
+        Ok(())
+    }
+    pub fn pair_for(&self, capture_id: &str) -> Option<&BeforeAfterPair> {
+        self.pairs.iter().find(|p| p.before_id == capture_id || p.after_id == capture_id)
+    }
+    /// Latest captures tagged `before` / `after` (case-insensitive).
+    pub fn tagged_before_after(&self) -> Option<(&Capture, &Capture)> {
+        let latest = |tag: &str| {
+            self.captures_with_tag(tag).into_iter()
+                .max_by(|a, b| a.taken_at.cmp(&b.taken_at).then_with(|| a.id.cmp(&b.id)))
+        };
+        match (latest("before"), latest("after")) {
+            (Some(b), Some(a)) if b.id != a.id => Some((b, a)),
+            _ => None,
+        }
+    }
+    /// Captures of a walkthrough in sequence order; ids that no longer
+    /// exist are skipped, duplicates after the first are dropped.
+    pub fn sequence_captures<'a>(&'a self, seq: &Walkthrough) -> Vec<&'a Capture> {
+        let mut seen = std::collections::HashSet::new();
+        seq.capture_ids.iter()
+            .filter(|id| seen.insert((*id).clone()))
+            .filter_map(|id| self.capture(id))
+            .collect()
+    }
     /// Remove a capture by id, returning it so the caller can delete
     /// its files. `None` (and no change) if the id is unknown.
     pub fn remove_capture(&mut self, id: &str) -> Option<Capture> {
         let pos = self.captures.iter().position(|c| c.id == id)?;
-        Some(self.captures.remove(pos))
+        let removed = self.captures.remove(pos);
+        self.pairs.retain(|p| p.before_id != id && p.after_id != id);
+        for seq in &mut self.sequences {
+            seq.capture_ids.retain(|c| c != id);
+        }
+        Some(removed)
     }
 }
 
@@ -98,17 +156,150 @@ pub struct Capture {
     /// Lowercase hex SHA-256 of the image file.
     #[serde(default)]
     pub sha256: String,
+    /// "photo" (default), "video" or "document" (0.3.0).
+    #[serde(default = "default_kind")]
+    pub kind: String,
+    /// Annotated copy (`<name>_markup.jpg`), empty if none (0.3.0).
+    #[serde(default)]
+    pub markup_file: String,
+    /// Cropped/enhanced document scan copy, empty if none (0.3.0).
+    #[serde(default)]
+    pub scan_file: String,
+    /// Voice-note audio file (AAC .m4a), empty if none (0.3.0).
+    #[serde(default)]
+    pub voice_file: String,
+    /// Speech-to-text transcript of the voice note (0.3.0).
+    #[serde(default)]
+    pub transcript: String,
+    /// Manual document text (no on-device OCR engine is bundled;
+    /// this is typed/pasted by the user — see FEATURES.md).
+    #[serde(default)]
+    pub document_text: String,
+    /// Barcode/QR codes recorded against this capture (0.3.0).
+    #[serde(default)]
+    pub codes: Vec<CodeScan>,
+    /// Manual measurement annotations (0.3.0).
+    #[serde(default)]
+    pub measurements: Vec<Measurement>,
+}
+
+fn default_kind() -> String { "photo".to_string() }
+
+/// A before/after pair of capture ids.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BeforeAfterPair {
+    pub id: String,
+    #[serde(default)]
+    pub label: String,
+    pub before_id: String,
+    pub after_id: String,
+    #[serde(default)]
+    pub created_at: i64,
+}
+
+/// A named, ordered walkthrough sequence of captures.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Walkthrough {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub capture_ids: Vec<String>,
+    #[serde(default)]
+    pub created_at: i64,
+}
+
+impl Walkthrough {
+    /// Move the item at `index` one step earlier; false at the ends.
+    pub fn move_up(&mut self, index: usize) -> bool {
+        if index == 0 || index >= self.capture_ids.len() { return false; }
+        self.capture_ids.swap(index, index - 1);
+        true
+    }
+    pub fn move_down(&mut self, index: usize) -> bool {
+        if index + 1 >= self.capture_ids.len() { return false; }
+        self.capture_ids.swap(index, index + 1);
+        true
+    }
+}
+
+/// One barcode/QR code. `format` is e.g. "QR_CODE", "EAN_13" or
+/// "manual" for typed entries.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CodeScan {
+    pub format: String,
+    pub value: String,
+    #[serde(default)]
+    pub scanned_at: i64,
+}
+
+/// A dimension line drawn on a photo with a manually entered value.
+/// Coordinates are normalised to 0..=1 across the image.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Measurement {
+    pub id: String,
+    #[serde(default)]
+    pub label: String,
+    pub value: f64,
+    pub unit: String,
+    pub x1: f64,
+    pub y1: f64,
+    pub x2: f64,
+    pub y2: f64,
+}
+
+impl Measurement {
+    pub fn is_valid(&self) -> bool {
+        self.value.is_finite() && self.value > 0.0
+            && matches!(self.unit.as_str(), "mm" | "cm" | "m" | "in" | "ft")
+            && [self.x1, self.y1, self.x2, self.y2].iter()
+                .all(|v| v.is_finite() && (0.0..=1.0).contains(v))
+    }
+    /// e.g. `Wall length: 2.4 m` (trailing zeros trimmed).
+    pub fn display(&self) -> String {
+        let mut v = format!("{:.3}", self.value);
+        while v.contains('.') && v.ends_with('0') { v.pop(); }
+        if v.ends_with('.') { v.pop(); }
+        if self.label.trim().is_empty() {
+            format!("{v} {}", self.unit)
+        } else {
+            format!("{}: {v} {}", self.label.trim(), self.unit)
+        }
+    }
 }
 
 impl Capture {
-    /// File to show in the grid, viewer and report: the stamped copy
-    /// when there is one, otherwise the original.
+    /// File to show in the grid, viewer and report, in priority
+    /// order: markup copy, document scan, stamped copy, original.
     pub fn display_file(&self) -> &str {
-        if self.stamped_file.trim().is_empty() {
-            &self.file_name
-        } else {
-            &self.stamped_file
+        for f in [&self.markup_file, &self.scan_file, &self.stamped_file] {
+            if !f.trim().is_empty() { return f; }
         }
+        &self.file_name
+    }
+    pub fn is_video(&self) -> bool {
+        self.kind == "video"
+            || self.file_name.to_ascii_lowercase().ends_with(".mp4")
+    }
+    /// Record a code, ignoring blanks and exact duplicates.
+    /// Returns true if it was added.
+    pub fn add_code(&mut self, format: &str, value: &str, scanned_at: i64) -> bool {
+        let value = value.trim();
+        if value.is_empty() { return false; }
+        let format = if format.trim().is_empty() { "manual" } else { format.trim() };
+        if self.codes.iter().any(|c| c.format == format && c.value == value) {
+            return false;
+        }
+        self.codes.push(CodeScan {
+            format: format.to_string(), value: value.to_string(), scanned_at,
+        });
+        true
+    }
+    /// Append dictated text to the transcript with single spacing.
+    pub fn append_transcript(&mut self, text: &str) {
+        let text = text.trim();
+        if text.is_empty() { return; }
+        if !self.transcript.trim().is_empty() { self.transcript.push(' '); }
+        self.transcript.push_str(text);
     }
 }
 
@@ -122,6 +313,25 @@ pub fn stamped_file_name(file_name: &str) -> String {
         }
         _ => format!("{file_name}_stamped.jpg"),
     }
+}
+
+fn derived_name(file_name: &str, suffix: &str, ext: &str) -> String {
+    match file_name.rsplit_once('.') {
+        Some((stem, _)) if !stem.is_empty() => format!("{stem}{suffix}.{ext}"),
+        _ => format!("{file_name}{suffix}.{ext}"),
+    }
+}
+/// `IMG_1.jpg` -> `IMG_1_markup.jpg` (always JPEG).
+pub fn markup_file_name(file_name: &str) -> String {
+    derived_name(file_name, "_markup", "jpg")
+}
+/// `IMG_1.jpg` -> `IMG_1_scan.jpg` (always JPEG).
+pub fn scan_file_name(file_name: &str) -> String {
+    derived_name(file_name, "_scan", "jpg")
+}
+/// `IMG_1.jpg` -> `IMG_1_voice.m4a` (AAC in MP4 container).
+pub fn voice_file_name(file_name: &str) -> String {
+    derived_name(file_name, "_voice", "m4a")
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -300,7 +510,7 @@ pub fn report_html(project: &Project) -> String {
          .meta{color:#aaa}.capture{border:1px solid #333;border-radius:.5rem;\
          padding:1rem;margin:1rem 0}.capture img,.capture video{max-width:100%;border-radius:.25rem}\
          .stamp{font-variant-numeric:tabular-nums;color:#9fd}.hash{word-break:break-all;\
-         color:#888;font-size:.8rem}.tag{background:#234;border-radius:1rem;\
+         color:#888;font-size:.8rem}.pair{display:flex;gap:1rem}.pair figure{flex:1;margin:0}.pair img{max-width:100%}         figcaption{color:#aaa}.tag{background:#234;border-radius:1rem;\
          padding:.1rem .6rem;margin-right:.3rem;font-size:.85rem}</style></head><body>",
     );
     out.push_str(&format!("<h1>{}</h1>", escape_html(&project.name)));
@@ -327,6 +537,41 @@ pub fn report_html(project: &Project) -> String {
         out.push_str("</ul>");
     }
 
+    if !project.pairs.is_empty() {
+        out.push_str("<h2>Before / after</h2>");
+        for pair in &project.pairs {
+            if let (Some(b), Some(a)) =
+                (project.capture(&pair.before_id), project.capture(&pair.after_id))
+            {
+                if !pair.label.trim().is_empty() {
+                    out.push_str(&format!("<h3>{}</h3>", escape_html(&pair.label)));
+                }
+                out.push_str("<div class=\"pair\">");
+                for (cap, name) in [(b, "Before"), (a, "After")] {
+                    out.push_str(&format!(
+                        "<figure><img src=\"{}\" alt=\"{}\"><figcaption>{} · {}</figcaption></figure>",
+                        escape_html(cap.display_file()), escape_html(cap.display_file()),
+                        name, escape_html(&stamp_text(cap.taken_at, cap.latitude, cap.longitude))));
+                }
+                out.push_str("</div>");
+            }
+        }
+    }
+
+    for seq in &project.sequences {
+        let caps = project.sequence_captures(seq);
+        if caps.is_empty() { continue; }
+        out.push_str(&format!("<h2>Walkthrough: {}</h2><ol>", escape_html(&seq.name)));
+        for c in caps {
+            out.push_str(&format!(
+                "<li>{} — {}{}</li>", escape_html(c.display_file()),
+                escape_html(&stamp_text(c.taken_at, c.latitude, c.longitude)),
+                if c.note.is_empty() { String::new() }
+                else { format!(" · {}", escape_html(&c.note)) }));
+        }
+        out.push_str("</ol>");
+    }
+
     out.push_str("<h2>Captures</h2>");
     if project.captures.is_empty() {
         out.push_str("<p>No captures yet.</p>");
@@ -348,9 +593,12 @@ pub fn report_html(project: &Project) -> String {
             ));
         }
         if c.display_file() != c.file_name {
+            let what = if !c.markup_file.trim().is_empty() { "Markup copy" }
+                else if !c.scan_file.trim().is_empty() { "Document scan" }
+                else { "Stamped copy" };
             out.push_str(&format!(
-                "<p class=\"meta\">Stamped copy shown; original {}</p>",
-                escape_html(&c.file_name)
+                "<p class=\"meta\">{} shown; original {}</p>",
+                what, escape_html(&c.file_name)
             ));
         }
         out.push_str(&format!(
@@ -362,6 +610,30 @@ pub fn report_html(project: &Project) -> String {
         }
         for t in &c.tags {
             out.push_str(&format!("<span class=\"tag\">{}</span>", escape_html(t)));
+        }
+        if !c.voice_file.trim().is_empty() {
+            out.push_str(&format!(
+                "<p><audio controls preload=\"metadata\" src=\"{}\"></audio></p>",
+                escape_html(&c.voice_file)));
+        }
+        if !c.transcript.trim().is_empty() {
+            out.push_str(&format!("<p>Transcript: {}</p>", escape_html(&c.transcript)));
+        }
+        if !c.document_text.trim().is_empty() {
+            out.push_str(&format!("<p>Document text: {}</p>",
+                escape_html(&c.document_text)));
+        }
+        for code in &c.codes {
+            out.push_str(&format!("<p>Code ({}): {}</p>",
+                escape_html(&code.format), escape_html(&code.value)));
+        }
+        if !c.measurements.is_empty() {
+            out.push_str("<ul>");
+            for m in &c.measurements {
+                out.push_str(&format!("<li>Measurement: {}</li>",
+                    escape_html(&m.display())));
+            }
+            out.push_str("</ul>");
         }
         if !c.sha256.is_empty() {
             out.push_str(&format!("<p class=\"hash\">Original SHA-256 {}</p>", escape_html(&c.sha256)));
@@ -496,6 +768,14 @@ mod tests {
             note: "Before & after".into(),
             tags: vec!["before".into()],
             sha256: sha256_hex(b"fake-jpeg"),
+            kind: "photo".into(),
+            markup_file: String::new(),
+            scan_file: String::new(),
+            voice_file: String::new(),
+            transcript: String::new(),
+            document_text: String::new(),
+            codes: Vec::new(),
+            measurements: Vec::new(),
         });
         p.checklist.push(ChecklistItem {
             id: "k1".into(),
@@ -508,7 +788,7 @@ mod tests {
 
     #[test]
     fn version_string_names_release() {
-        assert_eq!(version_string(), "SiteCam 0.2.0 \"Capture\" (core)");
+        assert_eq!(version_string(), "SiteCam 0.3.0 \"Markup\" (core)");
     }
 
     #[test]
@@ -692,5 +972,157 @@ mod tests {
         let html = report_html(&p);
         assert!(html.contains("<video controls"));
         assert!(html.contains("VID_1.mp4"));
+    }
+
+    #[test]
+    fn markup_scan_voice_naming() {
+        assert_eq!(markup_file_name("IMG_1.jpg"), "IMG_1_markup.jpg");
+        assert_eq!(markup_file_name("a.b.png"), "a.b_markup.jpg");
+        assert_eq!(scan_file_name("DOC_1.jpg"), "DOC_1_scan.jpg");
+        assert_eq!(voice_file_name("IMG_1.jpg"), "IMG_1_voice.m4a");
+        assert_eq!(voice_file_name("noext"), "noext_voice.m4a");
+    }
+
+    #[test]
+    fn old_json_defaults_new_fields() {
+        let p = Project::from_json(
+            r#"{"id":"x","name":"Old","created_at":0,"captures":[
+                {"id":"c","file_name":"IMG_9.jpg","taken_at":1,
+                 "latitude":null,"longitude":null}]}"#).unwrap();
+        let c = &p.captures[0];
+        assert_eq!(c.kind, "photo");
+        assert!(c.markup_file.is_empty() && c.voice_file.is_empty());
+        assert!(c.codes.is_empty() && c.measurements.is_empty());
+        assert!(p.pairs.is_empty() && p.sequences.is_empty());
+    }
+
+    #[test]
+    fn display_file_priority_markup_scan_stamped() {
+        let mut c = sample().captures.remove(0);
+        c.scan_file = "IMG_1_scan.jpg".into();
+        assert_eq!(c.display_file(), "IMG_1_scan.jpg");
+        c.markup_file = "IMG_1_markup.jpg".into();
+        assert_eq!(c.display_file(), "IMG_1_markup.jpg");
+        c.markup_file = " ".into();
+        c.scan_file = String::new();
+        assert_eq!(c.display_file(), "IMG_1_stamped.jpg");
+    }
+
+    #[test]
+    fn pairing_rules_and_tag_suggestion() {
+        let mut p = sample();
+        let mut after = p.captures[0].clone();
+        after.id = "c2".into();
+        after.taken_at += 3600;
+        after.tags = vec!["after".into()];
+        p.captures.push(after);
+        let (b, a) = p.tagged_before_after().unwrap();
+        assert_eq!((b.id.as_str(), a.id.as_str()), ("c1", "c2"));
+        assert!(p.add_pair(BeforeAfterPair {
+            id: "pr1".into(), label: "Boiler".into(),
+            before_id: "c1".into(), after_id: "c1".into(), created_at: 0,
+        }).is_err());
+        assert!(p.add_pair(BeforeAfterPair {
+            id: "pr1".into(), label: String::new(),
+            before_id: "c1".into(), after_id: "nope".into(), created_at: 0,
+        }).is_err());
+        p.add_pair(BeforeAfterPair {
+            id: "pr1".into(), label: "Boiler".into(),
+            before_id: "c1".into(), after_id: "c2".into(), created_at: 0,
+        }).unwrap();
+        assert_eq!(p.pair_for("c2").unwrap().id, "pr1");
+        // Re-pairing replaces, and deleting a capture prunes the pair.
+        p.add_pair(BeforeAfterPair {
+            id: "pr2".into(), label: String::new(),
+            before_id: "c2".into(), after_id: "c1".into(), created_at: 0,
+        }).unwrap();
+        assert_eq!(p.pairs.len(), 1);
+        p.remove_capture("c2");
+        assert!(p.pairs.is_empty());
+    }
+
+    #[test]
+    fn transcript_and_codes() {
+        let mut c = sample().captures.remove(0);
+        c.append_transcript("  boiler isolated ");
+        c.append_transcript("drain down next");
+        c.append_transcript("   ");
+        assert_eq!(c.transcript, "boiler isolated drain down next");
+        assert!(c.add_code("QR_CODE", " https://example.com/x ", 10));
+        assert!(!c.add_code("QR_CODE", "https://example.com/x", 11));
+        assert!(!c.add_code("", "  ", 12));
+        assert!(c.add_code("", "ABC-123", 13));
+        assert_eq!(c.codes[1].format, "manual");
+    }
+
+    #[test]
+    fn measurement_validation_and_display() {
+        let m = Measurement { id: "m1".into(), label: "Wall".into(),
+            value: 2.400, unit: "m".into(), x1: 0.1, y1: 0.5, x2: 0.9, y2: 0.5 };
+        assert!(m.is_valid());
+        assert_eq!(m.display(), "Wall: 2.4 m");
+        let mut bad = m.clone(); bad.value = -1.0; assert!(!bad.is_valid());
+        let mut bad = m.clone(); bad.unit = "yards".into(); assert!(!bad.is_valid());
+        let mut bad = m.clone(); bad.x2 = 1.5; assert!(!bad.is_valid());
+        let plain = Measurement { label: String::new(), value: 15.0, ..m };
+        assert_eq!(plain.display(), "15 m");
+    }
+
+    #[test]
+    fn sequence_ordering_and_moves() {
+        let mut p = sample();
+        for id in ["c2", "c3"] {
+            let mut c = p.captures[0].clone();
+            c.id = id.into();
+            p.captures.push(c);
+        }
+        let mut seq = Walkthrough { id: "s1".into(), name: "Walk".into(),
+            capture_ids: vec!["c3".into(), "gone".into(), "c1".into(), "c3".into()],
+            created_at: 0 };
+        let ids: Vec<&str> = p.sequence_captures(&seq).iter()
+            .map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, ["c3", "c1"]);
+        assert!(!seq.move_up(0));
+        assert!(seq.move_up(2));
+        assert_eq!(seq.capture_ids[1], "c1");
+        assert!(seq.move_down(1));
+        assert!(!seq.move_down(3));
+        p.sequences.push(seq);
+        p.remove_capture("c1");
+        assert!(!p.sequences[0].capture_ids.contains(&"c1".to_string()));
+    }
+
+    #[test]
+    fn report_includes_markup_voice_codes_measurements_pairs() {
+        let mut p = sample();
+        let mut after = p.captures[0].clone();
+        after.id = "c2".into();
+        after.file_name = "IMG_2.jpg".into();
+        after.stamped_file = String::new();
+        p.captures.push(after);
+        p.captures[0].markup_file = "IMG_1_markup.jpg".into();
+        p.captures[0].voice_file = "IMG_1_voice.m4a".into();
+        p.captures[0].transcript = "boiler <isolated>".into();
+        p.captures[0].document_text = "Invoice 42".into();
+        p.captures[0].add_code("EAN_13", "4006381333931", 0);
+        p.captures[0].measurements.push(Measurement {
+            id: "m".into(), label: "Wall".into(), value: 2.4, unit: "m".into(),
+            x1: 0.0, y1: 0.0, x2: 1.0, y2: 0.0 });
+        p.add_pair(BeforeAfterPair { id: "pr".into(), label: "Boiler swap".into(),
+            before_id: "c1".into(), after_id: "c2".into(), created_at: 0 }).unwrap();
+        p.sequences.push(Walkthrough { id: "s".into(), name: "Arrival".into(),
+            capture_ids: vec!["c1".into(), "c2".into()], created_at: 0 });
+        let html = report_html(&p);
+        for needle in ["IMG_1_markup.jpg", "Markup copy shown",
+                       "<audio controls", "IMG_1_voice.m4a",
+                       "boiler &lt;isolated&gt;", "Invoice 42",
+                       "4006381333931", "Measurement: Wall: 2.4 m",
+                       "Before / after", "Boiler swap",
+                       "Walkthrough: Arrival"] {
+            assert!(html.contains(needle), "missing {needle}");
+        }
+        // Round-trip keeps the new fields.
+        let back = Project::from_json(&p.to_json().unwrap()).unwrap();
+        assert_eq!(p, back);
     }
 }

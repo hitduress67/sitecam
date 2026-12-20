@@ -14,16 +14,28 @@ final class CaptureActions {
 
     static void longPressMenu(Activity activity, String projectId,
                               JSONObject capture, Runnable onChanged) {
+        boolean isVideo = capture.optString("file_name")
+                .toLowerCase(java.util.Locale.US).endsWith(".mp4");
+        String[] items = isVideo
+                ? new String[]{"Edit note / tags", "Delete capture"}
+                : new String[]{"Edit note / tags", "Markup / measure",
+                        "Delete capture"};
         new AlertDialog.Builder(activity)
                 .setTitle(capture.optString("file_name"))
-                .setItems(new String[]{"Edit note / tags", "Delete capture"},
-                        (dialog, which) -> {
-                            if (which == 0) {
-                                editDialog(activity, projectId, capture, onChanged);
-                            } else {
-                                confirmDelete(activity, projectId, capture, onChanged);
-                            }
-                        })
+                .setItems(items, (dialog, which) -> {
+                    if (which == 0) {
+                        editDialog(activity, projectId, capture, onChanged);
+                    } else if (!isVideo && which == 1) {
+                        android.content.Intent intent = new android.content.Intent(
+                                activity, MarkupActivity.class);
+                        intent.putExtra(MarkupActivity.EXTRA_PROJECT_ID, projectId);
+                        intent.putExtra(MarkupActivity.EXTRA_CAPTURE_ID,
+                                capture.optString("id"));
+                        activity.startActivityForResult(intent, 3);
+                    } else {
+                        confirmDelete(activity, projectId, capture, onChanged);
+                    }
+                })
                 .show();
     }
 
@@ -60,7 +72,8 @@ final class CaptureActions {
         new AlertDialog.Builder(activity)
                 .setTitle("Delete this capture?")
                 .setMessage(capture.optString("file_name")
-                        + "\n\nThe photo, its stamped copy and its metadata "
+                        + "\n\nThe photo, its stamped/markup/scan copies, "
+                        + "voice note and metadata "
                         + "will be removed from this project. "
                         + "This cannot be undone.")
                 .setPositiveButton("Delete", (dialog, which) -> {

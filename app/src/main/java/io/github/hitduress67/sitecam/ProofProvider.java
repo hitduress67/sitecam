@@ -67,6 +67,7 @@ public class ProofProvider extends ContentProvider {
         if (name != null && name.endsWith(".html")) return "text/html";
         if (name != null && name.endsWith(".json")) return "application/json";
         if (name != null && name.endsWith(".mp4")) return "video/mp4";
+        if (name != null && name.endsWith(".m4a")) return "audio/mp4";
         if (name != null && name.endsWith(".mov")) return "video/quicktime";
         return "image/jpeg";
     }
