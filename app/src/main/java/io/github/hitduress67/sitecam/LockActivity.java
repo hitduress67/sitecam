@@ -4,7 +4,6 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.hardware.biometrics.BiometricManager;
 import android.hardware.biometrics.BiometricPrompt;
-import android.hardware.fingerprint.FingerprintManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.CancellationSignal;
@@ -65,11 +64,18 @@ public class LockActivity extends Activity {
             }
             if (Build.VERSION.SDK_INT == 28) {
                 // BiometricManager arrived in API 29; on 28 the
-                // (deprecated) FingerprintManager is the check.
-                FingerprintManager manager =
-                        activity.getSystemService(FingerprintManager.class);
-                return manager != null && manager.isHardwareDetected()
-                        && manager.hasEnrolledFingerprints();
+                // (deprecated) FingerprintManager is the check. It was
+                // removed from newer SDKs, so reach it reflectively —
+                // a direct reference no longer compiles.
+                Object manager = activity.getSystemService("fingerprint");
+                if (manager == null) return false;
+                Class<?> cls = manager.getClass();
+                boolean hardware = (Boolean) cls
+                        .getMethod("isHardwareDetected").invoke(manager);
+                boolean enrolled = (Boolean) cls
+                        .getMethod("hasEnrolledFingerprints")
+                        .invoke(manager);
+                return hardware && enrolled;
             }
             return false;
         } catch (Exception e) {
