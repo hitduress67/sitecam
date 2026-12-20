@@ -105,7 +105,12 @@ version: `major*10000 + minor*100 + patch` (0.1.0 → 100 going forward;
 the initial 0.1.0 build shipped with versionCode 1 before the scheme
 was written down, and codes only ever increase from there).
 
-See [CHANGELOG.md](CHANGELOG.md) and [docs/ROADMAP.md](docs/ROADMAP.md).
+See [CHANGELOG.md](CHANGELOG.md), [docs/ROADMAP.md](docs/ROADMAP.md)
+and [FEATURES.md](FEATURES.md) — the honest parity matrix against
+CompanyCam-style feature sets: what is done, what is planned for
+which release, what has an own-server/on-device equivalent, and what
+is not equivalent and why. Parity is claimed only for shipped
+features.
 
 ## Licence
 

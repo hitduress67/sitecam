@@ -18,25 +18,46 @@ Codenames are assigned when a release is cut.
 - Stream large files on the S3 path instead of loading them in memory.
 - Real-device pass over camera intents, GPS and server types.
 
-## 0.3 — Reports
-- PDF report export alongside HTML.
-- Report options: date range, tag filter, before/after pairing.
-- Bundle report + photos into a single zip for sharing.
+## 0.3 — Markup, voice & documents
+- Markup/annotation: pen, arrows/shapes, text, colours, undo.
+- Before/after pairing with side-by-side compare.
+- Voice notes with on-device speech-to-text (no cloud AI).
+- Document scanning (crop/enhance; on-device OCR if a
+  licence-compatible engine fits), barcode/QR (ZXing core).
+- Measurement notes, walkthrough video sequences.
+- In-app camera controls: torch, zoom, front/back, grid overlay.
 
-## 0.4 — Checklists
-- Checklist templates (e.g. first fix, second fix, snagging).
-- Photo required to tick an item off.
-- Sign-off line with name and date in the report.
+## 0.4 — Reports, forms & invoices
+- PDF reports alongside HTML, templates, date/tag/type filters,
+  before/after sections, logo/header customisation.
+- Checklist templates, required photos/fields, forms.
+- Signature sign-off.
+- Estimates/invoices: line items, totals, PDF (no card payments —
+  documented in FEATURES.md).
 
-## 0.5 — Sync & export
-- Export/import a whole project as a zip (backup, move phones).
-- Integrity check command: re-hash captures against their sidecars.
+## 0.5 — Team, share & sync
+- Crew profiles + roles (local; shared via the same WebDAV/S3
+  folder), comments/@mentions, activity log.
+- Client updates: shareable report page on your own server;
+  share links to your server's files; local notifications.
+- Two-way sync/download of shared projects, last-write-wins with
+  conflict copies, optional cleanup after confirmed upload.
+- Export/import project zip, backup/restore.
 
-## Later / maybe
-- Voice notes attached to captures.
-- Multi-photo "walkthrough" sequences.
-- Play Store release once the app has real-device mileage.
+## 0.6 — Search, map, timeline & polish
+- Search across projects/captures/notes/tags; filters; timeline;
+  favourites; archive; duplicate detection by hash.
+- Map equivalent: coordinate list, plotted canvas, open-in-maps
+  (no bundled offline tiles — see FEATURES.md).
+- Project status/cover, settings (stamp, units, storage),
+  onboarding, help/about, accessibility, integrity verify, app lock.
+
+## 1.0 — Parity-complete
+- Every FEATURES.md row Done or honestly Equivalent/Not-equivalent,
+  verified on a real device.
 
 Explicitly not planned: accounts with us, subscriptions, a
-proprietary cloud, or uploading anywhere except the server the user
-configures. Your site, your server is the point.
+proprietary cloud, a third-party integration marketplace, cloud AI,
+card payments, or uploading anywhere except the server the user
+configures. Your site, your server is the point. See
+[FEATURES.md](../FEATURES.md) for the full parity matrix.
