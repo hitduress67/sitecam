@@ -46,10 +46,15 @@ public class FormsActivity extends Activity {
     private String pendingFormId;
     private String pendingItemId;
     private String pendingPhotoName;
+    /** Unsaved text/yes-no edits, keyed by item id. */
+    private final java.util.Map<String, String> drafts =
+            new java.util.HashMap<>();
+    private boolean suppressCheckListener;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        AppLock.install(getApplication());
         projectId = getIntent().getStringExtra(EXTRA_PROJECT_ID);
         ScrollView scroll = new ScrollView(this);
         scroll.setBackgroundColor(Ui.BG);
@@ -58,7 +63,38 @@ public class FormsActivity extends Activity {
         root.setPadding(48, 48, 48, 48);
         scroll.addView(root);
         setContentView(scroll);
-        showList();
+        if (savedInstanceState != null) {
+            openFormId = savedInstanceState.getString("open_form_id");
+            pendingFormId = savedInstanceState.getString(
+                    "pending_form_id");
+            pendingItemId = savedInstanceState.getString(
+                    "pending_item_id");
+            pendingPhotoName = savedInstanceState.getString(
+                    "pending_photo_name");
+            Bundle draftBundle = savedInstanceState.getBundle("drafts");
+            if (draftBundle != null) {
+                for (String key : draftBundle.keySet()) {
+                    drafts.put(key, draftBundle.getString(key, ""));
+                }
+            }
+        }
+        if (openFormId != null) showForm(openFormId);
+        else showList();
+    }
+
+    @Override
+    protected void onSaveInstanceState(Bundle outState) {
+        super.onSaveInstanceState(outState);
+        outState.putString("open_form_id", openFormId);
+        outState.putString("pending_form_id", pendingFormId);
+        outState.putString("pending_item_id", pendingItemId);
+        outState.putString("pending_photo_name", pendingPhotoName);
+        Bundle draftBundle = new Bundle();
+        for (java.util.Map.Entry<String, String> e
+                : drafts.entrySet()) {
+            draftBundle.putString(e.getKey(), e.getValue());
+        }
+        outState.putBundle("drafts", draftBundle);
     }
 
     @Override
@@ -71,11 +107,13 @@ public class FormsActivity extends Activity {
         return ProjectStore.load(this, projectId);
     }
 
-    private void saveProject(JSONObject project) {
+    private boolean saveProject(JSONObject project) {
         try {
             ProjectStore.save(this, project);
+            return true;
         } catch (Exception e) {
             toast("Could not save: " + e.getMessage());
+            return false;
         }
     }
 
@@ -84,7 +122,8 @@ public class FormsActivity extends Activity {
         if (forms == null) return null;
         for (int i = 0; i < forms.length(); i++) {
             JSONObject form = forms.optJSONObject(i);
-            if (form != null && formId.equals(form.optString("id"))) return form;
+            if (form != null && formId != null
+                    && formId.equals(form.optString("id"))) return form;
         }
         return null;
     }
@@ -94,7 +133,8 @@ public class FormsActivity extends Activity {
         if (items == null) return null;
         for (int i = 0; i < items.length(); i++) {
             JSONObject item = items.optJSONObject(i);
-            if (item != null && itemId.equals(item.optString("id"))) return item;
+            if (item != null && itemId != null
+                    && itemId.equals(item.optString("id"))) return item;
         }
         return null;
     }
@@ -150,7 +190,8 @@ public class FormsActivity extends Activity {
                     v -> customTemplateDialog()));
         }
         JSONArray checklist = project.optJSONArray("checklist");
-        if (checklist != null && checklist.length() > 0) {
+        if (CrewStore.canWrite(this) && checklist != null
+                && checklist.length() > 0) {
             root.addView(Ui.button(this, "Save project checklist as template",
                     v -> saveChecklistAsTemplate()));
         }
@@ -178,6 +219,10 @@ public class FormsActivity extends Activity {
     }
 
     private void createForm(JSONObject template) {
+        if (!CrewStore.canWrite(this)) {
+            toast("Client viewer is read-only.");
+            return;
+        }
         JSONObject project = loadProject();
         if (project == null) return;
         try {
@@ -191,7 +236,7 @@ public class FormsActivity extends Activity {
             forms.put(form);
             ActivityLog.append(this, project, "form",
                     "Started form: " + form.optString("name"), "");
-            saveProject(project);
+            if (!saveProject(project)) return;
             toast("Form started: " + form.optString("name"));
             showForm(form.optString("id"));
         } catch (Exception e) {
@@ -244,6 +289,10 @@ public class FormsActivity extends Activity {
     }
 
     private void saveChecklistAsTemplate() {
+        if (!CrewStore.canWrite(this)) {
+            toast("Client viewer is read-only.");
+            return;
+        }
         JSONObject project = loadProject();
         JSONArray checklist = project == null
                 ? null : project.optJSONArray("checklist");
@@ -329,13 +378,24 @@ public class FormsActivity extends Activity {
             JSONObject result = validation(fresh);
             JSONArray errs = result.optJSONArray("errors");
             if (result.optBoolean("complete")) {
-                JSONObject freshProject = loadProject();
-                if (freshProject != null) {
-                    ActivityLog.append(this, freshProject, "form",
-                            "Form completed: " + fresh.optString("name")
-                                    + " (" + result.optInt("percent")
-                                    + "%)", "");
-                    saveProject(freshProject);
+                if (CrewStore.canWrite(this)
+                        && fresh.optLong("completed_logged_at") == 0) {
+                    JSONObject freshProject = loadProject();
+                    JSONObject freshForm = findForm(freshProject,
+                            formId);
+                    if (freshProject != null && freshForm != null) {
+                        try {
+                            freshForm.put("completed_logged_at",
+                                    System.currentTimeMillis() / 1000);
+                        } catch (Exception ignored) {
+                        }
+                        ActivityLog.append(this, freshProject, "form",
+                                "Form completed: "
+                                        + fresh.optString("name")
+                                        + " (" + result.optInt("percent")
+                                        + "%)", "");
+                        saveProject(freshProject);
+                    }
                 }
                 toast("Form complete ✓ (" + result.optInt("percent") + "%)");
             } else if (errs != null && errs.length() > 0) {
@@ -382,9 +442,12 @@ public class FormsActivity extends Activity {
             box.setChecked(item.optBoolean("done"));
             box.setEnabled(CrewStore.canWrite(this));
             box.setOnCheckedChangeListener((btn, checked) -> {
+                if (suppressCheckListener) return;
                 if (checked && requiredPhoto
-                        && item.optString("photo_capture_id").trim().isEmpty()) {
+                        && !photoAttached(project, item)) {
+                    suppressCheckListener = true;
                     btn.setChecked(false);
+                    suppressCheckListener = false;
                     toast("Attach a photo first — this item requires one.");
                     attachPhotoDialog(formId, itemId);
                     return;
@@ -405,19 +468,61 @@ public class FormsActivity extends Activity {
                 String[] options = {"", "Yes", "No"};
                 spinner.setAdapter(new ArrayAdapter<>(this,
                         android.R.layout.simple_spinner_dropdown_item, options));
-                String value = item.optString("value");
+                String value = drafts.containsKey(itemId)
+                        ? drafts.get(itemId) : item.optString("value");
                 spinner.setSelection("Yes".equalsIgnoreCase(value) ? 1
                         : "No".equalsIgnoreCase(value) ? 2 : 0);
+                spinner.setEnabled(CrewStore.canWrite(this));
+                spinner.setOnItemSelectedListener(
+                        new android.widget.AdapterView
+                                .OnItemSelectedListener() {
+                            @Override
+                            public void onItemSelected(
+                                    android.widget.AdapterView<?> parent,
+                                    View view, int position, long id) {
+                                drafts.put(itemId, options[position]);
+                            }
+
+                            @Override
+                            public void onNothingSelected(
+                                    android.widget.AdapterView<?> parent) {
+                            }
+                        });
                 root.addView(spinner);
-                root.addView(Ui.button(this, "Save answer", view -> {
-                    String chosen = options[spinner.getSelectedItemPosition()];
-                    mutateItem(formId, itemId,
-                            fresh -> fresh.put("value", chosen));
-                    showForm(formId);
-                }));
+                if (CrewStore.canWrite(this)) {
+                    root.addView(Ui.button(this, "Save answer", view -> {
+                        String chosen = options[
+                                spinner.getSelectedItemPosition()];
+                        drafts.remove(itemId);
+                        mutateItem(formId, itemId,
+                                fresh -> fresh.put("value", chosen));
+                        showForm(formId);
+                    }));
+                }
             } else {
                 EditText input = new EditText(this);
-                input.setText(item.optString("value"));
+                input.setText(drafts.containsKey(itemId)
+                        ? drafts.get(itemId)
+                        : item.optString("value"));
+                input.setEnabled(CrewStore.canWrite(this));
+                input.addTextChangedListener(
+                        new android.text.TextWatcher() {
+                            @Override
+                            public void beforeTextChanged(CharSequence s,
+                                    int start, int count, int after) {
+                            }
+
+                            @Override
+                            public void onTextChanged(CharSequence s,
+                                    int start, int before, int count) {
+                                drafts.put(itemId, s.toString());
+                            }
+
+                            @Override
+                            public void afterTextChanged(
+                                    android.text.Editable s) {
+                            }
+                        });
                 input.setTextColor(Ui.TEXT);
                 input.setHint("number".equals(kind) ? "Number"
                         : "date".equals(kind) ? "YYYY-MM-DD" : "Text");
@@ -427,8 +532,10 @@ public class FormsActivity extends Activity {
                             | InputType.TYPE_NUMBER_FLAG_SIGNED);
                 }
                 root.addView(input);
-                root.addView(Ui.button(this, "Save value", view -> {
+                if (CrewStore.canWrite(this)) root.addView(
+                        Ui.button(this, "Save value", view -> {
                     String value = input.getText().toString().trim();
+                    drafts.remove(itemId);
                     mutateItem(formId, itemId,
                             fresh -> fresh.put("value", value));
                     JSONObject freshForm = findForm(loadProject(), formId);
@@ -439,8 +546,9 @@ public class FormsActivity extends Activity {
                         JSONArray errs = result.optJSONArray("errors");
                         if (errs != null) {
                             for (int i = 0; i < errs.length(); i++) {
-                                if (errs.optString(i).contains(
-                                        item.optString("label"))) {
+                                if (errs.optString(i).startsWith(
+                                        item.optString("label")
+                                                + ":")) {
                                     toast(errs.optString(i));
                                     break;
                                 }
@@ -467,7 +575,13 @@ public class FormsActivity extends Activity {
                 new Thread(() -> {
                     Bitmap bitmap = PhotoFiles.decodeDownsampled(file, 360);
                     if (bitmap != null) {
-                        runOnUiThread(() -> thumb.setImageBitmap(bitmap));
+                        runOnUiThread(() -> {
+                            if (isFinishing() || isDestroyed()) {
+                                bitmap.recycle();
+                            } else {
+                                thumb.setImageBitmap(bitmap);
+                            }
+                        });
                     }
                 }).start();
                 root.addView(Ui.text(this,
@@ -477,15 +591,33 @@ public class FormsActivity extends Activity {
                 root.addView(Ui.text(this, "Photo required — none attached yet.",
                         13, Ui.ACCENT));
             }
-            root.addView(Ui.button(this,
-                    photo == null ? "📷 Attach photo" : "Change photo",
-                    view -> attachPhotoDialog(formId, itemId)));
+            if (photo != null && !ProjectStore.displayFile(
+                    this, projectId, photo).isFile()) {
+                root.addView(Ui.text(this,
+                        "Attached photo file is missing on this phone.",
+                        13, Ui.ACCENT));
+            }
+            if (CrewStore.canWrite(this)) {
+                root.addView(Ui.button(this,
+                        photo == null ? "📷 Attach photo"
+                                : "Change photo",
+                        view -> attachPhotoDialog(formId, itemId)));
+            }
         }
         View divider = new View(this);
         divider.setBackgroundColor(Ui.DIVIDER);
         divider.setLayoutParams(new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 2));
         root.addView(divider);
+    }
+
+    /** Attached photo must still exist as a capture with a file. */
+    private boolean photoAttached(JSONObject project, JSONObject item) {
+        String photoId = item.optString("photo_capture_id").trim();
+        if (photoId.isEmpty()) return false;
+        JSONObject photo = ProjectStore.findCapture(project, photoId);
+        return photo != null && ProjectStore.displayFile(
+                this, projectId, photo).isFile();
     }
 
     private interface ItemMutation {
@@ -503,7 +635,12 @@ public class FormsActivity extends Activity {
         try {
             mutation.apply(item);
             JSONObject form = findForm(project, formId);
-            if (form != null) CrewStore.stampAuthor(this, form);
+            if (form != null) {
+                CrewStore.stampAuthor(this, form);
+                if (!validation(form).optBoolean("complete")) {
+                    form.put("completed_logged_at", 0);
+                }
+            }
             saveProject(project);
         } catch (Exception e) {
             toast("Could not update item.");
@@ -511,6 +648,10 @@ public class FormsActivity extends Activity {
     }
 
     private void attachPhotoDialog(String formId, String itemId) {
+        if (!CrewStore.canWrite(this)) {
+            toast("Client viewer is read-only.");
+            return;
+        }
         new AlertDialog.Builder(this)
                 .setTitle("Attach photo")
                 .setItems(new String[]{"Take photo now",
@@ -533,7 +674,11 @@ public class FormsActivity extends Activity {
         List<JSONObject> list = new ArrayList<>();
         for (int i = captures.length() - 1; i >= 0; i--) {
             JSONObject c = captures.optJSONObject(i);
-            if (c != null && !"video".equals(c.optString("kind"))) list.add(c);
+            if (c != null && !"video".equals(c.optString("kind"))
+                    && ProjectStore.displayFile(this, projectId, c)
+                            .isFile()) {
+                list.add(c);
+            }
         }
         if (list.isEmpty()) {
             toast("No photo captures to pick.");
@@ -566,9 +711,15 @@ public class FormsActivity extends Activity {
     }
 
     private void takeFormPhoto(String formId, String itemId) {
+        if (!CrewStore.canWrite(this)) {
+            toast("Client viewer is read-only.");
+            return;
+        }
         pendingFormId = formId;
         pendingItemId = itemId;
-        pendingPhotoName = "FORM_" + System.currentTimeMillis() + ".jpg";
+        pendingPhotoName = "FORM_" + System.currentTimeMillis()
+                + "_" + UUID.randomUUID().toString().substring(0, 8)
+                + ".jpg";
         Uri uri = ProofProvider.uriFor(projectId, pendingPhotoName);
         Intent intent = new Intent(MediaStore.ACTION_IMAGE_CAPTURE);
         intent.putExtra(MediaStore.EXTRA_OUTPUT, uri);
@@ -577,9 +728,18 @@ public class FormsActivity extends Activity {
         if (intent.resolveActivity(getPackageManager()) == null) {
             toast("No camera app found on this device.");
             pendingFormId = null;
+            pendingItemId = null;
+            pendingPhotoName = null;
             return;
         }
-        startActivityForResult(intent, REQ_CAMERA);
+        try {
+            startActivityForResult(intent, REQ_CAMERA);
+        } catch (android.content.ActivityNotFoundException e) {
+            toast("No camera app found on this device.");
+            pendingFormId = null;
+            pendingItemId = null;
+            pendingPhotoName = null;
+        }
     }
 
     @Override
@@ -592,8 +752,16 @@ public class FormsActivity extends Activity {
         pendingFormId = null;
         pendingItemId = null;
         pendingPhotoName = null;
-        File photo = new File(ProjectStore.projectDir(this, projectId), photoName);
-        if (resultCode != RESULT_OK || !photo.exists() || photo.length() == 0) {
+        File photo = new File(ProjectStore.projectDir(this, projectId),
+                photoName);
+        android.graphics.BitmapFactory.Options bounds =
+                new android.graphics.BitmapFactory.Options();
+        bounds.inJustDecodeBounds = true;
+        android.graphics.BitmapFactory.decodeFile(photo.getPath(),
+                bounds);
+        if (resultCode != RESULT_OK || !photo.isFile()
+                || photo.length() == 0 || bounds.outWidth <= 0
+                || bounds.outHeight <= 0) {
             if (photo.exists()) photo.delete();
             toast("Photo cancelled.");
             return;
@@ -603,8 +771,13 @@ public class FormsActivity extends Activity {
         new Thread(() -> {
             try {
                 JSONObject project = loadProject();
-                JSONObject item = findItem(findForm(project, formId), itemId);
-                if (project == null || item == null) return;
+                JSONObject item = findItem(findForm(project, formId),
+                        itemId);
+                if (project == null || item == null) {
+                    photo.delete();
+                    return;
+                }
+                String itemLabel = item.optString("label");
                 long takenAt = System.currentTimeMillis() / 1000;
                 Location loc = lastKnownLocation();
                 String stamp = AppSettings.stamp(this, takenAt,
@@ -624,7 +797,7 @@ public class FormsActivity extends Activity {
                         loc == null ? JSONObject.NULL : loc.getLatitude());
                 capture.put("longitude",
                         loc == null ? JSONObject.NULL : loc.getLongitude());
-                capture.put("note", "Form photo: " + item.optString("label"));
+                capture.put("note", "Form photo: " + itemLabel);
                 capture.put("tags", new JSONArray().put("form"));
                 capture.put("kind", "photo");
                 capture.put("markup_file", "");
@@ -643,9 +816,26 @@ public class FormsActivity extends Activity {
                     captures = new JSONArray();
                     project.put("captures", captures);
                 }
+                // Reload before the final save so edits made
+                // while stamping/hashing are not overwritten by
+                // the copy loaded at the start.
+                JSONObject freshProject = loadProject();
+                JSONObject freshItem = findItem(
+                        findForm(freshProject, formId), itemId);
+                if (freshProject == null || freshItem == null) {
+                    photo.delete();
+                    return;
+                }
+                project = freshProject;
+                item = freshItem;
+                captures = project.optJSONArray("captures");
+                if (captures == null) {
+                    captures = new JSONArray();
+                    project.put("captures", captures);
+                }
                 captures.put(capture);
                 ActivityLog.append(this, project, "capture",
-                        "Added a form photo: " + item.optString("label"),
+                        "Added a form photo: " + itemLabel,
                         captureId);
                 item.put("photo_capture_id", captureId);
                 if ("check".equals(item.optString("kind"))) {
@@ -659,12 +849,17 @@ public class FormsActivity extends Activity {
                     UploadQueue.process(this, false);
                 }
                 runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) return;
                     toast("Photo attached · " + stamp);
                     showForm(formId);
                 });
             } catch (Exception e) {
-                runOnUiThread(() ->
-                        toast("Could not attach photo: " + e.getMessage()));
+                runOnUiThread(() -> {
+                    if (!isFinishing() && !isDestroyed()) {
+                        toast("Could not attach photo: "
+                                + e.getMessage());
+                    }
+                });
             }
         }).start();
     }
@@ -684,7 +879,16 @@ public class FormsActivity extends Activity {
                     best = loc;
                 }
             }
-            return best;
+            // A stale last-known fix stamps the wrong place:
+            // only use recent, reasonably accurate locations.
+            if (best != null
+                    && System.currentTimeMillis() - best.getTime()
+                            <= 10 * 60 * 1000
+                    && (!best.hasAccuracy()
+                            || best.getAccuracy() <= 100)) {
+                return best;
+            }
+            return null;
         } catch (Exception e) {
             return null; // permission denied etc. — photo still attaches
         }
@@ -725,6 +929,11 @@ public class FormsActivity extends Activity {
                 .setMessage("Captures and photos are kept; only the form "
                         + "instance is removed.")
                 .setPositiveButton("Delete", (d, w) -> {
+                    if (!CrewStore.isAdmin(this)) {
+                        toast("Only an admin can delete forms.");
+                        showForm(formId);
+                        return;
+                    }
                     JSONObject project = loadProject();
                     JSONArray forms = project == null
                             ? null : project.optJSONArray("forms");
@@ -736,7 +945,7 @@ public class FormsActivity extends Activity {
                                 forms.remove(i);
                             }
                         }
-                        saveProject(project);
+                        if (!saveProject(project)) return;
                     }
                     toast("Form deleted.");
                     showList();

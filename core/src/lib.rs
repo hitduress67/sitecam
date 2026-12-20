@@ -17,60 +17,88 @@ pub fn version_string() -> String {
     format!("SiteCam {VERSION} \"{CODENAME}\" (core)")
 }
 
+
+/// Tolerant deserialisers for old/hand-edited JSON: a JSON null in a
+/// string/number/list field reads as the default instead of failing
+/// the whole document (reports must not die on one null note).
+fn de_null_string<'de, D>(d: D) -> Result<String, D::Error>
+where D: serde::Deserializer<'de> {
+    Ok(Option::<String>::deserialize(d)?.unwrap_or_default())
+}
+fn de_null_i64<'de, D>(d: D) -> Result<i64, D::Error>
+where D: serde::Deserializer<'de> {
+    Ok(Option::<i64>::deserialize(d)?.unwrap_or_default())
+}
+fn de_null_f64<'de, D>(d: D) -> Result<f64, D::Error>
+where D: serde::Deserializer<'de> {
+    Ok(Option::<f64>::deserialize(d)?.unwrap_or_default())
+}
+fn de_null_vec<'de, D, T>(d: D) -> Result<Vec<T>, D::Error>
+where D: serde::Deserializer<'de>, T: Deserialize<'de> {
+    Ok(Option::<Vec<T>>::deserialize(d)?.unwrap_or_default())
+}
+fn de_null_bool<'de, D>(d: D) -> Result<bool, D::Error>
+where D: serde::Deserializer<'de> {
+    Ok(Option::<bool>::deserialize(d)?.unwrap_or_default())
+}
+
 /// A job / site. Captures and checklist items belong to a project.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Project {
+    #[serde(default, deserialize_with = "de_null_string")]
     pub id: String,
+    #[serde(default, deserialize_with = "de_null_string")]
     pub name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_string")]
     pub client: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_string")]
     pub address: String,
     /// Unix seconds.
+    #[serde(default, deserialize_with = "de_null_i64")]
     pub created_at: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_vec")]
     pub captures: Vec<Capture>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_vec")]
     pub checklist: Vec<ChecklistItem>,
     /// Before/after pairs referencing capture ids (0.3.0).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_vec")]
     pub pairs: Vec<BeforeAfterPair>,
     /// Named walkthrough sequences of capture ids (0.3.0).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_vec")]
     pub sequences: Vec<Walkthrough>,
     /// Form/checklist instances from templates (0.4.0).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_vec")]
     pub forms: Vec<FormInstance>,
     /// Estimates and invoices for this project (0.4.0).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_vec")]
     pub invoices: Vec<Invoice>,
     /// Signature sign-offs attached to the project (0.4.0).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_vec")]
     pub signoffs: Vec<Signoff>,
     /// Last local modification, unix seconds (0.5.0; sync compares
     /// this plus content hashes — see `decide_sync`).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_i64")]
     pub updated_at: i64,
     /// Crew snapshot shared with the project (0.5.0). Profiles are
     /// local to each phone; the snapshot travels in project.json so
     /// teammates sharing the same server folder see the same crew.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_vec")]
     pub crew: Vec<CrewMember>,
     /// Tombstoned crew ids, so a snapshot cannot resurrect a
     /// deleted profile (0.5.0).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_vec")]
     pub crew_deleted: Vec<String>,
     /// Comments on captures and on the project itself (0.5.0).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_vec")]
     pub comments: Vec<Comment>,
     /// Project activity log / feed (0.5.0).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_vec")]
     pub activity: Vec<ActivityEvent>,
     /// "active" | "on_hold" | "complete" | "archived" (0.6.0).
     #[serde(default = "default_project_status")]
     pub status: String,
     /// Capture id shown as the project cover, empty = newest (0.6.0).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_string")]
     pub cover_capture_id: String,
 }
 
@@ -240,65 +268,70 @@ impl Project {
 /// record; `sha256` pins its contents at capture time.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Capture {
+    #[serde(default, deserialize_with = "de_null_string")]
     pub id: String,
     /// File name relative to the project folder.
+    #[serde(default, deserialize_with = "de_null_string")]
     pub file_name: String,
     /// Stamped copy (stamp burned in), relative to the project folder.
     /// Empty for captures taken before 0.2.0 or if stamping failed.
     /// The original `file_name` is never modified; `sha256` pins it.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_string")]
     pub stamped_file: String,
     /// Unix seconds.
+    #[serde(default, deserialize_with = "de_null_i64")]
     pub taken_at: i64,
+    #[serde(default)]
     pub latitude: Option<f64>,
+    #[serde(default)]
     pub longitude: Option<f64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_string")]
     pub note: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_vec")]
     pub tags: Vec<String>,
     /// Lowercase hex SHA-256 of the image file.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_string")]
     pub sha256: String,
     /// "photo" (default), "video" or "document" (0.3.0).
     #[serde(default = "default_kind")]
     pub kind: String,
     /// Annotated copy (`<name>_markup.jpg`), empty if none (0.3.0).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_string")]
     pub markup_file: String,
     /// Cropped/enhanced document scan copy, empty if none (0.3.0).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_string")]
     pub scan_file: String,
     /// Voice-note audio file (AAC .m4a), empty if none (0.3.0).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_string")]
     pub voice_file: String,
     /// Speech-to-text transcript of the voice note (0.3.0).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_string")]
     pub transcript: String,
     /// Manual document text (no on-device OCR engine is bundled;
     /// this is typed/pasted by the user — see FEATURES.md).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_string")]
     pub document_text: String,
     /// Barcode/QR codes recorded against this capture (0.3.0).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_vec")]
     pub codes: Vec<CodeScan>,
     /// Manual measurement annotations (0.3.0).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_vec")]
     pub measurements: Vec<Measurement>,
     /// Crew member who took this capture (0.5.0); empty on old files.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_string")]
     pub author_id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_string")]
     pub author_name: String,
     /// Thumbnail kept when the local original is deleted after a
     /// confirmed upload (0.5.0 storage cleanup).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_string")]
     pub thumbnail_file: String,
     /// True once the local original was deleted after confirmed
     /// upload; metadata + thumbnail stay, original is on the server.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_bool")]
     pub original_removed: bool,
     /// Starred / favourite capture (0.6.0).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_bool")]
     pub favourite: bool,
 }
 
@@ -309,23 +342,28 @@ fn default_kind() -> String {
 /// A before/after pair of capture ids.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BeforeAfterPair {
+    #[serde(default, deserialize_with = "de_null_string")]
     pub id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_string")]
     pub label: String,
+    #[serde(default, deserialize_with = "de_null_string")]
     pub before_id: String,
+    #[serde(default, deserialize_with = "de_null_string")]
     pub after_id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_i64")]
     pub created_at: i64,
 }
 
 /// A named, ordered walkthrough sequence of captures.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Walkthrough {
+    #[serde(default, deserialize_with = "de_null_string")]
     pub id: String,
+    #[serde(default, deserialize_with = "de_null_string")]
     pub name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_vec")]
     pub capture_ids: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_i64")]
     pub created_at: i64,
 }
 
@@ -351,9 +389,11 @@ impl Walkthrough {
 /// "manual" for typed entries.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CodeScan {
+    #[serde(default, deserialize_with = "de_null_string")]
     pub format: String,
+    #[serde(default, deserialize_with = "de_null_string")]
     pub value: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_i64")]
     pub scanned_at: i64,
 }
 
@@ -361,14 +401,21 @@ pub struct CodeScan {
 /// Coordinates are normalised to 0..=1 across the image.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Measurement {
+    #[serde(default, deserialize_with = "de_null_string")]
     pub id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_string")]
     pub label: String,
+    #[serde(default, deserialize_with = "de_null_f64")]
     pub value: f64,
+    #[serde(default, deserialize_with = "de_null_string")]
     pub unit: String,
+    #[serde(default, deserialize_with = "de_null_f64")]
     pub x1: f64,
+    #[serde(default, deserialize_with = "de_null_f64")]
     pub y1: f64,
+    #[serde(default, deserialize_with = "de_null_f64")]
     pub x2: f64,
+    #[serde(default, deserialize_with = "de_null_f64")]
     pub y2: f64,
 }
 
@@ -402,15 +449,19 @@ impl Capture {
     /// File to show in the grid, viewer and report, in priority
     /// order: markup copy, document scan, stamped copy, original.
     pub fn display_file(&self) -> &str {
-        for f in [
-            &self.markup_file,
-            &self.scan_file,
-            &self.stamped_file,
-            &self.thumbnail_file,
-        ] {
+        for f in [&self.markup_file, &self.scan_file, &self.stamped_file] {
             if !f.trim().is_empty() {
                 return f;
             }
+        }
+        // The full-size original beats the thumbnail; the thumbnail
+        // is only the fallback once the original was deleted after
+        // upload (or has no name at all).
+        if !self.original_removed && !self.file_name.trim().is_empty() {
+            return &self.file_name;
+        }
+        if !self.thumbnail_file.trim().is_empty() {
+            return &self.thumbnail_file;
         }
         &self.file_name
     }
@@ -489,15 +540,17 @@ pub fn voice_file_name(file_name: &str) -> String {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ChecklistItem {
+    #[serde(default, deserialize_with = "de_null_string")]
     pub id: String,
+    #[serde(default, deserialize_with = "de_null_string")]
     pub label: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_bool")]
     pub done: bool,
     /// Unix seconds when ticked off, if done.
     #[serde(default)]
     pub done_at: Option<i64>,
     /// Crew member who ticked it (0.5.0).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_string")]
     pub done_by: String,
 }
 
@@ -609,23 +662,49 @@ pub fn sigv4_authorization_query(
 /// One path segment made safe for a server key / WebDAV path: letters,
 /// digits, `-`, `_` and `.` survive, everything else becomes `-`.
 pub fn sanitize_segment(segment: &str) -> String {
+    // Unicode letters/digits survive (a project named in Chinese or
+    // with accents must not collapse to the same "project" folder
+    // as every other non-ASCII name); separators and punctuation
+    // become '-'. Leading dots are dropped so the segment can never
+    // be "." / ".." / a hidden-file name on the server.
     let cleaned: String = segment
         .trim()
         .chars()
         .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+            if c.is_alphanumeric() || matches!(c, '-' | '_' | '.') {
                 c
             } else {
                 '-'
             }
         })
         .collect();
-    let cleaned = cleaned.trim_matches('-').to_string();
-    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
-        "project".to_string()
-    } else {
-        cleaned
+    let cleaned = cleaned.trim_matches('-').trim_start_matches('.').to_string();
+    if cleaned.is_empty() {
+        return "project".to_string();
     }
+    // Cap the segment well under filesystem name limits (255 bytes
+    // on most servers); a hash suffix keeps long names that share a
+    // prefix in different folders instead of colliding.
+    const MAX_BYTES: usize = 120;
+    if cleaned.len() <= MAX_BYTES {
+        return cleaned;
+    }
+    let hash = &sha256_hex(cleaned.as_bytes())[..8];
+    let (stem, ext) = match cleaned.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() && ext.len() <= 10 => {
+            (stem.to_string(), format!(".{ext}"))
+        }
+        _ => (cleaned.clone(), String::new()),
+    };
+    let keep = MAX_BYTES - ext.len() - hash.len() - 1;
+    let mut truncated = String::new();
+    for c in stem.chars() {
+        if truncated.len() + c.len_utf8() > keep {
+            break;
+        }
+        truncated.push(c);
+    }
+    format!("{}-{hash}{ext}", truncated.trim_end_matches('-'))
 }
 
 /// Server-side layout for an uploaded capture file:
@@ -644,7 +723,7 @@ pub fn upload_key(project_name: &str, taken_at: i64, file_name: &str) -> String 
 /// "no GPS" marker when either half is missing.
 pub fn format_coords(lat: Option<f64>, lon: Option<f64>) -> String {
     match (lat, lon) {
-        (Some(a), Some(o)) if a.is_finite() && o.is_finite() => format!("{a:.6}, {o:.6}"),
+        (Some(a), Some(o)) if valid_coords(a, o) => format!("{a:.6}, {o:.6}"),
         _ => "no GPS".to_string(),
     }
 }
@@ -678,6 +757,10 @@ pub fn stamp_text_with_format(
 
 /// `YYYY-MM-DD HH:MM:SS` in UTC from Unix seconds (civil-date algorithm).
 pub fn format_utc(unix: i64) -> String {
+    // Clamp to years 0000..=9999 so corrupt/huge timestamps can
+    // neither overflow the civil-date maths nor break the fixed
+    // width YYYY-MM-DD prefix callers slice off.
+    let unix = unix.clamp(-62_167_219_200, 253_402_300_799);
     let days = unix.div_euclid(86_400);
     let secs = unix.rem_euclid(86_400);
     let (hh, mm, ss) = (secs / 3600, (secs % 3600) / 60, secs % 60);
@@ -700,6 +783,7 @@ fn escape_html(s: &str) -> String {
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
+        .replace('\'', "&#39;")
 }
 
 // ---------- 0.4.0: branding, report options, forms, money, invoices, sign-off ----------
@@ -710,11 +794,11 @@ fn escape_html(s: &str) -> String {
 /// draws the logo bitmap directly in the Android shell).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Branding {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_string")]
     pub company_name: String,
     #[serde(default = "default_header_colour")]
     pub header_colour: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_string")]
     pub logo_data_uri: String,
 }
 fn default_header_colour() -> String {
@@ -753,7 +837,7 @@ pub struct ReportOptions {
     #[serde(default)]
     pub to_at: Option<i64>,
     /// Only captures carrying this tag (case-insensitive); empty = all.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_string")]
     pub tag: String,
     #[serde(default = "default_true")]
     pub include_checklist: bool,
@@ -851,13 +935,15 @@ impl ReportOptions {
 /// a photo capture is attached.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FormItemDef {
+    #[serde(default, deserialize_with = "de_null_string")]
     pub id: String,
+    #[serde(default, deserialize_with = "de_null_string")]
     pub label: String,
     #[serde(default = "default_check")]
     pub kind: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_bool")]
     pub required: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_bool")]
     pub required_photo: bool,
 }
 fn default_check() -> String {
@@ -866,32 +952,36 @@ fn default_check() -> String {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FormTemplate {
+    #[serde(default, deserialize_with = "de_null_string")]
     pub id: String,
+    #[serde(default, deserialize_with = "de_null_string")]
     pub name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_vec")]
     pub items: Vec<FormItemDef>,
 }
 
 /// State of one form item on a project.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FormItemState {
+    #[serde(default, deserialize_with = "de_null_string")]
     pub id: String,
+    #[serde(default, deserialize_with = "de_null_string")]
     pub label: String,
     #[serde(default = "default_check")]
     pub kind: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_bool")]
     pub required: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_bool")]
     pub required_photo: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_bool")]
     pub done: bool,
     #[serde(default)]
     pub done_at: Option<i64>,
     /// Field value for text/number/yesno/date items.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_string")]
     pub value: String,
     /// Capture id of the attached photo, empty if none.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_string")]
     pub photo_capture_id: String,
 }
 
@@ -934,7 +1024,11 @@ impl FormItemState {
                     Some(format!("\"{}\" must be a date (YYYY-MM-DD)", self.label))
                 }
             }
-            _ => None,
+            "check" | "text" => None,
+            other => Some(format!(
+                "\"{}\" has unknown type \"{other}\"",
+                self.label
+            )),
         }
     }
     /// Satisfied = ticked (with photo if required) or a valid
@@ -965,7 +1059,13 @@ pub fn valid_ymd(s: &str) -> bool {
     ) else {
         return false;
     };
-    if parts[0].len() != 4 || !(1..=12).contains(&m) || d == 0 {
+    if parts[0].len() != 4
+        || parts[1].len() != 2
+        || parts[2].len() != 2
+        || !parts.iter().all(|p| p.bytes().all(|b| b.is_ascii_digit()))
+        || !(1..=12).contains(&m)
+        || d == 0
+    {
         return false;
     }
     let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
@@ -989,18 +1089,20 @@ pub fn valid_ymd(s: &str) -> bool {
 /// A form filled in on one project, instantiated from a template.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FormInstance {
+    #[serde(default, deserialize_with = "de_null_string")]
     pub id: String,
+    #[serde(default, deserialize_with = "de_null_string")]
     pub name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_string")]
     pub template_name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_i64")]
     pub created_at: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_vec")]
     pub items: Vec<FormItemState>,
     /// Crew member who last filled this form in (0.5.0).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_string")]
     pub author_id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_string")]
     pub author_name: String,
 }
 
@@ -1053,8 +1155,18 @@ impl FormInstance {
         if self.items.is_empty() {
             return 0;
         }
-        let done = self.items.iter().filter(|i| i.is_satisfied()).count();
-        ((done * 100) / self.items.len()) as u32
+        // Percent tracks what completion requires: the required
+        // items when there are any (so "100% · complete" agrees),
+        // otherwise every item.
+        let required: Vec<&FormItemState> =
+            self.items.iter().filter(|i| i.required).collect();
+        let pool: Vec<&FormItemState> = if required.is_empty() {
+            self.items.iter().collect()
+        } else {
+            required
+        };
+        let done = pool.iter().filter(|i| i.is_satisfied()).count();
+        ((done * 100) / pool.len()) as u32
     }
     /// Problems stopping this form being complete: unsatisfied
     /// required items and invalid field values.
@@ -1063,6 +1175,16 @@ impl FormInstance {
         for item in &self.items {
             if let Some(e) = item.value_error() {
                 errors.push(e);
+            }
+            // A ticked/answered item that still lacks its required
+            // photo is an invalid state even when the item itself
+            // is optional — it must not read as complete.
+            if !item.required
+                && item.required_photo
+                && item.photo_capture_id.trim().is_empty()
+                && (item.done || !item.value.trim().is_empty())
+            {
+                errors.push(format!("\"{}\" needs a photo", item.label));
             }
             if item.required && !item.is_satisfied() {
                 if let Some(blocker) = item.tick_blocker() {
@@ -1172,17 +1294,40 @@ pub fn parse_template_lines(name: &str, text: &str) -> Result<FormTemplate, Stri
         ) {
             return Err(format!("line {}: unknown type \"{kind}\"", n + 1));
         }
-        let flags = parts
-            .get(2..)
-            .map(|f| f.join(" "))
-            .unwrap_or_default()
-            .to_ascii_lowercase();
+        if label.chars().count() > 200 {
+            return Err(format!("line {}: label is too long", n + 1));
+        }
+        // Flags are exact words: "notrequired" must not silently
+        // become required, and a typo'd flag is an error, not a
+        // silently dropped requirement.
+        let mut required = false;
+        let mut required_photo = false;
+        for flag in parts.get(2..).unwrap_or(&[]) {
+            for word in flag.split_whitespace() {
+                match word.to_ascii_lowercase().as_str() {
+                    "required" => required = true,
+                    "photo" | "required-photo" | "required_photo" => {
+                        required_photo = true
+                    }
+                    "" => {}
+                    other => {
+                        return Err(format!(
+                            "line {}: unknown flag \"{other}\" (use required / photo)",
+                            n + 1
+                        ))
+                    }
+                }
+            }
+        }
+        if items.len() >= 500 {
+            return Err("too many items (500 max)".into());
+        }
         items.push(FormItemDef {
             id: format!("item-{}", items.len() + 1),
             label: label.to_string(),
             kind,
-            required: flags.contains("required"),
-            required_photo: flags.contains("photo"),
+            required,
+            required_photo,
         });
     }
     if items.is_empty() {
@@ -1190,6 +1335,9 @@ pub fn parse_template_lines(name: &str, text: &str) -> Result<FormTemplate, Stri
     }
     if name.trim().is_empty() {
         return Err("give the template a name".into());
+    }
+    if name.trim().chars().count() > 100 {
+        return Err("template name is too long".into());
     }
     Ok(FormTemplate {
         id: String::new(),
@@ -1203,12 +1351,47 @@ pub fn parse_template_lines(name: &str, text: &str) -> Result<FormTemplate, Stri
 /// Parse a money amount like `12`, `12.3`, `12.34`, `£1,234.56` into
 /// minor units (pence/cents). Rejects >2 decimal places and junk.
 pub fn parse_money_minor(s: &str) -> Option<i64> {
-    let cleaned: String = s
-        .trim()
-        .chars()
-        .filter(|c| !matches!(c, '£' | '$' | '€' | ',' | ' '))
-        .collect();
-    parse_decimal_scaled(&cleaned, 2)
+    // One optional leading currency symbol, thousands commas only
+    // in proper groups: "1,2,3" or "££5" or "1 2" are typos, not
+    // amounts, and must not silently become a different number.
+    let mut body = s.trim();
+    for symbol in ['£', '$', '€'] {
+        if let Some(rest) = body.strip_prefix(symbol) {
+            body = rest.trim_start();
+            break;
+        }
+    }
+    if body.contains(['£', '$', '€', ' ']) {
+        return None;
+    }
+    if body.contains(',') {
+        let (sign, unsigned) = match body.strip_prefix('-') {
+            Some(rest) => ("-", rest),
+            None => ("", body.strip_prefix('+').unwrap_or(body)),
+        };
+        let (whole, frac) = match unsigned.split_once('.') {
+            Some((w, f)) => (w, Some(f)),
+            None => (unsigned, None),
+        };
+        let groups: Vec<&str> = whole.split(',').collect();
+        let grouped_ok = groups.len() > 1
+            && !groups[0].is_empty()
+            && groups[0].len() <= 3
+            && groups[0].bytes().all(|b| b.is_ascii_digit())
+            && groups[1..]
+                .iter()
+                .all(|g| g.len() == 3 && g.bytes().all(|b| b.is_ascii_digit()));
+        if !grouped_ok {
+            return None;
+        }
+        let cleaned = format!(
+            "{sign}{}{}",
+            whole.replace(',', ""),
+            frac.map(|f| format!(".{f}")).unwrap_or_default()
+        );
+        return parse_decimal_scaled(&cleaned, 2);
+    }
+    parse_decimal_scaled(body, 2)
 }
 
 /// Parse a quantity into thousandths (`2.5` -> 2500). Up to 3 dp.
@@ -1218,7 +1401,12 @@ pub fn parse_qty_milli(s: &str) -> Option<i64> {
 
 /// Parse a percent like `20` or `7.5` into basis points (2000 / 750).
 pub fn parse_percent_bps(s: &str) -> Option<i64> {
-    parse_decimal_scaled(s.trim().trim_end_matches('%').trim(), 2)
+    let body = s.trim();
+    let body = body.strip_suffix('%').unwrap_or(body).trim();
+    if body.contains('%') {
+        return None;
+    }
+    parse_decimal_scaled(body, 2)
 }
 
 fn parse_decimal_scaled(s: &str, scale_dp: u32) -> Option<i64> {
@@ -1292,19 +1480,26 @@ pub fn format_qty(qty_milli: i64) -> String {
 
 fn round_half_up_div(numerator: i128, denominator: i128) -> i64 {
     // Half away from zero, so credit lines round symmetrically.
-    let sign = if numerator < 0 { -1 } else { 1 };
+    // Saturates instead of wrapping on absurd inputs; validation
+    // rejects those amounts before a document is saved.
+    if denominator <= 0 {
+        return 0;
+    }
+    let sign: i128 = if numerator < 0 { -1 } else { 1 };
     let n = numerator.abs();
-    (sign * ((n + denominator / 2) / denominator)) as i64
+    let v = sign * ((n + denominator / 2) / denominator);
+    v.clamp(i64::MIN as i128, i64::MAX as i128) as i64
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LineItem {
+    #[serde(default, deserialize_with = "de_null_string")]
     pub description: String,
     /// Quantity x 1000 (so 2.5 hours is 2500).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_i64")]
     pub qty_milli: i64,
     /// Unit price in minor units.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_i64")]
     pub unit_price_minor: i64,
 }
 impl LineItem {
@@ -1316,9 +1511,13 @@ impl LineItem {
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct InvoiceTotals {
+    #[serde(default, deserialize_with = "de_null_i64")]
     pub subtotal_minor: i64,
+    #[serde(default, deserialize_with = "de_null_i64")]
     pub discount_minor: i64,
+    #[serde(default, deserialize_with = "de_null_i64")]
     pub tax_minor: i64,
+    #[serde(default, deserialize_with = "de_null_i64")]
     pub total_minor: i64,
 }
 
@@ -1327,43 +1526,44 @@ pub struct InvoiceTotals {
 /// carries the payment instructions the user already uses.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Invoice {
+    #[serde(default, deserialize_with = "de_null_string")]
     pub id: String,
     /// "invoice" or "estimate".
     #[serde(default = "default_invoice_kind")]
     pub kind: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_string")]
     pub number: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_string")]
     pub client: String,
     /// `YYYY-MM-DD`.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_string")]
     pub issue_date: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_string")]
     pub due_date: String,
     /// "draft" | "sent" | "paid" (estimates: draft/sent/accepted).
     #[serde(default = "default_draft")]
     pub status: String,
     #[serde(default = "default_currency")]
     pub currency: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_vec")]
     pub items: Vec<LineItem>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_i64")]
     pub tax_rate_bps: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_i64")]
     pub discount_minor: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_string")]
     pub bank_details: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_string")]
     pub notes: String,
     /// Signoff id attached to this document, empty if none.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_string")]
     pub signoff_id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_i64")]
     pub created_at: i64,
     /// Crew member who raised this document (0.5.0).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_string")]
     pub author_id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_string")]
     pub author_name: String,
 }
 fn default_invoice_kind() -> String {
@@ -1391,7 +1591,17 @@ impl Invoice {
     /// subtotal is positive), then tax on the discounted amount,
     /// each step rounded half away from zero to whole minor units.
     pub fn totals(&self) -> InvoiceTotals {
-        let subtotal: i64 = self.items.iter().map(|i| i.total_minor()).sum();
+        let subtotal128: i128 = self
+            .items
+            .iter()
+            .map(|i| {
+                round_half_up_div(
+                    i.qty_milli as i128 * i.unit_price_minor as i128,
+                    1000,
+                ) as i128
+            })
+            .sum();
+        let subtotal = subtotal128.clamp(i64::MIN as i128, i64::MAX as i128) as i64;
         let discount = if subtotal > 0 {
             self.discount_minor.clamp(0, subtotal)
         } else {
@@ -1403,7 +1613,7 @@ impl Invoice {
             subtotal_minor: subtotal,
             discount_minor: discount,
             tax_minor: tax,
-            total_minor: taxable + tax,
+            total_minor: taxable.saturating_add(tax),
         }
     }
     pub fn validation_errors(&self) -> Vec<String> {
@@ -1411,8 +1621,28 @@ impl Invoice {
         if self.number.trim().is_empty() {
             errors.push("document number is required".into());
         }
-        if !self.issue_date.trim().is_empty() && !valid_ymd(&self.issue_date) {
+        if self.issue_date.trim().is_empty() {
+            errors.push("issue date is required".into());
+        } else if !valid_ymd(&self.issue_date) {
             errors.push("issue date must be YYYY-MM-DD".into());
+        }
+        if valid_ymd(&self.issue_date)
+            && valid_ymd(&self.due_date)
+            && self.due_date.trim() < self.issue_date.trim()
+        {
+            errors.push("due date is before the issue date".into());
+        }
+        if !matches!(self.kind.trim(), "invoice" | "estimate") {
+            errors.push("document type must be invoice or estimate".into());
+        }
+        if !matches!(
+            self.status.trim(),
+            "draft" | "sent" | "paid" | "accepted"
+        ) {
+            errors.push("unknown document status".into());
+        }
+        if self.currency.trim().chars().count() > 8 {
+            errors.push("currency symbol is too long".into());
         }
         if !self.due_date.trim().is_empty() && !valid_ymd(&self.due_date) {
             errors.push("due date must be YYYY-MM-DD".into());
@@ -1427,12 +1657,32 @@ impl Invoice {
             if item.qty_milli == 0 {
                 errors.push(format!("line {} quantity is zero", n + 1));
             }
+            if item.qty_milli < 0 && item.unit_price_minor < 0 {
+                errors.push(format!(
+                    "line {} has both a negative quantity and a negative price",
+                    n + 1
+                ));
+            }
+            // Absurd magnitudes are typos (extra zeros); totals
+            // would saturate rather than mean anything.
+            if item.qty_milli.unsigned_abs() > 1_000_000_000
+                || item.unit_price_minor.unsigned_abs() > 100_000_000_000
+            {
+                errors.push(format!("line {} amount is unreasonably large", n + 1));
+            }
         }
         if self.tax_rate_bps < 0 {
             errors.push("tax rate cannot be negative".into());
         }
+        if self.tax_rate_bps > 100_000 {
+            errors.push("tax rate is over 1000% — check it".into());
+        }
         if self.discount_minor < 0 {
             errors.push("discount cannot be negative".into());
+        }
+        let subtotal = self.totals().subtotal_minor;
+        if subtotal > 0 && self.discount_minor > subtotal {
+            errors.push("discount is more than the subtotal".into());
         }
         errors
     }
@@ -1443,13 +1693,15 @@ impl Invoice {
 /// name, invoice number, ...).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Signoff {
+    #[serde(default, deserialize_with = "de_null_string")]
     pub id: String,
+    #[serde(default, deserialize_with = "de_null_string")]
     pub name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_i64")]
     pub signed_at: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_string")]
     pub signature_file: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_string")]
     pub context: String,
 }
 
@@ -1458,7 +1710,15 @@ fn branding_header_html(branding: &Branding, title: &str) -> String {
         "<header style=\"border-bottom:4px solid {};padding-bottom:.75rem;margin-bottom:1rem\">",
         branding.colour()
     );
-    if branding.logo_data_uri.starts_with("data:image/") {
+    let logo_ok = ["data:image/png;base64,", "data:image/jpeg;base64,"]
+        .iter()
+        .any(|prefix| {
+            branding.logo_data_uri.starts_with(prefix)
+                && branding.logo_data_uri[prefix.len()..]
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+        });
+    if logo_ok {
         out.push_str(&format!(
             "<img src=\"{}\" alt=\"\" style=\"max-height:4rem;max-width:12rem;display:block;margin-bottom:.5rem\">",
             escape_html(&branding.logo_data_uri)));
@@ -1557,7 +1817,7 @@ pub fn invoice_html(project: &Project, invoice: &Invoice, branding: &Branding) -
     if invoice.tax_rate_bps != 0 {
         out.push_str(&format!(
             "<tr><td colspan=\"3\" class=\"n\">Tax/VAT ({}%)</td><td class=\"n\">{}</td></tr>",
-            format_qty(invoice.tax_rate_bps * 10),
+            format_qty(invoice.tax_rate_bps.saturating_mul(10)),
             format_money(totals.tax_minor, cur)
         ));
     }
@@ -1567,7 +1827,10 @@ pub fn invoice_html(project: &Project, invoice: &Invoice, branding: &Branding) -
         format_money(totals.total_minor, cur)
     ));
     if !invoice.notes.trim().is_empty() {
-        out.push_str(&format!("<p>{}</p>", escape_html(&invoice.notes)));
+        out.push_str(&format!(
+            "<p>{}</p>",
+            escape_html(&invoice.notes).replace('\n', "<br>")
+        ));
     }
     if !invoice.bank_details.trim().is_empty() {
         out.push_str(&format!(
@@ -1594,7 +1857,7 @@ fn signoff_html(signoff: &Signoff) -> String {
     if !signoff.signature_file.trim().is_empty() {
         out.push_str(&format!(
             "<img class=\"sig\" src=\"{}\" alt=\"Signature\">",
-            escape_html(&signoff.signature_file)
+            escape_html(&percent_encode_segment(&signoff.signature_file))
         ));
     }
     out.push_str(&format!(
@@ -1712,8 +1975,8 @@ pub fn report_html_with_options(project: &Project, options: &ReportOptions) -> S
                     if let Some(cap) = project.capture(&item.photo_capture_id) {
                         line.push_str(&format!(
                             "<br><img src=\"{}\" alt=\"{}\" style=\"max-width:16rem\">",
-                            escape_html(cap.display_file()),
-                            escape_html(cap.display_file())
+                            escape_html(&percent_encode_segment(cap.display_file())),
+                            escape_html(&percent_encode_segment(cap.display_file()))
                         ));
                     }
                 } else if item.required_photo {
@@ -1745,7 +2008,7 @@ pub fn report_html_with_options(project: &Project, options: &ReportOptions) -> S
                 for (cap, name) in [(b, "Before"), (a, "After")] {
                     pair_html.push_str(&format!(
                         "<figure><img src=\"{}\" alt=\"{}\"><figcaption>{} · {}</figcaption></figure>",
-                        escape_html(cap.display_file()), escape_html(cap.display_file()),
+                        escape_html(&percent_encode_segment(cap.display_file())), escape_html(&percent_encode_segment(cap.display_file())),
                         name, escape_html(&stamp_text(cap.taken_at, cap.latitude, cap.longitude))));
                 }
                 pair_html.push_str("</div>");
@@ -1802,13 +2065,13 @@ pub fn report_html_with_options(project: &Project, options: &ReportOptions) -> S
         if lower.ends_with(".mp4") || lower.ends_with(".mov") || lower.ends_with(".webm") {
             out.push_str(&format!(
                 "<video controls preload=\"metadata\" src=\"{}\"></video>",
-                escape_html(display)
+                escape_html(&percent_encode_segment(display))
             ));
         } else {
             out.push_str(&format!(
                 "<img src=\"{}\" alt=\"{}\">",
-                escape_html(display),
-                escape_html(display)
+                escape_html(&percent_encode_segment(display)),
+                escape_html(&percent_encode_segment(display))
             ));
         }
         if template != "client" && c.display_file() != c.file_name {
@@ -1860,7 +2123,7 @@ pub fn report_html_with_options(project: &Project, options: &ReportOptions) -> S
             if !c.voice_file.trim().is_empty() {
                 out.push_str(&format!(
                     "<p><audio controls preload=\"metadata\" src=\"{}\"></audio></p>",
-                    escape_html(&c.voice_file)
+                    escape_html(&percent_encode_segment(&c.voice_file))
                 ));
             }
             if !c.transcript.trim().is_empty() {
@@ -2060,26 +2323,29 @@ pub fn parse_template_json(name: &str, text: &str) -> String {
 /// which the app states plainly.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CrewMember {
+    #[serde(default, deserialize_with = "de_null_string")]
     pub id: String,
+    #[serde(default, deserialize_with = "de_null_string")]
     pub name: String,
     #[serde(default = "default_role")]
     pub role: String,
     /// `#RRGGBB` avatar colour.
     #[serde(default = "default_header_colour")]
     pub colour: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_i64")]
     pub created_at: i64,
 }
 fn default_role() -> String {
-    "crew".to_string()
+    // Missing/unknown role = read-only, never write access.
+    "viewer".to_string()
 }
 
 impl CrewMember {
     pub fn role_name(&self) -> &'static str {
         match self.role.trim().to_ascii_lowercase().as_str() {
             "admin" => "admin",
-            "viewer" | "client" | "client-viewer" => "viewer",
-            _ => "crew",
+            "crew" => "crew",
+            _ => "viewer",
         }
     }
     pub fn is_admin(&self) -> bool {
@@ -2127,20 +2393,22 @@ pub fn initials_of(name: &str) -> String {
 /// from `@name` tokens in the body at write time.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Comment {
+    #[serde(default, deserialize_with = "de_null_string")]
     pub id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_string")]
     pub capture_id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_string")]
     pub author_id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_string")]
     pub author_name: String,
+    #[serde(default, deserialize_with = "de_null_string")]
     pub body: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_i64")]
     pub created_at: i64,
     /// 0 = never edited.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_i64")]
     pub edited_at: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_vec")]
     pub mentions: Vec<String>,
 }
 
@@ -2149,16 +2417,19 @@ pub struct Comment {
 /// "share", "checklist", "project".
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ActivityEvent {
+    #[serde(default, deserialize_with = "de_null_string")]
     pub id: String,
+    #[serde(default, deserialize_with = "de_null_string")]
     pub kind: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_string")]
     pub actor_id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_string")]
     pub actor_name: String,
+    #[serde(default, deserialize_with = "de_null_string")]
     pub detail: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_string")]
     pub capture_id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_i64")]
     pub created_at: i64,
 }
 
@@ -2292,6 +2563,10 @@ impl SyncDecision {
     }
 }
 
+fn norm_hash(h: &str) -> String {
+    h.trim().to_ascii_lowercase()
+}
+
 pub fn decide_sync(
     local_hash: &str,
     remote_hash: &str,
@@ -2299,6 +2574,16 @@ pub fn decide_sync(
     local_updated_at: i64,
     remote_updated_at: i64,
 ) -> SyncDecision {
+    let (local_hash, remote_hash, last_synced_hash) = (
+        norm_hash(local_hash),
+        norm_hash(remote_hash),
+        norm_hash(last_synced_hash),
+    );
+    let (local_hash, remote_hash, last_synced_hash) = (
+        local_hash.as_str(),
+        remote_hash.as_str(),
+        last_synced_hash.as_str(),
+    );
     if local_hash.is_empty() && remote_hash.is_empty() {
         return SyncDecision::UpToDate;
     }
@@ -2360,6 +2645,18 @@ pub fn decide_sync_state(
     local_updated_at: i64,
     remote_updated_at: i64,
 ) -> SyncDecision {
+    let (local_hash, remote_hash, last_local_hash, last_remote_hash) = (
+        norm_hash(local_hash),
+        norm_hash(remote_hash),
+        norm_hash(last_local_hash),
+        norm_hash(last_remote_hash),
+    );
+    let (local_hash, remote_hash, last_local_hash, last_remote_hash) = (
+        local_hash.as_str(),
+        remote_hash.as_str(),
+        last_local_hash.as_str(),
+        last_remote_hash.as_str(),
+    );
     if local_hash.is_empty() && remote_hash.is_empty() {
         return SyncDecision::UpToDate;
     }
@@ -2404,11 +2701,16 @@ pub fn conflict_file_name(base: &str, at: i64, author_name: &str) -> String {
         .replace(' ', "-")
         .replace(':', "");
     let who = sanitize_segment(&author_name.to_lowercase());
+    let base = base.rsplit('/').next().unwrap_or(base);
     match base.rsplit_once('.') {
         Some((stem, ext)) if !stem.is_empty() && !ext.is_empty() => {
-            format!("{stem}.conflict-{stamp}-{who}.{ext}")
+            format!(
+                "{}.conflict-{stamp}-{who}.{}",
+                sanitize_segment(stem),
+                sanitize_segment(ext)
+            )
         }
-        _ => format!("{base}.conflict-{stamp}-{who}"),
+        _ => format!("{}.conflict-{stamp}-{who}", sanitize_segment(base)),
     }
 }
 
@@ -2419,20 +2721,54 @@ pub fn conflict_file_name(base: &str, at: i64, author_name: &str) -> String {
 /// `sitecam-manifest.json`; a backup carries `sitecam-backup.json`
 /// and at least one `projects/<id>/project.json`.
 pub fn validate_zip_entries(entries: &[String], kind: &str) -> Result<(), String> {
+    if entries.len() > 100_000 {
+        return Err("zip has too many entries".into());
+    }
     let mut seen = std::collections::HashSet::new();
+    let mut seen_folded = std::collections::HashSet::new();
     for entry in entries {
         let e = entry.trim();
         if e.is_empty() {
             continue;
         }
-        if e.starts_with('/') || e.starts_with('\\') || e.contains('\\') || e.contains(':') {
+        // No absolute/drive/backslash paths, no traversal, no empty
+        // segments ("a//b"), no control characters. A colon inside
+        // a later segment is a legitimate file name ("12:30.jpg");
+        // a drive-letter first segment is not.
+        let first = e.split('/').next().unwrap_or("");
+        let drive = first.len() == 2
+            && first.as_bytes()[0].is_ascii_alphabetic()
+            && first.as_bytes()[1] == b':';
+        if e.starts_with('/')
+            || e.contains('\\')
+            || drive
+            || e.chars().any(|c| c.is_control())
+            || e.split('/').any(|seg| seg.is_empty() || seg == ".." || seg == ".")
+        {
             return Err(format!("unsafe zip entry: {entry}"));
         }
-        if e.split('/').any(|seg| seg == ".." || seg == ".") {
-            return Err(format!("unsafe zip entry: {entry}"));
-        }
-        if !seen.insert(e.to_string()) {
+        if !seen.insert(e.to_string()) || !seen_folded.insert(e.to_lowercase()) {
             return Err(format!("duplicate zip entry: {entry}"));
+        }
+        // Shape: only entries the format actually produces, so an
+        // import never silently skips nested/foreign files while
+        // reporting success.
+        let parts: Vec<&str> = e.split('/').collect();
+        let shape_ok = match kind {
+            "backup" => {
+                matches!(
+                    e,
+                    "sitecam-backup.json"
+                        | "crew.json"
+                        | "form_templates.json"
+                        | "branding/company_logo.png"
+                        | "branding/branding.json"
+                ) || (parts.len() == 3 && parts[0] == "projects")
+            }
+            _ => parts.len() == 1,
+        };
+        if !shape_ok {
+            return Err(format!("unexpected zip entry: {entry}"));
         }
     }
     match kind {
@@ -2481,12 +2817,16 @@ pub fn zip_validation_json(entries_json: &str, kind: &str) -> String {
 /// the hash of the file now on disk (`actual` None = file missing).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct IntegrityEntry {
+    #[serde(default, deserialize_with = "de_null_string")]
     pub capture_id: String,
+    #[serde(default, deserialize_with = "de_null_string")]
     pub file_name: String,
+    #[serde(default, deserialize_with = "de_null_string")]
     pub expected: String,
     pub actual: Option<String>,
     /// "ok" | "mismatch" | "missing" | "no_hash" | "removed"
     /// (original deleted after confirmed upload — not a failure).
+    #[serde(default, deserialize_with = "de_null_string")]
     pub status: String,
 }
 
@@ -2500,7 +2840,9 @@ pub fn integrity_report(
         .map(|c| {
             let status = if c.original_removed {
                 "removed"
-            } else if c.sha256.trim().is_empty() {
+            } else if c.sha256.trim().len() != 64
+                || !c.sha256.trim().bytes().all(|b| b.is_ascii_hexdigit())
+            {
                 "no_hash"
             } else {
                 match actual_hashes.get(&c.file_name) {
@@ -2552,19 +2894,54 @@ pub fn integrity_report_json(project_json: &str, hashes_json: &str) -> String {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RemoteEntry {
     /// Full href (WebDAV) or key (S3), percent-decoded for WebDAV.
+    #[serde(default, deserialize_with = "de_null_string")]
     pub path: String,
     /// Final path segment.
+    #[serde(default, deserialize_with = "de_null_string")]
     pub name: String,
+    #[serde(default, deserialize_with = "de_null_bool")]
     pub is_dir: bool,
+    #[serde(default, deserialize_with = "de_null_i64")]
     pub size: i64,
 }
 
 fn xml_unescape(s: &str) -> String {
-    s.replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
-        .replace("&amp;", "&")
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(at) = rest.find('&') {
+        out.push_str(&rest[..at]);
+        let tail = &rest[at..];
+        let Some(semi) = tail.find(';') else {
+            out.push_str(tail);
+            return out;
+        };
+        let entity = &tail[1..semi];
+        let decoded = match entity {
+            "lt" => Some("<".to_string()),
+            "gt" => Some(">".to_string()),
+            "quot" => Some("\"".to_string()),
+            "apos" => Some("'".to_string()),
+            "amp" => Some("&".to_string()),
+            _ => entity
+                .strip_prefix("#x")
+                .or_else(|| entity.strip_prefix("#X"))
+                .and_then(|h| u32::from_str_radix(h, 16).ok())
+                .or_else(|| {
+                    entity
+                        .strip_prefix('#')
+                        .and_then(|d| d.parse::<u32>().ok())
+                })
+                .and_then(char::from_u32)
+                .map(|c| c.to_string()),
+        };
+        match decoded {
+            Some(d) => out.push_str(&d),
+            None => out.push_str(&tail[..=semi]),
+        }
+        rest = &tail[semi + 1..];
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Text of the first `<prefix:tag>...</prefix:tag>` (any namespace
@@ -2598,7 +2975,14 @@ fn xml_tag_text(block: &str, tag: &str) -> Option<String> {
                     .unwrap_or("")
             );
             let end = lower[close_angle..].find(&end_tag.to_lowercase())? + close_angle;
-            return Some(xml_unescape(block[close_angle + 1..end].trim()));
+            let inner = block[close_angle + 1..end].trim();
+            if let Some(cdata) = inner
+                .strip_prefix("<![CDATA[")
+                .and_then(|v| v.strip_suffix("]]>"))
+            {
+                return Some(cdata.to_string());
+            }
+            return Some(xml_unescape(inner));
         }
         search_from = close_angle + 1;
     }
@@ -2661,9 +3045,18 @@ pub fn parse_webdav_listing(xml: &str) -> Vec<RemoteEntry> {
         if path.is_empty() {
             continue;
         }
+        // A response whose only propstat is an error (404 for a
+        // missing property/file) is not a real entry.
+        let block_lower = block.to_lowercase();
+        if block_lower.contains(" 404")
+            && !block_lower.contains(" 200")
+            && !block_lower.contains(" 207")
+        {
+            continue;
+        }
         let is_dir = path.ends_with('/')
             || xml_tag_text(block, "resourcetype")
-                .map_or(false, |_| block.to_lowercase().contains("collection"));
+                .map_or(false, |v| v.to_lowercase().contains("collection"));
         let trimmed = path.trim_end_matches('/');
         let name = trimmed.rsplit('/').next().unwrap_or("").to_string();
         let size = xml_tag_text(block, "getcontentlength")
@@ -2684,11 +3077,22 @@ pub fn parse_webdav_listing(xml: &str) -> Vec<RemoteEntry> {
 pub fn parse_s3_listing(xml: &str) -> Vec<RemoteEntry> {
     let mut out = Vec::new();
     for (tag, is_dir) in [("Contents", false), ("CommonPrefixes", true)] {
-        let open = format!("<{tag}>");
+        let open = format!("<{tag}");
         let close = format!("</{tag}>");
         let mut from = 0;
         while let Some(rel) = xml[from..].find(&open) {
-            let start = from + rel + open.len();
+            let tag_start = from + rel;
+            // Next char must end the tag name (space, '>' or '/'),
+            // so <ContentsCount> is not a Contents element.
+            let after = xml[tag_start + open.len()..].chars().next();
+            if !matches!(after, Some('>') | Some(' ') | Some('/') | Some('\t')) {
+                from = tag_start + open.len();
+                continue;
+            }
+            let Some(gt_rel) = xml[tag_start..].find('>') else {
+                break;
+            };
+            let start = tag_start + gt_rel + 1;
             let Some(end_rel) = xml[start..].find(&close) else {
                 break;
             };
@@ -2750,8 +3154,11 @@ pub fn percent_encode_segment(segment: &str) -> String {
 /// has configured their server — SiteCam cannot make a private
 /// server public, and says so in the UI.
 pub fn server_file_url(server_type: &str, endpoint: &str, bucket: &str, key: &str) -> String {
-    let base = endpoint.trim().trim_end_matches('/');
+    let base = endpoint.trim();
+    let base = base.split(['?', '#']).next().unwrap_or(base);
+    let base = base.trim_end_matches('/');
     let encoded_key = key
+        .trim_matches('/')
         .split('/')
         .map(percent_encode_segment)
         .collect::<Vec<_>>()
@@ -2774,7 +3181,7 @@ pub fn format_bytes(bytes: i64) -> String {
     const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
     let mut value = bytes as f64;
     let mut unit = 0;
-    while value >= 1000.0 && unit < UNITS.len() - 1 {
+    while value >= 999.95 && unit < UNITS.len() - 1 {
         value /= 1000.0;
         unit += 1;
     }
@@ -2831,16 +3238,16 @@ pub struct CaptureFilter {
     pub from_at: Option<i64>,
     #[serde(default)]
     pub to_at: Option<i64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_string")]
     pub tag: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_string")]
     pub kind: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_bool")]
     pub favourites_only: bool,
     /// Author id or a case-insensitive substring of the author name.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_string")]
     pub author: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_string")]
     pub sort: String,
 }
 
@@ -2879,8 +3286,8 @@ impl CaptureFilter {
             && c.author_id != author
             && !c
                 .author_name
-                .to_ascii_lowercase()
-                .contains(&author.to_ascii_lowercase())
+                .to_lowercase()
+                .contains(&author.to_lowercase())
         {
             return false;
         }
@@ -2922,19 +3329,27 @@ pub fn filter_capture_ids_json(project_json: &str, filter_json: &str) -> String 
 /// `capture_id` is set for captures and capture comments.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SearchHit {
+    #[serde(default, deserialize_with = "de_null_string")]
     pub project_id: String,
+    #[serde(default, deserialize_with = "de_null_string")]
     pub project_name: String,
+    #[serde(default, deserialize_with = "de_null_string")]
     pub kind: String,
+    #[serde(default, deserialize_with = "de_null_string")]
     pub capture_id: String,
+    #[serde(default, deserialize_with = "de_null_string")]
     pub title: String,
+    #[serde(default, deserialize_with = "de_null_string")]
     pub snippet: String,
+    #[serde(default, deserialize_with = "de_null_i64")]
     pub score: i64,
+    #[serde(default, deserialize_with = "de_null_i64")]
     pub taken_at: i64,
 }
 
 fn search_tokens(query: &str) -> Vec<String> {
     query
-        .to_ascii_lowercase()
+        .to_lowercase()
         .split(|ch: char| !ch.is_alphanumeric())
         .filter(|t| !t.is_empty())
         .map(|t| t.to_string())
@@ -2947,7 +3362,7 @@ fn search_tokens(query: &str) -> Vec<String> {
 fn score_fields(fields: &[(&str, i64)], tokens: &[String], phrase: &str) -> i64 {
     let lowered: Vec<(String, i64)> = fields
         .iter()
-        .map(|(t, w)| (t.to_ascii_lowercase(), *w))
+        .map(|(t, w)| (t.to_lowercase(), *w))
         .collect();
     let mut score = 0i64;
     for token in tokens {
@@ -3163,16 +3578,23 @@ pub fn search_json(projects_json: &str, query: &str) -> String {
 /// across every project. Empty hashes never group.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DuplicateGroup {
+    #[serde(default, deserialize_with = "de_null_string")]
     pub sha256: String,
+    #[serde(default, deserialize_with = "de_null_vec")]
     pub captures: Vec<DuplicateCapture>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DuplicateCapture {
+    #[serde(default, deserialize_with = "de_null_string")]
     pub project_id: String,
+    #[serde(default, deserialize_with = "de_null_string")]
     pub project_name: String,
+    #[serde(default, deserialize_with = "de_null_string")]
     pub capture_id: String,
+    #[serde(default, deserialize_with = "de_null_string")]
     pub file_name: String,
+    #[serde(default, deserialize_with = "de_null_i64")]
     pub taken_at: i64,
 }
 
@@ -3182,7 +3604,7 @@ pub fn duplicate_groups(projects: &[Project]) -> Vec<DuplicateGroup> {
     for p in projects {
         for c in &p.captures {
             let hash = c.sha256.trim().to_ascii_lowercase();
-            if hash.is_empty() {
+            if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
                 continue;
             }
             by_hash.entry(hash).or_default().push(DuplicateCapture {
@@ -3292,6 +3714,7 @@ pub fn distance_bearing_text(lat1: f64, lon1: f64, lat2: f64, lon2: f64, imperia
         haversine_m(lat1, lon1, lat2, lon2),
         bearing_deg(lat1, lon1, lat2, lon2),
     ) {
+        (Some(m), _) if m < 1.0 => format!("{} \u{00b7} here", format_distance(m, imperial)),
         (Some(m), Some(b)) => format!(
             "{} \u{00b7} {} ({:.0}\u{00b0})",
             format_distance(m, imperial),
@@ -3320,7 +3743,7 @@ pub fn hash_pin(pin: &str, salt_hex: &str) -> String {
 }
 
 pub fn verify_pin(pin: &str, salt_hex: &str, expected_hex: &str) -> bool {
-    if !pin_valid(pin) || expected_hex.trim().is_empty() {
+    if !pin_valid(pin) || expected_hex.trim().is_empty() || salt_hex.trim().len() < 16 {
         return false;
     }
     let actual = hash_pin(pin, salt_hex);
@@ -3340,7 +3763,7 @@ pub fn verify_pin(pin: &str, salt_hex: &str, expected_hex: &str) -> bool {
 mod jni_bridge {
     use super::*;
     use jni::objects::{JClass, JString};
-    use jni::sys::jstring;
+    use jni::sys::{jboolean, jstring};
     use jni::JNIEnv;
 
     fn to_jstring(env: &mut JNIEnv, s: &str) -> jstring {
@@ -3367,9 +3790,9 @@ mod jni_bridge {
         taken_at: i64,
         lat: f64,
         lon: f64,
-        has_gps: bool,
+        has_gps: jboolean,
     ) -> jstring {
-        let (la, lo) = if has_gps {
+        let (la, lo) = if has_gps != 0 {
             (Some(lat), Some(lon))
         } else {
             (None, None)
@@ -3777,10 +4200,10 @@ mod jni_bridge {
         taken_at: i64,
         lat: f64,
         lon: f64,
-        has_gps: bool,
+        has_gps: jboolean,
         format: JString,
     ) -> jstring {
-        let (la, lo) = if has_gps {
+        let (la, lo) = if has_gps != 0 {
             (Some(lat), Some(lon))
         } else {
             (None, None)
@@ -3831,11 +4254,11 @@ mod jni_bridge {
         lon1: f64,
         lat2: f64,
         lon2: f64,
-        imperial: bool,
+        imperial: jboolean,
     ) -> jstring {
         to_jstring(
             &mut env,
-            &distance_bearing_text(lat1, lon1, lat2, lon2, imperial),
+            &distance_bearing_text(lat1, lon1, lat2, lon2, imperial != 0),
         )
     }
 
@@ -3858,11 +4281,11 @@ mod jni_bridge {
         pin: JString,
         salt_hex: JString,
         expected_hex: JString,
-    ) -> bool {
+    ) -> jboolean {
         let pin = from_jstring(&mut env, &pin);
         let salt = from_jstring(&mut env, &salt_hex);
         let expected = from_jstring(&mut env, &expected_hex);
-        verify_pin(&pin, &salt, &expected)
+        verify_pin(&pin, &salt, &expected) as jboolean
     }
 }
 
@@ -4520,14 +4943,15 @@ mod tests {
         form.items[1].done = true;
         form.items[5].value = "2026-12-20".into();
         assert!(form.is_complete(), "{:?}", form.validation_errors());
-        // 4 of 6 satisfied (optional reading + notes empty/ticked? reading set).
-        assert_eq!(form.completion_percent(), 83);
+        // Percent tracks required items: all required satisfied
+        // (one optional notes field is still empty).
+        assert_eq!(form.completion_percent(), 100);
         // Save-as-template round trip.
         let custom = form.to_template("t1", "My first fix");
         assert_eq!(custom.items.len(), 6);
         assert!(custom.items[0].required_photo);
         let json = form_validation_json(&serde_json::to_string(&form).unwrap());
-        assert!(json.contains("\"percent\":83"), "{json}");
+        assert!(json.contains("\"percent\":100"), "{json}");
         assert!(builtin_templates_json().contains("Snagging"));
     }
 
@@ -4666,7 +5090,7 @@ mod tests {
         let viewer = crew_member("v", "client", "client-viewer");
         assert!(viewer.is_viewer() && !viewer.can_write());
         assert_eq!(viewer.initials(), "C");
-        assert_eq!(crew_member("x", "  ", "boss").role_name(), "crew");
+        assert_eq!(crew_member("x", "  ", "boss").role_name(), "viewer"); // unknown = read-only
         assert_eq!(initials_of(""), "?");
         let mut bad = crew_member("b", "Bo", "crew");
         bad.colour = "red".into();
@@ -5201,9 +5625,9 @@ mod tests {
     fn duplicates_group_by_hash_across_projects() {
         let mut p = Project::new("p1", "One", 0);
         let mut a = capture("a", "", 10);
-        a.sha256 = "ABC".into();
+        a.sha256 = "A".repeat(64);
         let mut b = capture("b", "", 20);
-        b.sha256 = "abc".into();
+        b.sha256 = "a".repeat(64);
         let no_hash = capture("c", "", 30);
         let mut no_hash2 = capture("d", "", 40);
         no_hash2.sha256 = "  ".into();
@@ -5212,7 +5636,7 @@ mod tests {
         q.captures = vec![b, no_hash2];
         let groups = duplicate_groups(&[p.clone(), q]);
         assert_eq!(groups.len(), 1);
-        assert_eq!(groups[0].sha256, "abc");
+        assert_eq!(groups[0].sha256, "a".repeat(64));
         assert_eq!(groups[0].captures.len(), 2);
         assert_eq!(groups[0].captures[0].capture_id, "a"); // oldest first
         assert!(duplicate_groups(&[p]).is_empty());
@@ -5252,13 +5676,13 @@ mod tests {
         assert!(
             !pin_valid("123") && !pin_valid("123456789") && !pin_valid("12a4") && !pin_valid("")
         );
-        let hash = hash_pin("2468", "aabbcc");
+        let hash = hash_pin("2468", "aabbccddeeff0011");
         assert_eq!(hash.len(), 64);
-        assert!(verify_pin("2468", "aabbcc", &hash));
-        assert!(!verify_pin("2469", "aabbcc", &hash));
-        assert!(!verify_pin("2468", "ddeeff", &hash)); // salt matters
-        assert!(!verify_pin("2468", "aabbcc", ""));
-        assert_ne!(hash_pin("2468", "aabbcc"), hash_pin("2468", "ddeeff"));
+        assert!(verify_pin("2468", "aabbccddeeff0011", &hash));
+        assert!(!verify_pin("2469", "aabbccddeeff0011", &hash));
+        assert!(!verify_pin("2468", "ddeeff0011223344", &hash)); // salt matters
+        assert!(!verify_pin("2468", "aabbccddeeff0011", ""));
+        assert_ne!(hash_pin("2468", "aabbccddeeff0011"), hash_pin("2468", "ddeeff0011223344"));
     }
 
     #[test]
@@ -5318,5 +5742,186 @@ mod tests {
         assert_eq!(p.status, "active");
         assert!(p.captures.is_empty());
         assert!(p.invoices.is_empty());
+    }
+
+    #[test]
+    fn audit_null_and_missing_fields_parse() {
+        // Nulls and missing fields in old/hand-edited JSON must not
+        // kill the whole report.
+        let p = Project::from_json(
+            r#"{"id":"x","name":null,"captures":[{"id":"c1","file_name":"a.jpg","note":null,"tags":null}],"crew":[{"id":"m1","name":"Jo"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(p.captures.len(), 1);
+        assert_eq!(p.captures[0].note, "");
+        assert_eq!(p.crew[0].role_name(), "viewer");
+        assert!(report_html(&p).contains("a.jpg"));
+    }
+
+    #[test]
+    fn audit_display_file_prefers_original_over_thumbnail() {
+        let mut c = capture("c1", "", 0);
+        c.file_name = "IMG.jpg".into();
+        c.thumbnail_file = "IMG_thumb.jpg".into();
+        assert_eq!(c.display_file(), "IMG.jpg");
+        c.original_removed = true;
+        assert_eq!(c.display_file(), "IMG_thumb.jpg");
+        c.stamped_file = "IMG_stamped.jpg".into();
+        assert_eq!(c.display_file(), "IMG_stamped.jpg");
+    }
+
+    #[test]
+    fn audit_sanitize_unicode_and_long_names() {
+        assert_eq!(sanitize_segment("项目甲"), "项目甲");
+        assert_ne!(sanitize_segment("项目甲"), sanitize_segment("项目乙"));
+        assert_eq!(sanitize_segment("Café"), "Café");
+        assert_eq!(sanitize_segment(".."), "project");
+        assert_eq!(sanitize_segment(".hidden"), "hidden");
+        let long = format!("{}.jpg", "a".repeat(300));
+        let out = sanitize_segment(&long);
+        assert!(out.len() <= 120 && out.ends_with(".jpg"), "{out}");
+        let other = sanitize_segment(&format!("{}b.jpg", "a".repeat(300)));
+        assert_ne!(out, other);
+    }
+
+    #[test]
+    fn audit_extreme_timestamps_and_coords() {
+        assert_eq!(format_utc(i64::MAX).len(), 19);
+        assert_eq!(format_utc(i64::MIN).len(), 19);
+        assert_eq!(format_coords(Some(999.0), Some(0.0)), "no GPS");
+        assert_eq!(format_coords(Some(f64::NAN), Some(0.0)), "no GPS");
+    }
+
+    #[test]
+    fn audit_money_parse_and_invoice_validation() {
+        assert_eq!(parse_money_minor("£1,234.56"), Some(123456));
+        assert_eq!(parse_money_minor("1,2,3"), None);
+        assert_eq!(parse_money_minor("££5"), None);
+        assert_eq!(parse_money_minor("1 2"), None);
+        assert_eq!(parse_percent_bps("20%%"), None);
+        let mut inv = Invoice {
+            id: "i1".into(),
+            kind: "invoice".into(),
+            number: "INV-1".into(),
+            client: String::new(),
+            issue_date: "2026-12-20".into(),
+            due_date: "2026-12-01".into(),
+            status: "draft".into(),
+            currency: "£".into(),
+            items: vec![LineItem {
+                description: "Work".into(),
+                qty_milli: 1000,
+                unit_price_minor: 10000,
+            }],
+            tax_rate_bps: 2000,
+            discount_minor: 99999,
+            bank_details: String::new(),
+            notes: String::new(),
+            signoff_id: String::new(),
+            created_at: 0,
+            author_id: String::new(),
+            author_name: String::new(),
+        };
+        let errors = inv.validation_errors();
+        assert!(errors.iter().any(|e| e.contains("due date")), "{errors:?}");
+        assert!(errors.iter().any(|e| e.contains("discount")), "{errors:?}");
+        inv.due_date = "2027-01-01".into();
+        inv.discount_minor = 0;
+        assert!(inv.validation_errors().is_empty());
+        // Overflow saturates, never wraps to a small/negative total.
+        inv.items[0].qty_milli = i64::MAX;
+        inv.items[0].unit_price_minor = i64::MAX;
+        assert!(inv.totals().total_minor > 0);
+        assert!(!inv.validation_errors().is_empty());
+    }
+
+    #[test]
+    fn audit_form_optional_photo_and_template_flags() {
+        let t = parse_template_lines("T", "Done | check | photo\nSerial | text | required")
+            .unwrap();
+        assert!(t.items[0].required_photo && !t.items[0].required);
+        assert!(parse_template_lines("T", "Done | check | notrequired").is_err());
+        let mut form = FormInstance::from_template("f1", &t, 0);
+        form.items[0].done = true; // ticked without its photo
+        form.items[1].value = "ABC".into();
+        assert!(!form.is_complete());
+        assert!(form
+            .validation_errors()
+            .iter()
+            .any(|e| e.contains("needs a photo")));
+        assert!(!valid_ymd("2026-1-01"));
+        assert!(!valid_ymd("+202-01-01"));
+    }
+
+    #[test]
+    fn audit_zip_shapes_and_listings() {
+        assert!(validate_zip_entries(
+            &[
+                "project.json".into(),
+                "sitecam-manifest.json".into(),
+                "12:30.jpg".into()
+            ],
+            "project"
+        )
+        .is_ok());
+        assert!(validate_zip_entries(
+            &[
+                "project.json".into(),
+                "sitecam-manifest.json".into(),
+                "sub/evil.jpg".into()
+            ],
+            "project"
+        )
+        .is_err());
+        assert!(validate_zip_entries(
+            &[
+                "sitecam-backup.json".into(),
+                "projects/p1/project.json".into(),
+                "projects/p1/IMG.jpg".into(),
+                "branding/branding.json".into()
+            ],
+            "backup"
+        )
+        .is_ok());
+        assert!(validate_zip_entries(
+            &[
+                "sitecam-backup.json".into(),
+                "projects/p1/project.json".into(),
+                "shared_prefs/server.xml".into()
+            ],
+            "backup"
+        )
+        .is_err());
+        // A file merely named "collection..." is not a directory,
+        // and a 404 propstat is not an entry.
+        let xml = r#"<d:multistatus xmlns:d="DAV:">
+          <d:response><d:href>/dav/Proj/collection.jpg</d:href><d:propstat><d:prop><d:getcontentlength>10</d:getcontentlength><d:resourcetype/></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
+          <d:response><d:href>/dav/Proj/gone.jpg</d:href><d:propstat><d:prop/><d:status>HTTP/1.1 404 Not Found</d:status></d:propstat></d:response>
+        </d:multistatus>"#;
+        let entries = parse_webdav_listing(xml);
+        assert_eq!(entries.len(), 1);
+        assert!(!entries[0].is_dir);
+        assert_eq!(entries[0].name, "collection.jpg");
+        let s3 = parse_s3_listing(
+            "<ListBucketResult><Contents><Key>a&amp;b.jpg</Key><Size>5</Size></Contents></ListBucketResult>",
+        );
+        assert_eq!(s3[0].name, "a&b.jpg");
+    }
+
+    #[test]
+    fn audit_report_src_encoding_and_sync_hash_case() {
+        let mut p = Project::new("p1", "Job", 0);
+        let mut c = capture("c1", "", 0);
+        c.file_name = "my photo #1.jpg".into();
+        c.sha256 = "x".into();
+        p.captures.push(c);
+        let html = report_html(&p);
+        assert!(html.contains("src=\"my%20photo%20%231.jpg\""), "{html}");
+        assert_eq!(
+            decide_sync_state("ABC", "abc", "", "", 0, 0),
+            SyncDecision::UpToDate
+        );
+        assert_eq!(format_bytes(999_999), "1.0 MB");
+        assert!(distance_bearing_text(51.5, -0.12, 51.5, -0.12, false).contains("here"));
     }
 }

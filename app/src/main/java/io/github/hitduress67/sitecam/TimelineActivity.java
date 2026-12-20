@@ -23,6 +23,12 @@ import java.util.Locale;
  */
 public class TimelineActivity extends Activity {
     static final String EXTRA_PROJECT_ID = "project_id";
+    private static final int MAX_ENTRIES = 500;
+
+    private LinearLayout root;
+    private String onlyProjectId;
+    private boolean built;
+    private int loadGeneration;
 
     private static final class Entry {
         long at;
@@ -35,23 +41,81 @@ public class TimelineActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        String onlyProjectId = getIntent().getStringExtra(EXTRA_PROJECT_ID);
+        onlyProjectId = getIntent().getStringExtra(EXTRA_PROJECT_ID);
         ScrollView scroll = new ScrollView(this);
         scroll.setBackgroundColor(Ui.BG);
-        LinearLayout root = new LinearLayout(this);
+        root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setPadding(48, 48, 48, 48);
         scroll.addView(root);
         setContentView(scroll);
+        AppLock.install(getApplication());
+        show();
+        built = true;
+    }
 
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (built) show();
+    }
+
+    private void show() {
+        root.removeAllViews();
+        root.addView(Ui.text(this, "Timeline", 26, Ui.TEXT));
+        if (onlyProjectId != null && !onlyProjectId.isEmpty()
+                && ProjectStore.load(this, onlyProjectId) == null) {
+            root.addView(Ui.text(this,
+                    "That project is no longer on this phone.",
+                    15, Ui.MUTED));
+            root.addView(Ui.button(this, "Show all projects", v -> {
+                onlyProjectId = null;
+                show();
+            }));
+            root.addView(Ui.button(this, "← Back", v -> finish()));
+            return;
+        }
+        root.addView(Ui.text(this,
+                onlyProjectId == null
+                        ? "Captures and activity across all projects."
+                        : "Captures and activity in this project.",
+                14, Ui.MUTED));
+        root.addView(Ui.text(this, "Loading…", 15, Ui.MUTED));
+        root.addView(Ui.button(this, "← Back", v -> finish()));
+        // Collecting every project parses every project.json;
+        // that belongs off the UI thread.
+        int generation = ++loadGeneration;
+        String projectId = onlyProjectId;
+        new Thread(() -> {
+            List<Entry> entries = collect(projectId);
+            int total = entries.size();
+            List<Entry> shown = total > MAX_ENTRIES
+                    ? new ArrayList<>(entries.subList(0, MAX_ENTRIES))
+                    : entries;
+            runOnUiThread(() -> {
+                if (generation != loadGeneration
+                        || isFinishing() || isDestroyed()) {
+                    return;
+                }
+                render(shown, total);
+            });
+        }).start();
+    }
+
+    private void render(List<Entry> entries, int total) {
+        root.removeAllViews();
         root.addView(Ui.text(this, "Timeline", 26, Ui.TEXT));
         root.addView(Ui.text(this,
                 onlyProjectId == null
                         ? "Captures and activity across all projects."
                         : "Captures and activity in this project.",
                 14, Ui.MUTED));
-
-        List<Entry> entries = collect(onlyProjectId);
+        if (total > entries.size()) {
+            root.addView(Ui.text(this,
+                    "Showing the latest " + entries.size() + " of "
+                            + total + " entries.",
+                    14, Ui.ACCENT));
+        }
         if (entries.isEmpty()) {
             root.addView(Ui.text(this,
                     "Nothing yet. Captures, comments, forms, invoices, "
@@ -64,14 +128,22 @@ public class TimelineActivity extends Activity {
         SimpleDateFormat timeFormat =
                 new SimpleDateFormat("HH:mm", Locale.US);
         for (Entry entry : entries) {
-            String day = dayFormat.format(new Date(entry.at * 1000));
+            // taken_at/created_at of 0 (or negative) is "unknown",
+            // not 1 January 1970.
+            String day = entry.at > 0
+                    ? dayFormat.format(new Date(entry.at * 1000))
+                    : "unknown";
             if (!day.equals(currentDay)) {
                 currentDay = day;
-                root.addView(Ui.text(this, dayLabel(entry.at, day),
+                root.addView(Ui.text(this,
+                        entry.at > 0 ? dayLabel(entry.at, day)
+                                : "Date unknown",
                         19, Ui.ACCENT));
             }
-            String label = timeFormat.format(new Date(entry.at * 1000))
-                    + " · " + entry.label
+            String label = (entry.at > 0
+                    ? timeFormat.format(new Date(entry.at * 1000))
+                            + " · "
+                    : "") + entry.label
                     + (onlyProjectId == null
                             ? "\n" + entry.projectName : "");
             root.addView(Ui.button(this, label, v -> open(entry)));
@@ -134,7 +206,13 @@ public class TimelineActivity extends Activity {
                     entry.at = event.optLong("created_at");
                     entry.projectId = project.optString("id");
                     entry.projectName = project.optString("name");
-                    entry.captureId = event.optString("capture_id");
+                    // An event for a since-deleted capture opens
+                    // the project, not a dead viewer.
+                    String eventCaptureId = event.optString("capture_id");
+                    entry.captureId = !eventCaptureId.isEmpty()
+                            && ProjectStore.findCapture(project,
+                                    eventCaptureId) != null
+                            ? eventCaptureId : "";
                     String actor = event.optString("actor_name");
                     entry.label = "• " + event.optString("detail")
                             + (actor.isEmpty() ? "" : " — " + actor);
@@ -142,10 +220,10 @@ public class TimelineActivity extends Activity {
                 }
             }
         }
-        entries.sort((a, b) -> Long.compare(b.at, a.at));
-        if (entries.size() > 500) {
-            return new ArrayList<>(entries.subList(0, 500));
-        }
+        // Unknown dates (0) sort last, under "Date unknown".
+        entries.sort((a, b) -> Long.compare(
+                b.at > 0 ? b.at : Long.MIN_VALUE,
+                a.at > 0 ? a.at : Long.MIN_VALUE));
         return entries;
     }
 

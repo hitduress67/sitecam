@@ -29,10 +29,14 @@ final class ActivityLog {
             }
             JSONObject event = new JSONObject();
             event.put("id", UUID.randomUUID().toString());
-            event.put("kind", kind);
+            event.put("kind", kind == null ? "project" : kind);
             event.put("actor_id", CrewStore.currentId(context));
             event.put("actor_name", CrewStore.currentName(context));
-            event.put("detail", detail == null ? "" : detail);
+            String cleanDetail = detail == null ? "" : detail.trim();
+            if (cleanDetail.length() > 500) {
+                cleanDetail = cleanDetail.substring(0, 500) + "…";
+            }
+            event.put("detail", cleanDetail);
             event.put("capture_id", captureId == null ? "" : captureId);
             event.put("created_at", System.currentTimeMillis() / 1000);
             activity.put(event);
@@ -44,12 +48,19 @@ final class ActivityLog {
     /** Load a project, append an event and save it. */
     static void log(Context context, String projectId, String kind,
                     String detail, String captureId) {
-        JSONObject project = ProjectStore.load(context, projectId);
-        if (project == null) return;
-        append(context, project, kind, detail, captureId);
-        try {
-            ProjectStore.save(context, project);
-        } catch (Exception ignored) {
+        // Serialised load-modify-save: a log event must never
+        // overwrite a concurrent edit with a stale project copy.
+        // saveRaw (no updated_at bump): merely logging an upload/
+        // share is not a project edit and must not win sync
+        // last-write-wins over real changes from another phone.
+        synchronized (ProjectStore.LOCK) {
+            JSONObject project = ProjectStore.load(context, projectId);
+            if (project == null) return;
+            append(context, project, kind, detail, captureId);
+            try {
+                ProjectStore.saveRaw(context, project);
+            } catch (Exception ignored) {
+            }
         }
     }
 }

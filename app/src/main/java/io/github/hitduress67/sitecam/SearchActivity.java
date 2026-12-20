@@ -27,6 +27,9 @@ public class SearchActivity extends Activity {
     private LinearLayout root;
     private EditText queryField;
     private LinearLayout results;
+    /** Only the newest search may paint results. */
+    private int searchGeneration;
+    private boolean searched;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -38,6 +41,7 @@ public class SearchActivity extends Activity {
         root.setPadding(48, 48, 48, 48);
         scroll.addView(root);
         setContentView(scroll);
+        AppLock.install(getApplication());
 
         root.addView(Ui.text(this, "Search", 26, Ui.TEXT));
         root.addView(Ui.text(this,
@@ -57,6 +61,17 @@ public class SearchActivity extends Activity {
             return false;
         });
         root.addView(Ui.button(this, "🔍 Search", v -> runSearch()));
+        root.addView(Ui.button(this, "✕ Clear search", v -> {
+            searchGeneration++;
+            searched = false;
+            queryField.setText("");
+            results.removeAllViews();
+            results.addView(Ui.text(this,
+                    "Type a word or two. Every word must match; the "
+                            + "best matches come first.",
+                    15, Ui.MUTED));
+            queryField.requestFocus();
+        }));
         results = new LinearLayout(this);
         results.setOrientation(LinearLayout.VERTICAL);
         root.addView(results);
@@ -65,21 +80,78 @@ public class SearchActivity extends Activity {
                         + "matches come first.",
                 15, Ui.MUTED));
         root.addView(Ui.button(this, "← Back", v -> finish()));
+        if (savedInstanceState != null) {
+            String restored = savedInstanceState.getString("query", "");
+            if (!restored.isEmpty()) {
+                queryField.setText(restored);
+                runSearch();
+            }
+        }
+    }
+
+    @Override
+    protected void onSaveInstanceState(Bundle outState) {
+        super.onSaveInstanceState(outState);
+        if (queryField != null) {
+            outState.putString("query",
+                    queryField.getText().toString());
+        }
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        // Data may have changed while a hit was open (capture
+        // edited/deleted, comment added): re-run rather than show
+        // stale results.
+        if (searched && queryField != null
+                && !queryField.getText().toString().trim().isEmpty()) {
+            runSearch();
+        }
     }
 
     private void runSearch() {
         String query = queryField.getText().toString().trim();
+        int generation = ++searchGeneration;
         results.removeAllViews();
         if (query.isEmpty()) {
+            searched = false;
             results.addView(Ui.text(this,
                     "Type something to search for first.", 15, Ui.MUTED));
             return;
         }
+        searched = true;
         results.addView(Ui.text(this, "Searching…", 15, Ui.MUTED));
         new Thread(() -> {
-            String json = Native.searchJson(
-                    ProjectStore.allProjectsJson(this), query);
-            runOnUiThread(() -> showResults(query, json));
+            String json;
+            String failure = null;
+            try {
+                json = Native.searchJson(
+                        ProjectStore.allProjectsJson(this), query);
+            } catch (Exception e) {
+                json = null;
+                failure = e.getMessage();
+            }
+            String resultJson = json;
+            String resultFailure = failure;
+            runOnUiThread(() -> {
+                // A slower earlier search must not overwrite a
+                // newer one's results.
+                if (generation != searchGeneration
+                        || isFinishing() || isDestroyed()) {
+                    return;
+                }
+                if (resultJson == null) {
+                    results.removeAllViews();
+                    results.addView(Ui.text(this,
+                            "Search failed"
+                                    + (resultFailure == null ? "."
+                                            : ": " + resultFailure),
+                            15, Ui.DESTRUCTIVE));
+                    return;
+                }
+                showResults(query, resultJson);
+            });
         }).start();
     }
 
@@ -98,24 +170,31 @@ public class SearchActivity extends Activity {
                     15, Ui.MUTED));
             return;
         }
-        results.addView(Ui.text(this,
-                hits.length() + " match(es) for “" + query + "”",
-                15, Ui.ACCENT));
         Map<String, List<JSONObject>> grouped = new LinkedHashMap<>();
         grouped.put("project", new ArrayList<>());
         grouped.put("capture", new ArrayList<>());
         grouped.put("comment", new ArrayList<>());
         grouped.put("invoice", new ArrayList<>());
+        List<JSONObject> other = new ArrayList<>();
+        int shown = 0;
         for (int i = 0; i < hits.length(); i++) {
             JSONObject hit = hits.optJSONObject(i);
             if (hit == null) continue;
             List<JSONObject> bucket = grouped.get(hit.optString("kind"));
-            if (bucket != null) bucket.add(hit);
+            // Unknown kinds are shown under Other, never counted
+            // in the header and then silently dropped.
+            if (bucket == null) bucket = other;
+            bucket.add(hit);
+            shown++;
         }
+        results.addView(Ui.text(this,
+                shown + " match(es) for “" + query + "”",
+                15, Ui.ACCENT));
         addGroup("Projects", grouped.get("project"));
         addGroup("Captures", grouped.get("capture"));
         addGroup("Comments", grouped.get("comment"));
         addGroup("Estimates & invoices", grouped.get("invoice"));
+        addGroup("Other", other);
     }
 
     private void addGroup(String heading, List<JSONObject> hits) {
@@ -134,8 +213,30 @@ public class SearchActivity extends Activity {
         String projectId = hit.optString("project_id");
         String captureId = hit.optString("capture_id");
         String kind = hit.optString("kind");
-        if (!captureId.isEmpty()
-                && ("capture".equals(kind) || "comment".equals(kind))) {
+        if (projectId == null || projectId.isEmpty()
+                || ProjectStore.load(this, projectId) == null) {
+            // No dead end: say so and land on the project list.
+            android.widget.Toast.makeText(this,
+                    "That project is no longer on this phone.",
+                    android.widget.Toast.LENGTH_LONG).show();
+            Intent intent = new Intent(this, MainActivity.class);
+            intent.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP
+                    | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+            startActivity(intent);
+            finish();
+            return;
+        }
+        if ("comment".equals(kind)) {
+            // A comment hit opens the comments, not the viewer.
+            Intent intent = new Intent(this, FeedActivity.class);
+            intent.putExtra(FeedActivity.EXTRA_PROJECT_ID, projectId);
+            if (!captureId.isEmpty()) {
+                intent.putExtra(FeedActivity.EXTRA_CAPTURE_ID, captureId);
+            }
+            startActivity(intent);
+            return;
+        }
+        if (!captureId.isEmpty() && "capture".equals(kind)) {
             Intent intent = new Intent(this, PhotoViewerActivity.class);
             intent.putExtra(PhotoViewerActivity.EXTRA_PROJECT_ID, projectId);
             intent.putExtra(PhotoViewerActivity.EXTRA_CAPTURE_ID, captureId);

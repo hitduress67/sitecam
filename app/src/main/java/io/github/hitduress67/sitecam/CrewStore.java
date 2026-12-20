@@ -34,6 +34,9 @@ final class CrewStore {
             "#8777D9", "#00B8D9", "#FFAB00", "#FF8B00",
     };
 
+    private static final Object LOCK = new Object();
+    private static final int MAX_MEMBERS = 200;
+
     private CrewStore() {}
 
     private static File file(Context context) {
@@ -43,13 +46,23 @@ final class CrewStore {
     /** {members: [...], current_id: "..."}; creates a default admin
      *  profile ("Me") on first use so author stamping always works. */
     static JSONObject load(Context context) {
+        synchronized (LOCK) {
+            return loadLocked(context);
+        }
+    }
+
+    private static JSONObject loadLocked(Context context) {
         try {
             File f = file(context);
             if (f.exists()) {
                 JSONObject root = ProjectStore.readJsonObject(f);
-                if (root != null && root.optJSONArray("members") != null
-                        && root.optJSONArray("members").length() > 0) {
-                    return root;
+                if (root != null && root.optJSONArray("members") != null) {
+                    JSONArray clean = sanitiseMembers(
+                            root.optJSONArray("members"));
+                    if (clean.length() > 0) {
+                        root.put("members", clean);
+                        return root;
+                    }
                 }
             }
         } catch (Exception ignored) {
@@ -68,33 +81,84 @@ final class CrewStore {
         return root;
     }
 
-    static void save(Context context, JSONObject root) {
-        try {
-            ProjectStore.writeText(file(context), root.toString(2));
-        } catch (Exception ignored) {
+    /** False when the write failed (callers should say so). */
+    static boolean save(Context context, JSONObject root) {
+        synchronized (LOCK) {
+            try {
+                ProjectStore.writeText(file(context), root.toString(2));
+                return true;
+            } catch (Exception e) {
+                android.util.Log.e("SiteCam", "crew save failed", e);
+                return false;
+            }
         }
+    }
+
+    /**
+     * Drop malformed/duplicate members from a loaded or imported
+     * crew list and normalise roles/colours/names. Empty ids and
+     * duplicate ids are dropped (they would make "current user"
+     * ambiguous); unknown roles become viewer, never crew.
+     */
+    static JSONArray sanitiseMembers(JSONArray members) {
+        JSONArray out = new JSONArray();
+        if (members == null) return out;
+        java.util.Set<String> seen = new java.util.HashSet<>();
+        for (int i = 0; i < members.length() && out.length() < MAX_MEMBERS;
+                i++) {
+            JSONObject m = members.optJSONObject(i);
+            if (m == null) continue;
+            String id = m.optString("id").trim();
+            if (id.isEmpty() || !seen.add(id)) continue;
+            try {
+                JSONObject clean = new JSONObject();
+                clean.put("id", id);
+                String name = m.optString("name").trim();
+                clean.put("name", name.isEmpty() ? "Crew member"
+                        : name.substring(0, Math.min(name.length(), 80)));
+                clean.put("role", normaliseRole(m.optString("role")));
+                String colour = m.optString("colour", COLOURS[0]).trim();
+                clean.put("colour",
+                        colour.matches("#[0-9A-Fa-f]{6}")
+                                ? colour : COLOURS[0]);
+                clean.put("created_at", m.optLong("created_at"));
+                out.put(clean);
+            } catch (Exception ignored) {
+            }
+        }
+        return out;
     }
 
     static JSONObject newMember(String name, String role, String colour)
             throws Exception {
         JSONObject member = new JSONObject();
         member.put("id", UUID.randomUUID().toString());
-        member.put("name", name == null || name.trim().isEmpty()
-                ? "Crew member" : name.trim());
+        String cleanName = name == null ? "" : name.trim();
+        member.put("name", cleanName.isEmpty() ? "Crew member"
+                : cleanName.substring(0, Math.min(cleanName.length(), 80)));
         member.put("role", normaliseRole(role));
-        member.put("colour", colour == null ? COLOURS[0] : colour);
+        member.put("colour", colour != null
+                && colour.trim().matches("#[0-9A-Fa-f]{6}")
+                ? colour.trim() : COLOURS[0]);
         member.put("created_at", System.currentTimeMillis() / 1000);
         return member;
     }
 
     static String normaliseRole(String role) {
-        if (role == null) return ROLE_CREW;
+        if (role == null) return ROLE_VIEWER;
         switch (role.trim().toLowerCase(java.util.Locale.US)) {
             case "admin": return ROLE_ADMIN;
-            case "viewer":
-            case "client":
-            case "client-viewer": return ROLE_VIEWER;
-            default: return ROLE_CREW;
+            case "crew": return ROLE_CREW;
+            default: return ROLE_VIEWER;
+        }
+    }
+
+    /** Privilege rank for anti-escalation checks. */
+    static int roleRank(String role) {
+        switch (normaliseRole(role)) {
+            case ROLE_ADMIN: return 2;
+            case ROLE_CREW: return 1;
+            default: return 0;
         }
     }
 
@@ -147,7 +211,7 @@ final class CrewStore {
 
     static String currentRole(Context context) {
         JSONObject me = current(context);
-        return me == null ? ROLE_ADMIN
+        return me == null ? ROLE_VIEWER
                 : normaliseRole(me.optString("role"));
     }
 
@@ -182,6 +246,7 @@ final class CrewStore {
     }
 
     static int colourOf(JSONObject member) {
+        if (member == null) return Color.rgb(0xE0, 0x8A, 0x3C);
         try {
             return Color.parseColor(member.optString("colour", COLOURS[0]));
         } catch (Exception e) {
@@ -201,60 +266,97 @@ final class CrewStore {
      */
     static void mergeWithProject(Context context, JSONObject project) {
         if (project == null) return;
-        try {
-            JSONObject root = load(context);
-            JSONArray local = root.optJSONArray("members");
-            if (local == null) {
-                local = new JSONArray();
-                root.put("members", local);
-            }
-            java.util.Set<String> tombstones = new java.util.HashSet<>();
-            for (JSONArray source : new JSONArray[]{
-                    root.optJSONArray("deleted_ids"),
-                    project.optJSONArray("crew_deleted")}) {
-                if (source == null) continue;
-                for (int i = 0; i < source.length(); i++) {
-                    tombstones.add(source.optString(i));
+        synchronized (LOCK) {
+            try {
+                JSONObject root = load(context);
+                JSONArray local = sanitiseMembers(
+                        root.optJSONArray("members"));
+                String currentId = root.optString("current_id");
+                java.util.Set<String> tombstones =
+                        new java.util.HashSet<>();
+                for (JSONArray source : new JSONArray[]{
+                        root.optJSONArray("deleted_ids"),
+                        project.optJSONArray("crew_deleted")}) {
+                    if (source == null) continue;
+                    for (int i = 0; i < source.length()
+                            && tombstones.size() < 1000; i++) {
+                        String id = source.optString(i).trim();
+                        if (!id.isEmpty()) tombstones.add(id);
+                    }
                 }
-            }
-            JSONArray snapshot = project.optJSONArray("crew");
-            if (snapshot == null) snapshot = new JSONArray();
-            java.util.Map<String, JSONObject> byId =
-                    new java.util.LinkedHashMap<>();
-            for (int i = 0; i < snapshot.length(); i++) {
-                JSONObject m = snapshot.optJSONObject(i);
-                if (m != null && !tombstones.contains(m.optString("id"))) {
-                    byId.put(m.optString("id"),
-                            new JSONObject(m.toString()));
+                // An imported/synced snapshot must never delete
+                // this phone's current user or its last admin —
+                // that would silently hand the phone to whoever
+                // wrote the snapshot (their profile would become
+                // current). Local deletions already removed the
+                // member locally, so protecting these two loses
+                // nothing legitimate.
+                tombstones.remove(currentId);
+                int localAdmins = 0;
+                String lastAdminId = "";
+                for (int i = 0; i < local.length(); i++) {
+                    JSONObject m = local.optJSONObject(i);
+                    if (m != null && ROLE_ADMIN.equals(
+                            normaliseRole(m.optString("role")))
+                            && !tombstones.contains(m.optString("id"))) {
+                        localAdmins++;
+                        lastAdminId = m.optString("id");
+                    }
                 }
-            }
-            for (int i = 0; i < local.length(); i++) {
-                JSONObject m = local.optJSONObject(i);
-                if (m != null && !tombstones.contains(m.optString("id"))) {
-                    byId.put(m.optString("id"),
-                            new JSONObject(m.toString()));
+                if (localAdmins <= 1 && !lastAdminId.isEmpty()) {
+                    tombstones.remove(lastAdminId);
                 }
+                JSONArray snapshot = sanitiseMembers(
+                        project.optJSONArray("crew"));
+                java.util.Map<String, JSONObject> byId =
+                        new java.util.LinkedHashMap<>();
+                for (int i = 0; i < snapshot.length(); i++) {
+                    JSONObject m = snapshot.optJSONObject(i);
+                    if (m != null
+                            && !tombstones.contains(m.optString("id"))) {
+                        byId.put(m.optString("id"), m);
+                    }
+                }
+                for (int i = 0; i < local.length(); i++) {
+                    JSONObject m = local.optJSONObject(i);
+                    if (m != null
+                            && !tombstones.contains(m.optString("id"))) {
+                        byId.put(m.optString("id"), m);
+                    }
+                }
+                if (byId.isEmpty()) return;
+                JSONArray merged = new JSONArray();
+                for (JSONObject m : byId.values()) merged.put(m);
+                JSONArray deleted = new JSONArray();
+                for (String id : tombstones) deleted.put(id);
+                root.put("members", merged);
+                root.put("deleted_ids", deleted);
+                if (!byId.containsKey(currentId)) {
+                    // Prefer a surviving local profile over an
+                    // imported one as the new current user.
+                    String fallback = merged.getJSONObject(0)
+                            .optString("id");
+                    for (int i = 0; i < local.length(); i++) {
+                        JSONObject m = local.optJSONObject(i);
+                        if (m != null && byId.containsKey(
+                                m.optString("id"))) {
+                            fallback = m.optString("id");
+                            break;
+                        }
+                    }
+                    root.put("current_id", fallback);
+                }
+                save(context, root);
+                project.put("crew", new JSONArray(merged.toString()));
+                project.put("crew_deleted", deleted);
+            } catch (Exception ignored) {
             }
-            JSONArray merged = new JSONArray();
-            for (JSONObject m : byId.values()) merged.put(m);
-            JSONArray deleted = new JSONArray();
-            for (String id : tombstones) deleted.put(id);
-            root.put("members", merged);
-            root.put("deleted_ids", deleted);
-            if (!byId.containsKey(root.optString("current_id"))
-                    && merged.length() > 0) {
-                root.put("current_id",
-                        merged.getJSONObject(0).optString("id"));
-            }
-            save(context, root);
-            project.put("crew", new JSONArray(merged.toString()));
-            project.put("crew_deleted", deleted);
-        } catch (Exception ignored) {
         }
     }
 
     /** Record a deleted profile id so snapshots cannot revive it. */
     static void tombstone(Context context, String memberId) {
+        if (memberId == null || memberId.isEmpty()) return;
         JSONObject root = load(context);
         try {
             JSONArray deleted = root.optJSONArray("deleted_ids");

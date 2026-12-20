@@ -60,6 +60,8 @@ public class ZoomImageView extends ImageView {
     public ZoomImageView(Context context) {
         super(context);
         setScaleType(ScaleType.MATRIX);
+        setContentDescription("Photo. Pinch to zoom, double-tap to "
+                + "toggle zoom, swipe for previous or next.");
         scaleDetector = new ScaleGestureDetector(context,
                 new ScaleGestureDetector.SimpleOnScaleGestureListener() {
                     @Override
@@ -98,7 +100,8 @@ public class ZoomImageView extends ImageView {
                     @Override
                     public boolean onFling(MotionEvent e1, MotionEvent e2,
                                            float velocityX, float velocityY) {
-                        if (swipeListener == null || scale > fitScale * 1.05f) {
+                        if (e1 == null || e2 == null || swipeListener == null
+                                || scale > fitScale * 1.05f) {
                             return false;
                         }
                         float dx = e2.getX() - e1.getX();
@@ -121,12 +124,37 @@ public class ZoomImageView extends ImageView {
     @Override
     protected void onSizeChanged(int w, int h, int oldw, int oldh) {
         super.onSizeChanged(w, h, oldw, oldh);
-        fitToView();
+        // A caption wrapping or an overlay resizing must not throw
+        // away the user's zoom; only an unzoomed view refits.
+        if (scale <= fitScale * 1.05f || getDrawable() == null) {
+            fitToView();
+        } else {
+            float relative = fitScale == 0 ? 1f : scale / fitScale;
+            Drawable drawable = getDrawable();
+            int dw = drawable.getIntrinsicWidth();
+            int dh = drawable.getIntrinsicHeight();
+            if (dw > 0 && dh > 0 && w > 0 && h > 0) {
+                fitScale = Math.min((float) w / dw, (float) h / dh);
+                float target = clamp(fitScale * relative,
+                        fitScale, fitScale * 6f);
+                float factor = scale == 0 ? 1f : target / scale;
+                scale = target;
+                matrix.postScale(factor, factor, w / 2f, h / 2f);
+                clampTranslation();
+                setImageMatrix(matrix);
+            }
+        }
     }
 
     @Override
     public void setImageBitmap(android.graphics.Bitmap bitmap) {
         super.setImageBitmap(bitmap);
+        if (bitmap == null) {
+            scale = fitScale;
+            matrix.reset();
+            setImageMatrix(matrix);
+            return;
+        }
         fitToView();
     }
 
@@ -177,6 +205,10 @@ public class ZoomImageView extends ImageView {
                 dragging = true;
                 break;
             case MotionEvent.ACTION_POINTER_DOWN:
+                dragging = false;
+                break;
+            case MotionEvent.ACTION_POINTER_UP:
+                // Remaining finger must not jump the pan.
                 dragging = false;
                 break;
             case MotionEvent.ACTION_MOVE:

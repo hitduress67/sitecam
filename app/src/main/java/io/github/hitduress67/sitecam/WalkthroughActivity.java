@@ -45,6 +45,9 @@ public class WalkthroughActivity extends Activity {
     private ZoomImageView image;
     private TextView caption;
     private Button playButton;
+    private Button prevButton;
+    private Button nextButton;
+    private Button playVideoButton;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Runnable advance = () -> {
         if (!playing) return;
@@ -59,9 +62,11 @@ public class WalkthroughActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        AppLock.install(getApplication());
         projectId = getIntent().getStringExtra(EXTRA_PROJECT_ID);
         String sequenceId = getIntent().getStringExtra(EXTRA_SEQUENCE_ID);
-        JSONObject project = ProjectStore.load(this, projectId);
+        JSONObject project = projectId == null ? null
+                : ProjectStore.load(this, projectId);
         JSONObject sequence = null;
         JSONArray sequences = project == null ? null
                 : project.optJSONArray("sequences");
@@ -82,7 +87,7 @@ public class WalkthroughActivity extends Activity {
             if (ids != null) {
                 for (int i = 0; i < ids.length(); i++) {
                     String id = ids.optString(i);
-                    if (!seen.add(id)) continue;
+                    if (id.isEmpty() || !seen.add(id)) continue;
                     JSONObject c = ProjectStore.findCapture(project, id);
                     if (c != null) captures.add(c);
                 }
@@ -118,15 +123,61 @@ public class WalkthroughActivity extends Activity {
         caption.setPadding(24, 12, 24, 12);
         root.addView(caption);
 
+        playVideoButton = button("▶ Play video", v -> playCurrentVideo());
+        // button() weights for a horizontal row; this one is full-width.
+        LinearLayout.LayoutParams playLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        playLp.setMargins(24, 0, 24, 8);
+        playVideoButton.setLayoutParams(playLp);
+        playVideoButton.setVisibility(android.view.View.GONE);
+        root.addView(playVideoButton);
+
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
-        row.addView(button("← Prev", v -> step(-1)));
+        prevButton = button("← Prev", v -> step(-1));
+        row.addView(prevButton);
         playButton = button("▶ Play", v -> setPlaying(!playing));
         row.addView(playButton);
-        row.addView(button("Next →", v -> step(1)));
+        nextButton = button("Next →", v -> step(1));
+        row.addView(nextButton);
         root.addView(row);
         setContentView(root);
-        show(0);
+        int start = savedInstanceState == null ? 0
+                : savedInstanceState.getInt("index", 0);
+        show(Math.max(0, Math.min(captures.size() - 1, start)));
+    }
+
+    @Override
+    protected void onSaveInstanceState(android.os.Bundle outState) {
+        super.onSaveInstanceState(outState);
+        outState.putInt("index", index);
+    }
+
+    private void playCurrentVideo() {
+        if (index < 0 || index >= captures.size()) return;
+        JSONObject capture = captures.get(index);
+        File file = new File(ProjectStore.projectDir(this, projectId),
+                capture.optString("file_name"));
+        if (!file.exists() || file.length() == 0) {
+            Toast.makeText(this, "Video file is not on this phone "
+                    + "(it may have been removed after upload).",
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
+        android.content.Intent intent = new android.content.Intent(
+                android.content.Intent.ACTION_VIEW);
+        intent.setDataAndType(ProofProvider.uriFor(projectId,
+                capture.optString("file_name")), "video/mp4");
+        intent.addFlags(
+                android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        try {
+            AppLock.beginExternalActivity();
+            startActivity(intent);
+        } catch (Exception e) {
+            Toast.makeText(this, "No video player found.",
+                    Toast.LENGTH_LONG).show();
+        }
     }
 
     private Button button(String label, android.view.View.OnClickListener click) {
@@ -143,18 +194,27 @@ public class WalkthroughActivity extends Activity {
     }
 
     private void step(int delta) {
+        int target = index + delta;
+        if (target < 0 || target >= captures.size()) return;
         setPlaying(false);
-        show(Math.max(0, Math.min(captures.size() - 1, index + delta)));
+        show(target);
     }
 
     private void setPlaying(boolean play) {
         playing = play;
         handler.removeCallbacks(advance);
-        if (playButton != null) playButton.setText(play ? "⏸ Pause" : "▶ Play");
+        updatePlayLabel();
         if (play) {
             if (index + 1 >= captures.size()) show(0);
             handler.postDelayed(advance, SLIDE_MS);
         }
+    }
+
+    private void updatePlayLabel() {
+        if (playButton == null) return;
+        playButton.setText(playing ? "⏸ Pause"
+                : index + 1 >= captures.size() && captures.size() > 1
+                        ? "↺ Replay" : "▶ Play");
     }
 
     private void show(int newIndex) {
@@ -171,18 +231,34 @@ public class WalkthroughActivity extends Activity {
         if (!capture.optString("note").isEmpty()) {
             text.append("\n").append(capture.optString("note"));
         }
+        boolean isVideo = "video".equals(capture.optString("kind"))
+                || capture.optString("file_name")
+                        .toLowerCase(java.util.Locale.US).endsWith(".mp4");
+        if (isVideo) text.append("\n🎥 Video — frame shown");
         caption.setText(text.toString());
+        playVideoButton.setVisibility(isVideo
+                ? android.view.View.VISIBLE : android.view.View.GONE);
+        prevButton.setEnabled(index > 0);
+        prevButton.setAlpha(index > 0 ? 1f : 0.45f);
+        nextButton.setEnabled(index < captures.size() - 1);
+        nextButton.setAlpha(index < captures.size() - 1 ? 1f : 0.45f);
+        if (!playing) updatePlayLabel();
+        // Never leave the previous capture under this caption.
+        image.setImageBitmap(null);
         File file = ProjectStore.displayFile(this, projectId, capture);
-        boolean isVideo = capture.optString("file_name")
-                .toLowerCase(java.util.Locale.US).endsWith(".mp4");
         new Thread(() -> {
             Bitmap bitmap = isVideo ? PhotoFiles.videoFrame(file, 1280)
                     : PhotoFiles.decodeDownsampled(file, 2048);
             runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
                 if (index < captures.size()
-                        && captureId.equals(captures.get(index).optString("id"))
-                        && bitmap != null) {
-                    image.setImageBitmap(bitmap);
+                        && captureId.equals(captures.get(index).optString("id"))) {
+                    if (bitmap != null) {
+                        image.setImageBitmap(bitmap);
+                    } else {
+                        caption.setText(caption.getText()
+                                + "\n(Could not load this capture.)");
+                    }
                 }
             });
         }).start();

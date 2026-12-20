@@ -29,6 +29,7 @@ import android.media.MediaRecorder;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.HandlerThread;
+import android.os.Looper;
 import android.util.Size;
 import android.view.Gravity;
 import android.view.MotionEvent;
@@ -38,6 +39,8 @@ import android.view.TextureView;
 import android.view.View;
 import android.widget.Button;
 import android.widget.FrameLayout;
+import android.widget.ImageButton;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.SeekBar;
 import android.widget.TextView;
@@ -51,8 +54,6 @@ import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
-import java.util.concurrent.Semaphore;
-import java.util.concurrent.TimeUnit;
 
 /**
  * In-app camera (0.6.0) on the Camera2 API: photo (JPEG via
@@ -61,41 +62,69 @@ import java.util.concurrent.TimeUnit;
  *
  * The file is written straight into the project folder under the
  * name MainActivity chose, so the existing stamp/GPS/hash/upload
- * pipeline runs unchanged on the result. Every failure path finishes
- * with {@link #EXTRA_CAMERA_ERROR} set, and MainActivity then falls
- * back to the system camera app — a camera problem must never lose
- * the shot. The system camera also remains a settings choice.
+ * pipeline runs unchanged on the result. Photo/Video switch in
+ * place (1.1.1): a fresh pending name is minted for the new kind
+ * and written to the same pending-capture store MainActivity uses,
+ * so process-death recovery and the result intent follow the
+ * switch; document captures stay photo-only. Pipeline failures
+ * finish with {@link #EXTRA_CAMERA_ERROR} set, and MainActivity
+ * then falls back to the system camera app — a camera problem must
+ * never lose the shot. The system camera also remains a settings
+ * choice.
  */
 public class CameraActivity extends Activity {
     static final String EXTRA_PROJECT_ID = "project_id";
     static final String EXTRA_FILE_NAME = "file_name";
     static final String EXTRA_VIDEO = "video";
     static final String EXTRA_CAMERA_ERROR = "camera_error";
+    static final String EXTRA_ALLOW_MODE_SWITCH = "allow_mode_switch";
+    private static final String EXTRA_FRONT_FACING = "front_facing";
 
     private static final int REQ_PERMISSIONS = 41;
 
     private String projectId;
     private String fileName;
     private boolean videoMode;
+    private boolean allowModeSwitch;
 
     private TextureView previewView;
     private GridView gridView;
     private TextView statusView;
     private Button shutterButton;
+    private TextView shutterLabel;
     private Button torchButton;
     private TextView torchLabel;
+    private Button flipButton;
+    private TextView flipLabel;
     private TextView gridLabel;
+    private TextView zoomLabel;
     private SeekBar zoomBar;
+    private TextView photoSegment;
+    private TextView videoSegment;
+    private LinearLayout modePillView;
+    private TextView stampChip;
+    private boolean gpsStamp;
 
     private HandlerThread thread;
     private Handler handler;
-    private final Semaphore openLock = new Semaphore(1);
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private CameraDevice camera;
     private CameraCaptureSession session;
     private ImageReader imageReader;
     private MediaRecorder recorder;
     private boolean recording;
     private boolean capturing;
+    private int capturingGeneration = -1;
+    private String capturingFileName;
+    private boolean opening;
+    private int openingGeneration = -1;
+    private int generation;
+    private boolean resumed;
+    private boolean permissionRequestPending;
+    private long recordingStartedAt;
+    private Surface recordingSurface;
+    private boolean hasFrontCamera;
+    private boolean hasBackCamera;
 
     private String cameraId;
     private boolean frontFacing;
@@ -109,30 +138,90 @@ public class CameraActivity extends Activity {
     private Size captureSize = new Size(1920, 1080);
     private ScaleGestureDetector scaleDetector;
     private boolean finished;
+    private final Runnable recordingTick = new Runnable() {
+        @Override public void run() {
+            if (!recording) return;
+            long secs = (System.currentTimeMillis() - recordingStartedAt) / 1000;
+            statusView.setText(String.format(java.util.Locale.US,
+                    "🔴 Recording %d:%02d / 3:00 · tap Stop%s",
+                    secs / 60, secs % 60,
+                    audioGranted() ? "" : " · no sound (mic off)"));
+            mainHandler.postDelayed(this, 500);
+        }
+    };
+    private final Runnable captureWatchdog = () -> {
+        if (capturing && !finished) {
+            resetCapture("Photo capture timed out — try again.");
+        }
+    };
 
     // ---------- lifecycle ----------
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        AppLock.install(getApplication());
         projectId = getIntent().getStringExtra(EXTRA_PROJECT_ID);
         fileName = getIntent().getStringExtra(EXTRA_FILE_NAME);
         videoMode = getIntent().getBooleanExtra(EXTRA_VIDEO, false);
+        allowModeSwitch = getIntent().getBooleanExtra(
+                EXTRA_ALLOW_MODE_SWITCH, true);
+        frontFacing = getIntent().getBooleanExtra(
+                EXTRA_FRONT_FACING, false);
+        if (savedInstanceState != null) {
+            frontFacing = savedInstanceState.getBoolean(
+                    EXTRA_FRONT_FACING, frontFacing);
+            zoom = savedInstanceState.getFloat("zoom", zoom);
+            torchOn = savedInstanceState.getBoolean("torch_on", torchOn);
+        }
         if (projectId == null || fileName == null) {
             fail("No project for this capture.");
             return;
         }
         buildUi();
+        requestMissingPermissions();
+    }
+
+    /**
+     * Ask for CAMERA (and, in video mode, the mic) once. A mic
+     * denial never loops: after a permanent denial we stop asking
+     * and record silent video, saying so in the status line.
+     */
+    private void requestMissingPermissions() {
+        List<String> wanted = new ArrayList<>();
         if (checkSelfPermission(Manifest.permission.CAMERA)
                 != PackageManager.PERMISSION_GRANTED) {
-            List<String> wanted = new ArrayList<>();
             wanted.add(Manifest.permission.CAMERA);
-            if (videoMode && checkSelfPermission(Manifest.permission.RECORD_AUDIO)
-                    != PackageManager.PERMISSION_GRANTED) {
-                wanted.add(Manifest.permission.RECORD_AUDIO);
-            }
+        }
+        if (videoMode && !audioGranted() && shouldAskAudio()) {
+            wanted.add(Manifest.permission.RECORD_AUDIO);
+            getSharedPreferences("camera_prefs", MODE_PRIVATE).edit()
+                    .putBoolean("audio_asked", true).apply();
+        }
+        if (!wanted.isEmpty()) {
+            permissionRequestPending = true;
             requestPermissions(wanted.toArray(new String[0]), REQ_PERMISSIONS);
         }
+    }
+
+    private boolean audioGranted() {
+        return checkSelfPermission(Manifest.permission.RECORD_AUDIO)
+                == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private boolean shouldAskAudio() {
+        boolean asked = getSharedPreferences("camera_prefs", MODE_PRIVATE)
+                .getBoolean("audio_asked", false);
+        return !asked || shouldShowRequestPermissionRationale(
+                Manifest.permission.RECORD_AUDIO);
+    }
+
+    @Override
+    protected void onSaveInstanceState(Bundle outState) {
+        super.onSaveInstanceState(outState);
+        outState.putBoolean(EXTRA_FRONT_FACING, frontFacing);
+        outState.putFloat("zoom", zoom);
+        outState.putBoolean("torch_on", torchOn);
     }
 
     @Override
@@ -140,12 +229,16 @@ public class CameraActivity extends Activity {
                                            int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
         if (requestCode != REQ_PERMISSIONS) return;
+        permissionRequestPending = false;
         if (checkSelfPermission(Manifest.permission.CAMERA)
                 != PackageManager.PERMISSION_GRANTED) {
             // Denied: MainActivity falls back to the system camera,
             // which needs no CAMERA permission from SiteCam.
             fail("Camera permission denied.");
         } else {
+            // Mic denied is not fatal: video records silent and the
+            // status line says so. No re-request loop.
+            updateStatusText();
             openWhenReady();
         }
     }
@@ -153,17 +246,20 @@ public class CameraActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        resumed = true;
         thread = new HandlerThread("sitecam-camera");
         thread.start();
         handler = new Handler(thread.getLooper());
-        if (checkSelfPermission(Manifest.permission.CAMERA)
-                == PackageManager.PERMISSION_GRANTED) {
+        if (!permissionRequestPending
+                && checkSelfPermission(Manifest.permission.CAMERA)
+                        == PackageManager.PERMISSION_GRANTED) {
             openWhenReady();
         }
     }
 
     @Override
     protected void onPause() {
+        resumed = false;
         boolean wasRecording = recording;
         closeCamera();
         if (thread != null) {
@@ -178,19 +274,49 @@ public class CameraActivity extends Activity {
         super.onPause();
         if (wasRecording && !finished) {
             // Backgrounded mid-video: the file was finalised in
-            // closeCamera, so hand it to the normal pipeline.
-            succeed();
+            // closeCamera. Hand a playable file to the normal
+            // pipeline; a too-short/corrupt one is discarded as a
+            // plain cancel rather than saved or falling back to the
+            // system camera behind the user's back.
+            File out = outputFile();
+            if (out.exists() && out.length() > 0
+                    && PhotoFiles.videoDurationMs(out) > 0) {
+                succeed();
+            } else {
+                out.delete();
+                cancelFinish();
+            }
         }
     }
 
     @Override
     public void onBackPressed() {
         if (recording) {
-            stopRecordingAndFinish();
+            stopRecordingAndFinish(true);
+        } else if (capturing) {
+            Toast.makeText(this, "Capturing…", Toast.LENGTH_SHORT).show();
         } else {
-            setResult(RESULT_CANCELED);
-            finished = true;
-            finish();
+            cancelFinish();
+        }
+    }
+
+    private void cancelFinish() {
+        if (finished) return;
+        finished = true;
+        mainHandler.removeCallbacks(recordingTick);
+        setResult(RESULT_CANCELED, resultIntent());
+        finish();
+    }
+
+    /** Back to the project gallery without capturing. */
+    private void exitToGallery() {
+        if (recording) {
+            Toast.makeText(this, "Stop recording first.",
+                    Toast.LENGTH_SHORT).show();
+        } else if (capturing) {
+            Toast.makeText(this, "Capturing…", Toast.LENGTH_SHORT).show();
+        } else {
+            cancelFinish();
         }
     }
 
@@ -212,9 +338,10 @@ public class CameraActivity extends Activity {
             public void onSurfaceTextureAvailable(SurfaceTexture surface,
                                                   int width, int height) {
                 configureTransform(width, height);
-                if (checkSelfPermission(Manifest.permission.CAMERA)
-                        == PackageManager.PERMISSION_GRANTED) {
-                    openCamera();
+                if (!permissionRequestPending
+                        && checkSelfPermission(Manifest.permission.CAMERA)
+                                == PackageManager.PERMISSION_GRANTED) {
+                    openWhenReady();
                 }
             }
 
@@ -275,6 +402,19 @@ public class CameraActivity extends Activity {
         topBar.setPadding(Ui.dp(this, 16), Ui.dp(this, 12),
                 Ui.dp(this, 16), Ui.dp(this, 12));
         topBar.setBackgroundColor(Color.argb(150, 0x0F, 0x2A, 0x43));
+        Button closeButton = new Button(this);
+        closeButton.setText("✕");
+        closeButton.setTextSize(18);
+        closeButton.setTextColor(Color.WHITE);
+        closeButton.setMinWidth(0);
+        closeButton.setMinimumWidth(0);
+        closeButton.setPadding(Ui.dp(this, 10), Ui.dp(this, 4),
+                Ui.dp(this, 10), Ui.dp(this, 4));
+        closeButton.setBackground(Ui.oval(
+                Color.argb(70, 0xFF, 0xFF, 0xFF), Color.TRANSPARENT, 0));
+        closeButton.setContentDescription("Close camera, back to project");
+        closeButton.setOnClickListener(v -> exitToGallery());
+        topBar.addView(closeButton);
         String projectName = null;
         JSONObject project = ProjectStore.load(this, projectId);
         if (project != null) projectName = project.optString("name").trim();
@@ -284,11 +424,8 @@ public class CameraActivity extends Activity {
                 + projectChip.getText().toString().substring(2).trim());
         topBar.addView(projectChip, new LinearLayout.LayoutParams(
                 0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-        boolean gpsStamp = AppSettings.stampFormat(this).contains("gps");
-        TextView stampChip = topChip(gpsStamp ? "📍 GPS stamp" : "🕐 Time stamp");
-        stampChip.setContentDescription(gpsStamp
-                ? "Captures are stamped with date, time and GPS"
-                : "Captures are stamped with date and time");
+        gpsStamp = AppSettings.stampFormat(this).contains("gps");
+        stampChip = topChip("");
         topBar.addView(stampChip);
         FrameLayout.LayoutParams topParams = new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
@@ -298,8 +435,8 @@ public class CameraActivity extends Activity {
 
         LinearLayout controls = new LinearLayout(this);
         controls.setOrientation(LinearLayout.VERTICAL);
-        controls.setPadding(Ui.dp(this, 16), Ui.dp(this, 12),
-                Ui.dp(this, 16), Ui.dp(this, 16));
+        controls.setPadding(Ui.dp(this, 8), Ui.dp(this, 12),
+                Ui.dp(this, 8), Ui.dp(this, 16));
         android.graphics.drawable.GradientDrawable controlsBg =
                 new android.graphics.drawable.GradientDrawable();
         controlsBg.setColor(Color.argb(215, 0x0F, 0x2A, 0x43));
@@ -308,15 +445,16 @@ public class CameraActivity extends Activity {
                 0, 0, 0, 0});
         controls.setBackground(controlsBg);
 
-        statusView = Ui.text(this, videoMode ? "Video" : "Photo", 15,
-                Color.WHITE);
+        statusView = Ui.text(this, "", 15, Color.WHITE);
         statusView.setGravity(Gravity.CENTER);
+        statusView.setSingleLine(true);
+        statusView.setEllipsize(android.text.TextUtils.TruncateAt.END);
         controls.addView(statusView);
 
         LinearLayout zoomRow = new LinearLayout(this);
         zoomRow.setOrientation(LinearLayout.HORIZONTAL);
         zoomRow.setGravity(Gravity.CENTER_VERTICAL);
-        TextView zoomLabel = Ui.text(this, "Zoom", 14, Color.WHITE);
+        zoomLabel = Ui.text(this, "Zoom", 14, Color.WHITE);
         zoomRow.addView(zoomLabel);
         zoomBar = new SeekBar(this);
         zoomBar.setContentDescription("Zoom");
@@ -326,6 +464,7 @@ public class CameraActivity extends Activity {
                 android.content.res.ColorStateList.valueOf(Ui.AMBER));
         zoomBar.setThumbTintList(
                 android.content.res.ColorStateList.valueOf(Color.WHITE));
+        zoomBar.setEnabled(false); // until the camera reports its range
         zoomBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override
             public void onProgressChanged(SeekBar bar, int progress, boolean fromUser) {
@@ -346,28 +485,30 @@ public class CameraActivity extends Activity {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
+        row.addView(galleryColumn(project), columnParams());
         torchButton = roundButton("🔦", "Torch off", v -> toggleTorch());
+        torchButton.setEnabled(false); // until flash availability is known
+        torchButton.setAlpha(0.45f);
         torchLabel = (TextView) ((LinearLayout) torchButton.getParent())
                 .getChildAt(1);
         row.addView((View) torchButton.getParent(), columnParams());
-        Button flipButton = roundButton("⇋", "Flip camera", v -> flipCamera());
+        flipButton = roundButton("⇋", "Flip camera", v -> flipCamera());
+        flipButton.setEnabled(false); // until camera list is known
+        flipButton.setAlpha(0.45f);
+        flipLabel = (TextView) ((LinearLayout) flipButton.getParent())
+                .getChildAt(1);
         row.addView((View) flipButton.getParent(), columnParams());
 
         shutterButton = new Button(this);
-        shutterButton.setText("●");
         shutterButton.setTextSize(30);
         shutterButton.setMinWidth(0);
         shutterButton.setMinimumWidth(0);
         shutterButton.setPadding(0, 0, 0, 0);
-        shutterButton.setTextColor(videoMode
-                ? Color.rgb(0xD9, 0x2B, 0x2B) : Ui.ACCENT);
-        shutterButton.setBackground(Ui.oval(Color.WHITE, Ui.ACCENT,
-                Ui.dp(this, 4)));
-        shutterButton.setContentDescription(videoMode
-                ? "Start recording video" : "Capture photo");
+        shutterButton.setEnabled(false); // until the preview is live
+        shutterButton.setAlpha(0.45f);
         shutterButton.setOnClickListener(v -> {
             if (videoMode) {
-                if (recording) stopRecordingAndFinish();
+                if (recording) stopRecordingAndFinish(false);
                 else startRecording();
             } else {
                 takePhoto();
@@ -377,12 +518,11 @@ public class CameraActivity extends Activity {
         shutterColumn.setOrientation(LinearLayout.VERTICAL);
         shutterColumn.setGravity(Gravity.CENTER_HORIZONTAL);
         LinearLayout.LayoutParams shutterLp = new LinearLayout.LayoutParams(
-                Ui.dp(this, 76), Ui.dp(this, 76));
+                Ui.dp(this, 68), Ui.dp(this, 68));
         shutterLp.gravity = Gravity.CENTER_HORIZONTAL;
         shutterButton.setLayoutParams(shutterLp);
         shutterColumn.addView(shutterButton);
-        TextView shutterLabel = Ui.text(this,
-                videoMode ? "Record" : "Capture", 13, Color.WHITE);
+        shutterLabel = Ui.text(this, "Capture", 12, Color.WHITE);
         shutterLabel.setGravity(Gravity.CENTER);
         shutterColumn.addView(shutterLabel);
         row.addView(shutterColumn, columnParams());
@@ -408,6 +548,111 @@ public class CameraActivity extends Activity {
         controlsParams.gravity = Gravity.BOTTOM;
         frame.addView(controls, controlsParams);
         setContentView(frame);
+        updateModeUi();
+    }
+
+    /** Latest-capture thumbnail that returns to the project gallery. */
+    private LinearLayout galleryColumn(JSONObject project) {
+        LinearLayout column = new LinearLayout(this);
+        column.setOrientation(LinearLayout.VERTICAL);
+        column.setGravity(Gravity.CENTER_HORIZONTAL);
+        ImageButton thumb = new ImageButton(this);
+        thumb.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        thumb.setPadding(Ui.dp(this, 3), Ui.dp(this, 3),
+                Ui.dp(this, 3), Ui.dp(this, 3));
+        thumb.setBackground(Ui.oval(
+                Color.argb(70, 0xFF, 0xFF, 0xFF), Color.WHITE, Ui.dp(this, 2)));
+        thumb.setImageResource(android.R.drawable.ic_menu_gallery);
+        thumb.setContentDescription("Gallery — back to project");
+        thumb.setOnClickListener(v -> exitToGallery());
+        LinearLayout.LayoutParams thumbLp = new LinearLayout.LayoutParams(
+                Ui.dp(this, 52), Ui.dp(this, 52));
+        thumbLp.gravity = Gravity.CENTER_HORIZONTAL;
+        thumb.setLayoutParams(thumbLp);
+        column.addView(thumb);
+        TextView label = Ui.text(this, "Gallery", 12, Color.WHITE);
+        label.setGravity(Gravity.CENTER);
+        column.addView(label);
+        org.json.JSONArray captures = project == null ? null
+                : project.optJSONArray("captures");
+        if (captures != null && captures.length() > 0) {
+            JSONObject latest = captures.optJSONObject(captures.length() - 1);
+            if (latest != null) {
+                boolean isVideo = "video".equals(latest.optString("kind"))
+                        || latest.optString("file_name")
+                                .toLowerCase(java.util.Locale.US).endsWith(".mp4");
+                ThumbCache.loadInto(thumb,
+                        ProjectStore.displayFile(this, projectId, latest),
+                        144, isVideo);
+            }
+        }
+        return column;
+    }
+
+    /** Shutter, pill selection, preview description and status. */
+    private void updateModeUi() {
+        if (shutterButton == null) return;
+        int red = Color.rgb(0xD9, 0x2B, 0x2B);
+        if (recording) {
+            shutterButton.setText("■");
+            shutterButton.setTextColor(red);
+            shutterButton.setBackground(Ui.oval(Color.WHITE, red, Ui.dp(this, 4)));
+            shutterButton.setContentDescription("Stop recording");
+            shutterLabel.setText("Stop");
+        } else if (videoMode) {
+            shutterButton.setText("●");
+            shutterButton.setTextColor(red);
+            shutterButton.setBackground(Ui.oval(Color.WHITE,
+                    Color.rgb(0xC9, 0xD1, 0xD9), Ui.dp(this, 4)));
+            shutterButton.setContentDescription("Start recording video");
+            shutterLabel.setText("Record");
+        } else {
+            // Solid white circle, like a phone camera shutter.
+            shutterButton.setText("●");
+            shutterButton.setTextColor(Color.WHITE);
+            shutterButton.setBackground(Ui.oval(Color.WHITE,
+                    Color.rgb(0xC9, 0xD1, 0xD9), Ui.dp(this, 4)));
+            shutterButton.setContentDescription("Capture photo");
+            shutterLabel.setText("Capture");
+        }
+        if (photoSegment != null) styleSegment(photoSegment, !videoMode);
+        if (videoSegment != null) styleSegment(videoSegment, videoMode);
+        if (previewView != null) {
+            previewView.setContentDescription(videoMode
+                    ? "Video camera preview. Tap to focus, pinch to zoom."
+                    : "Camera preview. Tap to focus, pinch to zoom.");
+        }
+        updateStatusText();
+    }
+
+    private void updateStatusText() {
+        if (statusView == null || recording) return;
+        String mode = !allowModeSwitch ? "Document photo"
+                : videoMode ? "Video" : "Photo";
+        String silent = videoMode && !audioGranted()
+                ? " · no sound (mic off)" : "";
+        statusView.setText(mode
+                + (frontFacing ? " · front camera" : " · back camera")
+                + silent);
+        if (stampChip != null) {
+            // Photos get a burned-in stamp copy; videos carry the
+            // stamp in metadata/report only — say which.
+            stampChip.setText(videoMode
+                    ? (gpsStamp ? "📍 GPS tagged" : "🕐 Time tagged")
+                    : (gpsStamp ? "📍 GPS stamp" : "🕐 Time stamp"));
+            stampChip.setContentDescription(videoMode
+                    ? "Videos are tagged with date and time"
+                            + (gpsStamp ? " and GPS" : "")
+                            + " in their metadata"
+                    : "Captures are stamped with date and time"
+                            + (gpsStamp ? " and GPS" : ""));
+        }
+    }
+
+    private void setModeSwitchEnabled(boolean enabled) {
+        // Dimmed while recording/capturing; taps still land so the
+        // click handler can explain instead of feeling dead.
+        if (modePillView != null) modePillView.setAlpha(enabled ? 1f : 0.45f);
     }
 
     private LinearLayout.LayoutParams columnParams() {
@@ -435,9 +680,10 @@ public class CameraActivity extends Activity {
     }
 
     /**
-     * Photo/Video segmented pill. The mode is fixed by the capture
-     * MainActivity started (pending file name/kind), so the inactive
-     * side explains that instead of silently switching pipelines.
+     * Photo/Video segmented pill, directly above the shutter like a
+     * phone camera. Tapping the other side switches mode in place;
+     * document captures get a single photo-only segment so there is
+     * no dead Video button to discover by tapping.
      */
     private LinearLayout modePill() {
         LinearLayout pill = new LinearLayout(this);
@@ -453,40 +699,119 @@ public class CameraActivity extends Activity {
         pillLp.gravity = Gravity.CENTER_HORIZONTAL;
         pillLp.setMargins(0, Ui.dp(this, 4), 0, Ui.dp(this, 8));
         pill.setLayoutParams(pillLp);
-        pill.addView(modeSegment("📷 Photo", !videoMode));
-        pill.addView(modeSegment("🎥 Video", videoMode));
+        modePillView = pill;
+        if (!allowModeSwitch) {
+            photoSegment = modeSegment("📄 Document photo", false);
+            pill.addView(photoSegment);
+        } else {
+            photoSegment = modeSegment("📷 Photo", false);
+            videoSegment = modeSegment("🎥 Video", true);
+            pill.addView(photoSegment);
+            pill.addView(videoSegment);
+        }
         return pill;
     }
 
-    private TextView modeSegment(String label, boolean selected) {
+    private TextView modeSegment(String label, boolean toVideo) {
         TextView segment = new TextView(this);
         segment.setText(label);
-        segment.setTextSize(15);
+        segment.setTextSize(16);
         segment.setTypeface(
                 Typeface.create("sans-serif-medium", Typeface.BOLD));
         segment.setGravity(Gravity.CENTER);
-        segment.setMinHeight(Ui.dp(this, 44));
-        segment.setPadding(Ui.dp(this, 20), Ui.dp(this, 8),
-                Ui.dp(this, 20), Ui.dp(this, 8));
-        segment.setTextColor(selected ? Ui.NAVY : Color.WHITE);
-        if (selected) {
-            segment.setBackground(Ui.rounded(this, Color.WHITE, 20));
-        }
-        segment.setContentDescription(label.substring(2).trim()
-                + (selected ? " mode, selected" : " mode"));
+        segment.setMinHeight(Ui.dp(this, 48));
+        segment.setPadding(Ui.dp(this, 22), Ui.dp(this, 10),
+                Ui.dp(this, 22), Ui.dp(this, 10));
         segment.setClickable(true);
         segment.setFocusable(true);
         segment.setOnClickListener(v -> {
-            if (!selected) {
-                Toast.makeText(this, "This capture was started as "
-                        + (videoMode ? "video" : "a photo")
-                        + " — go back and choose "
-                        + (videoMode ? "Photo" : "Video")
-                        + " in the project to switch.",
-                        Toast.LENGTH_LONG).show();
+            if (!allowModeSwitch) {
+                Toast.makeText(this,
+                        "Documents are captured as photos.",
+                        Toast.LENGTH_SHORT).show();
+            } else if (recording) {
+                Toast.makeText(this, "Stop recording to switch mode.",
+                        Toast.LENGTH_SHORT).show();
+            } else if (capturing) {
+                Toast.makeText(this, "Capturing…", Toast.LENGTH_SHORT).show();
+            } else if (toVideo != videoMode) {
+                switchMode(toVideo);
             }
         });
         return segment;
+    }
+
+    private void styleSegment(TextView segment, boolean selected) {
+        segment.setTextColor(selected ? Ui.NAVY : Color.WHITE);
+        segment.setBackground(selected
+                ? Ui.rounded(this, Color.WHITE, 20) : null);
+        String label = segment.getText().toString();
+        int space = label.indexOf(' ');
+        String name = space >= 0 ? label.substring(space + 1) : label;
+        segment.setContentDescription(name
+                + (selected ? " mode, selected" : " mode"));
+    }
+
+    /**
+     * Switch Photo/Video without leaving the camera: close the
+     * pipeline, mint a fresh pending file name for the new kind,
+     * persist it to the same pending-capture store MainActivity
+     * uses (process-death recovery follows the switch), restyle the
+     * shutter/pill/status, and reopen with the right pipeline
+     * (ImageReader vs MediaRecorder sizes). Front/back, zoom, torch
+     * and project are preserved. The mic is asked for on first
+     * entry to video; a permanent denial records silent video.
+     */
+    private void switchMode(boolean toVideo) {
+        if (finished || recording || capturing || toVideo == videoMode
+                || !allowModeSwitch) {
+            return;
+        }
+        closeCamera();
+        videoMode = toVideo;
+        fileName = (toVideo ? "VID_" : "IMG_")
+                + System.currentTimeMillis() + (toVideo ? ".mp4" : ".jpg");
+        getSharedPreferences("pending_capture", MODE_PRIVATE).edit()
+                .putString("project_id", projectId)
+                .putString("file_name", fileName)
+                .putBoolean("is_video", toVideo)
+                .putBoolean("is_document", false)
+                .putLong("started_at", System.currentTimeMillis())
+                .commit();
+        updateIntentExtras();
+        updateModeUi();
+        if (toVideo && !audioGranted() && shouldAskAudio()) {
+            getSharedPreferences("camera_prefs", MODE_PRIVATE).edit()
+                    .putBoolean("audio_asked", true).apply();
+            permissionRequestPending = true;
+            requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO},
+                    REQ_PERMISSIONS);
+            // The dialog pauses us; callback + onResume reopen.
+            return;
+        }
+        if (checkSelfPermission(Manifest.permission.CAMERA)
+                == PackageManager.PERMISSION_GRANTED) {
+            openWhenReady();
+        }
+    }
+
+    /** Keep the activity intent in step for process-death restore. */
+    private void updateIntentExtras() {
+        Intent intent = new Intent(this, CameraActivity.class);
+        intent.putExtra(EXTRA_PROJECT_ID, projectId);
+        intent.putExtra(EXTRA_FILE_NAME, fileName);
+        intent.putExtra(EXTRA_VIDEO, videoMode);
+        intent.putExtra(EXTRA_ALLOW_MODE_SWITCH, allowModeSwitch);
+        intent.putExtra(EXTRA_FRONT_FACING, frontFacing);
+        setIntent(intent);
+    }
+
+    /** Result extras telling MainActivity the final pending file. */
+    private Intent resultIntent() {
+        Intent result = new Intent();
+        result.putExtra(EXTRA_FILE_NAME, fileName);
+        result.putExtra(EXTRA_VIDEO, videoMode);
+        return result;
     }
 
     /**
@@ -510,11 +835,11 @@ public class CameraActivity extends Activity {
         column.setOrientation(LinearLayout.VERTICAL);
         column.setGravity(Gravity.CENTER_HORIZONTAL);
         LinearLayout.LayoutParams buttonLp = new LinearLayout.LayoutParams(
-                Ui.dp(this, 56), Ui.dp(this, 56));
+                Ui.dp(this, 52), Ui.dp(this, 52));
         buttonLp.gravity = Gravity.CENTER_HORIZONTAL;
         button.setLayoutParams(buttonLp);
         column.addView(button);
-        TextView labelView = Ui.text(this, label, 13, Color.WHITE);
+        TextView labelView = Ui.text(this, label, 12, Color.WHITE);
         labelView.setGravity(Gravity.CENTER);
         column.addView(labelView);
         return button;
@@ -546,35 +871,63 @@ public class CameraActivity extends Activity {
     // ---------- camera setup ----------
 
     private void openWhenReady() {
-        if (previewView != null && previewView.isAvailable()) {
+        if (previewView == null || !previewView.isAvailable()) {
+            // The SurfaceTextureListener calls back when ready.
+            return;
+        }
+        if (camera != null && session == null && !recording) {
+            // Camera opened before the surface existed: create the
+            // session now instead of leaving a dead preview.
+            createSession(generation);
+        } else {
             openCamera();
         }
-        // Otherwise the SurfaceTextureListener opens it when ready.
     }
 
     private void openCamera() {
-        if (finished || camera != null || handler == null) return;
+        // Guard the async open: onResume, the surface listener and
+        // the permission callback can all ask, and camera stays null
+        // until onOpened — without this a second call leaked an
+        // ImageReader and blocked on the old semaphore, then failed
+        // as "camera busy".
+        if (finished || opening || camera != null || handler == null) return;
+        opening = true;
+        final int gen = generation;
+        openingGeneration = gen;
         try {
             CameraManager manager = (CameraManager) getSystemService(CAMERA_SERVICE);
             if (manager == null) {
+                opening = false;
                 fail("No camera service on this device.");
                 return;
             }
             String chosen = null;
             String fallback = null;
+            boolean fallbackFront = false;
+            hasFrontCamera = false;
+            hasBackCamera = false;
             for (String id : manager.getCameraIdList()) {
                 CameraCharacteristics chars = manager.getCameraCharacteristics(id);
                 Integer facing = chars.get(CameraCharacteristics.LENS_FACING);
-                if (fallback == null) fallback = id;
                 boolean isFront = facing != null
                         && facing == CameraCharacteristics.LENS_FACING_FRONT;
-                if (isFront == frontFacing) {
+                if (isFront) hasFrontCamera = true; else hasBackCamera = true;
+                if (fallback == null) {
+                    fallback = id;
+                    fallbackFront = isFront;
+                }
+                if (isFront == frontFacing && chosen == null) {
                     chosen = id;
-                    break;
                 }
             }
-            if (chosen == null) chosen = fallback;
             if (chosen == null) {
+                chosen = fallback;
+                // Only one facing exists: report the camera we
+                // actually opened, not the one we asked for.
+                frontFacing = fallbackFront;
+            }
+            if (chosen == null) {
+                opening = false;
                 fail("No camera found on this device.");
                 return;
             }
@@ -582,6 +935,7 @@ public class CameraActivity extends Activity {
             CameraCharacteristics chars = manager.getCameraCharacteristics(cameraId);
             Boolean flash = chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE);
             hasFlash = flash != null && flash;
+            if (torchOn && !hasFlash) torchOn = false;
             Integer orientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION);
             sensorOrientation = orientation == null ? 90 : orientation;
             sensorArray = chars.get(
@@ -590,54 +944,119 @@ public class CameraActivity extends Activity {
                     CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM);
             maxZoom = digitalZoom == null ? 1f
                     : Math.max(1f, Math.min(8f, digitalZoom));
+            zoom = Math.max(1f, Math.min(maxZoom, zoom));
             StreamConfigurationMap map = chars.get(
                     CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
             if (map == null) {
+                opening = false;
                 fail("This camera cannot be used by SiteCam.");
                 return;
             }
-            previewSize = chooseSize(
-                    map.getOutputSizes(SurfaceTexture.class), 1920, 1080);
             captureSize = videoMode
                     ? chooseSize(map.getOutputSizes(MediaRecorder.class), 1920, 1080)
                     : chooseSize(map.getOutputSizes(ImageFormat.JPEG), 4032, 3024);
+            previewSize = choosePreviewSize(
+                    map.getOutputSizes(SurfaceTexture.class), captureSize);
             if (!videoMode) {
+                if (imageReader != null) imageReader.close();
                 imageReader = ImageReader.newInstance(captureSize.getWidth(),
                         captureSize.getHeight(), ImageFormat.JPEG, 2);
                 imageReader.setOnImageAvailableListener(
                         reader -> savePhoto(reader), handler);
             }
-            if (!openLock.tryAcquire(2500, TimeUnit.MILLISECONDS)) {
-                fail("Camera is busy.");
-                return;
-            }
+            updateControlAvailability();
             manager.openCamera(cameraId, new CameraDevice.StateCallback() {
                 @Override
                 public void onOpened(CameraDevice device) {
-                    openLock.release();
+                    if (gen != generation) {
+                        // Closed/flipped/paused while opening: this
+                        // device is stale, never adopt it.
+                        device.close();
+                        retryOpenIfWanted(gen);
+                        return;
+                    }
+                    opening = false;
                     camera = device;
-                    createSession();
+                    createSession(gen);
                 }
 
                 @Override
                 public void onDisconnected(CameraDevice device) {
-                    openLock.release();
                     device.close();
+                    if (gen != generation) {
+                        retryOpenIfWanted(gen);
+                        return;
+                    }
+                    opening = false;
                     camera = null;
                     fail("Camera disconnected.");
                 }
 
                 @Override
                 public void onError(CameraDevice device, int error) {
-                    openLock.release();
                     device.close();
+                    if (gen != generation) {
+                        retryOpenIfWanted(gen);
+                        return;
+                    }
+                    opening = false;
                     camera = null;
                     fail("Camera error " + error + ".");
                 }
             }, handler);
         } catch (Exception e) {
-            fail("Could not open the camera: " + e.getMessage());
+            opening = false;
+            fail("Could not open the camera"
+                    + (e.getMessage() == null ? "." : ": " + e.getMessage()));
         }
+    }
+
+    /**
+     * A stale open finished after a pause/flip/switch already asked
+     * for a fresh one that may have lost the race for the hardware:
+     * try once more if we are resumed and still cameraless.
+     */
+    private void retryOpenIfWanted(int staleGen) {
+        if (openingGeneration == staleGen) opening = false;
+        if (resumed && !finished && camera == null && !opening) {
+            runOnUiThread(this::openWhenReady);
+        }
+    }
+
+    /** Torch/flip/zoom reflect what this camera can actually do. */
+    private void updateControlAvailability() {
+        if (torchButton != null) {
+            torchButton.setEnabled(hasFlash);
+            torchButton.setAlpha(hasFlash ? 1f : 0.45f);
+            torchButton.setContentDescription(!hasFlash ? "No torch"
+                    : torchOn ? "Torch on" : "Torch off");
+            if (torchLabel != null) {
+                torchLabel.setText(!hasFlash ? "No torch"
+                        : torchOn ? "Torch on" : "Torch off");
+            }
+        }
+        if (flipButton != null) {
+            boolean canFlip = hasFrontCamera && hasBackCamera;
+            flipButton.setEnabled(canFlip);
+            flipButton.setAlpha(canFlip ? 1f : 0.45f);
+            if (flipLabel != null) {
+                flipLabel.setText(canFlip ? "Flip camera" : "One camera");
+            }
+        }
+        if (zoomBar != null) {
+            zoomBar.setEnabled(maxZoom > 1f);
+            zoomBar.setAlpha(maxZoom > 1f ? 1f : 0.45f);
+            if (maxZoom > 1f) {
+                zoomBar.setProgress(
+                        Math.round((zoom - 1f) / (maxZoom - 1f) * 100));
+            }
+        }
+        if (zoomLabel != null) {
+            zoomLabel.setText(maxZoom > 1f
+                    ? String.format(java.util.Locale.US, "Zoom %.1f×", zoom)
+                    : "Zoom n/a");
+        }
+        updateStatusText();
     }
 
     /** Largest size within the bounds, preferring a 16:9-ish shape. */
@@ -666,7 +1085,34 @@ public class CameraActivity extends Activity {
         return smallest;
     }
 
+    /**
+     * Preview size matching the capture aspect ratio (within the
+     * 1080p bound), so what is framed is what is captured instead
+     * of a 16:9 preview hiding the edges of a 4:3 photo.
+     */
+    private static Size choosePreviewSize(Size[] sizes, Size capture) {
+        if (sizes == null || sizes.length == 0) return new Size(1280, 720);
+        double captureAspect = (double) capture.getWidth() / capture.getHeight();
+        Size best = null;
+        long bestArea = -1;
+        for (Size size : sizes) {
+            if (size.getWidth() > 1920 || size.getHeight() > 1080) continue;
+            double aspect = (double) size.getWidth() / size.getHeight();
+            if (Math.abs(aspect - captureAspect) > 0.02) continue;
+            long area = (long) size.getWidth() * size.getHeight();
+            if (area > bestArea) {
+                bestArea = area;
+                best = size;
+            }
+        }
+        return best != null ? best : chooseSize(sizes, 1920, 1080);
+    }
+
     private void createSession() {
+        createSession(generation);
+    }
+
+    private void createSession(int gen) {
         if (camera == null || previewView == null
                 || !previewView.isAvailable()) {
             return;
@@ -675,7 +1121,15 @@ public class CameraActivity extends Activity {
             SurfaceTexture texture = previewView.getSurfaceTexture();
             texture.setDefaultBufferSize(previewSize.getWidth(),
                     previewSize.getHeight());
+            if (previewView.getWidth() > 0) {
+                configureTransform(previewView.getWidth(),
+                        previewView.getHeight());
+            }
+            if (currentPreviewSurface != null) {
+                currentPreviewSurface.release();
+            }
             Surface previewSurface = new Surface(texture);
+            currentPreviewSurface = previewSurface;
             List<Surface> surfaces = new ArrayList<>();
             surfaces.add(previewSurface);
             if (!videoMode && imageReader != null) {
@@ -685,17 +1139,24 @@ public class CameraActivity extends Activity {
                     new CameraCaptureSession.StateCallback() {
                         @Override
                         public void onConfigured(CameraCaptureSession configured) {
+                            if (gen != generation) {
+                                configured.close();
+                                return;
+                            }
                             session = configured;
                             startPreview(previewSurface);
                         }
 
                         @Override
                         public void onConfigureFailed(CameraCaptureSession failed) {
-                            fail("Camera preview could not start.");
+                            if (gen == generation) {
+                                fail("Camera preview could not start.");
+                            }
                         }
                     }, handler);
         } catch (Exception e) {
-            fail("Camera preview failed: " + e.getMessage());
+            fail("Camera preview failed"
+                    + (e.getMessage() == null ? "." : ": " + e.getMessage()));
         }
     }
 
@@ -705,6 +1166,9 @@ public class CameraActivity extends Activity {
                 videoMode ? CameraDevice.TEMPLATE_RECORD
                         : CameraDevice.TEMPLATE_PREVIEW);
         builder.addTarget(previewSurface);
+        if (recording && recordingSurface != null) {
+            builder.addTarget(recordingSurface);
+        }
         applyCommonSettings(builder);
         return builder;
     }
@@ -741,18 +1205,22 @@ public class CameraActivity extends Activity {
         try {
             session.setRepeatingRequest(
                     previewBuilder(previewSurface).build(), null, handler);
-            runOnUiThread(() -> statusView.setText(
-                    (videoMode ? "Video" : "Photo")
-                            + (frontFacing ? " · front camera" : " · back camera")
-                            + " · tap to focus, pinch to zoom"));
+            runOnUiThread(() -> {
+                shutterButton.setEnabled(true);
+                shutterButton.setAlpha(1f);
+                updateStatusText();
+            });
         } catch (Exception e) {
-            fail("Camera preview failed: " + e.getMessage());
+            fail("Camera preview failed"
+                    + (e.getMessage() == null ? "." : ": " + e.getMessage()));
         }
     }
 
+    /** Re-issue the repeating request (torch/zoom/focus changes).
+     *  While recording the request carries both surfaces, so torch
+     *  and zoom genuinely apply to the video, not just the label. */
     private void refreshPreview() {
-        if (session == null || camera == null || currentPreviewSurface == null
-                || recording) {
+        if (session == null || camera == null || currentPreviewSurface == null) {
             return;
         }
         try {
@@ -764,6 +1232,10 @@ public class CameraActivity extends Activity {
     }
 
     private void closeCamera() {
+        generation++; // invalidate in-flight open/session callbacks
+        opening = false;
+        mainHandler.removeCallbacks(recordingTick);
+        mainHandler.removeCallbacks(captureWatchdog);
         try {
             if (recording) stopRecorderQuietly();
             if (session != null) {
@@ -782,7 +1254,19 @@ public class CameraActivity extends Activity {
                 recorder.release();
                 recorder = null;
             }
+            if (recordingSurface != null) {
+                recordingSurface.release();
+                recordingSurface = null;
+            }
+            if (currentPreviewSurface != null) {
+                currentPreviewSurface.release();
+                currentPreviewSurface = null;
+            }
         } catch (Exception ignored) {
+        }
+        if (shutterButton != null && !recording) {
+            shutterButton.setEnabled(false);
+            shutterButton.setAlpha(0.45f);
         }
     }
 
@@ -804,14 +1288,28 @@ public class CameraActivity extends Activity {
     }
 
     private void flipCamera() {
-        if (recording || capturing) return;
+        if (recording) {
+            Toast.makeText(this, "Stop recording to flip camera.",
+                    Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (capturing) {
+            Toast.makeText(this, "Capturing…", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (!hasFrontCamera || !hasBackCamera) {
+            Toast.makeText(this, "This device has one camera.",
+                    Toast.LENGTH_SHORT).show();
+            return;
+        }
         frontFacing = !frontFacing;
         torchOn = false;
-        torchButton.setContentDescription("Torch off");
-        if (torchLabel != null) torchLabel.setText("Torch off");
         zoom = 1f;
         zoomBar.setProgress(0);
+        updateIntentExtras();
         closeCamera();
+        statusView.setText(frontFacing
+                ? "Switching to front camera…" : "Switching to back camera…");
         openCamera();
     }
 
@@ -822,14 +1320,17 @@ public class CameraActivity extends Activity {
         if (maxZoom > 1f) {
             zoomBar.setProgress(Math.round((zoom - 1f) / (maxZoom - 1f) * 100));
         }
-        statusView.setText(String.format(java.util.Locale.US,
-                "Zoom %.1f×", zoom));
+        if (zoomLabel != null) {
+            zoomLabel.setText(String.format(java.util.Locale.US,
+                    "Zoom %.1f×", zoom));
+        }
         refreshPreview();
     }
 
     private void tapToFocus(float x, float y, int viewWidth, int viewHeight) {
         if (session == null || camera == null || sensorArray == null
-                || viewWidth <= 0 || viewHeight <= 0 || recording) {
+                || viewWidth <= 0 || viewHeight <= 0
+                || currentPreviewSurface == null) {
             return;
         }
         try {
@@ -861,6 +1362,12 @@ public class CameraActivity extends Activity {
                     CaptureRequest.CONTROL_AF_MODE_AUTO);
             builder.set(CaptureRequest.CONTROL_AF_TRIGGER,
                     CaptureRequest.CONTROL_AF_TRIGGER_START);
+            if (recording) {
+                // No single capture into the recorder surface: move
+                // the metering regions on the repeating request.
+                session.setRepeatingRequest(builder.build(), null, handler);
+                return;
+            }
             session.capture(builder.build(),
                     new CameraCaptureSession.CaptureCallback() {
                         @Override
@@ -870,7 +1377,7 @@ public class CameraActivity extends Activity {
                             refreshPreview();
                         }
                     }, handler);
-            statusView.setText("Focusing…");
+            if (!recording) statusView.setText("Focusing…");
         } catch (Exception ignored) {
             // Focus is best-effort; continuous AF remains.
         }
@@ -879,13 +1386,20 @@ public class CameraActivity extends Activity {
     // ---------- photo ----------
 
     private void takePhoto() {
-        if (capturing || camera == null || session == null
-                || imageReader == null) {
+        if (capturing) return;
+        if (camera == null || session == null || imageReader == null) {
+            Toast.makeText(this, "Camera is still starting…",
+                    Toast.LENGTH_SHORT).show();
             return;
         }
         capturing = true;
+        capturingGeneration = generation;
+        capturingFileName = fileName;
         shutterButton.setEnabled(false);
+        shutterButton.setAlpha(0.45f);
+        setModeSwitchEnabled(false);
         statusView.setText("Capturing…");
+        mainHandler.postDelayed(captureWatchdog, 6000);
         try {
             CaptureRequest.Builder builder = camera.createCaptureRequest(
                     CameraDevice.TEMPLATE_STILL_CAPTURE);
@@ -901,11 +1415,33 @@ public class CameraActivity extends Activity {
                                                        TotalCaptureResult result) {
                             // The JPEG itself arrives via ImageReader.
                         }
+
+                        @Override
+                        public void onCaptureFailed(CameraCaptureSession s,
+                                CaptureRequest request,
+                                android.hardware.camera2.CaptureFailure failure) {
+                            runOnUiThread(() -> resetCapture(
+                                    "Photo capture failed — try again."));
+                        }
                     }, handler);
         } catch (Exception e) {
-            capturing = false;
-            fail("Photo capture failed: " + e.getMessage());
+            resetCapture("Photo capture failed — try again.");
         }
+    }
+
+    /** Capture failed/timed out: stay in the camera, ready to retry,
+     *  instead of a dead shutter or a surprise system-camera jump. */
+    private void resetCapture(String message) {
+        mainHandler.removeCallbacks(captureWatchdog);
+        capturing = false;
+        capturingGeneration = -1; // a late image is discarded
+        if (finished) return;
+        shutterButton.setEnabled(camera != null && session != null);
+        shutterButton.setAlpha(shutterButton.isEnabled() ? 1f : 0.45f);
+        setModeSwitchEnabled(true);
+        Toast.makeText(this, message, Toast.LENGTH_LONG).show();
+        updateStatusText();
+        refreshPreview();
     }
 
     private int jpegOrientation() {
@@ -925,36 +1461,60 @@ public class CameraActivity extends Activity {
 
     private void savePhoto(ImageReader reader) {
         Image image = null;
+        // A late image from a timed-out capture whose mode has since
+        // switched must not land in the new mode's pending file.
+        if (capturingGeneration != generation || capturingFileName == null
+                || !capturingFileName.equals(fileName)) {
+            try {
+                image = reader.acquireLatestImage();
+            } catch (Exception ignored) {
+            } finally {
+                if (image != null) image.close();
+            }
+            return;
+        }
+        File out = outputFile();
         try {
             image = reader.acquireLatestImage();
-            if (image == null) throw new IllegalStateException("no image");
+            if (image == null || image.getPlanes().length == 0) {
+                throw new IllegalStateException("no image");
+            }
             ByteBuffer buffer = image.getPlanes()[0].getBuffer();
             byte[] bytes = new byte[buffer.remaining()];
             buffer.get(bytes);
-            File out = outputFile();
             try (FileOutputStream stream = new FileOutputStream(out)) {
                 stream.write(bytes);
+                stream.getFD().sync();
             }
             if (out.length() == 0) throw new IllegalStateException("empty file");
+            mainHandler.removeCallbacks(captureWatchdog);
+            capturing = false;
             runOnUiThread(this::succeed);
         } catch (Exception e) {
-            runOnUiThread(() -> fail("Could not save the photo: "
-                    + e.getMessage()));
+            // Storage failure etc.: remove any partial file and let
+            // the user retry from the same framing.
+            out.delete();
+            runOnUiThread(() -> resetCapture(
+                    "Could not save the photo — check storage and try again."));
         } finally {
             if (image != null) image.close();
-            capturing = false;
         }
     }
 
     // ---------- video ----------
 
     private void startRecording() {
-        if (recording || camera == null || session == null) return;
+        if (recording) return;
+        if (camera == null || session == null
+                || currentPreviewSurface == null) {
+            Toast.makeText(this, "Camera is still starting…",
+                    Toast.LENGTH_SHORT).show();
+            return;
+        }
+        final int gen = generation;
         try {
             recorder = new MediaRecorder();
-            boolean withAudio = checkSelfPermission(
-                    Manifest.permission.RECORD_AUDIO)
-                    == PackageManager.PERMISSION_GRANTED;
+            boolean withAudio = audioGranted();
             if (withAudio) {
                 recorder.setAudioSource(MediaRecorder.AudioSource.MIC);
             }
@@ -972,8 +1532,19 @@ public class CameraActivity extends Activity {
             }
             recorder.setOrientationHint(jpegOrientation());
             recorder.setMaxDuration(180_000);
+            recorder.setOnInfoListener((mr, what, extra) -> {
+                if (what == MediaRecorder
+                        .MEDIA_RECORDER_INFO_MAX_DURATION_REACHED) {
+                    runOnUiThread(() -> stopRecordingAndFinish(false));
+                }
+            });
+            recorder.setOnErrorListener((mr, what, extra) ->
+                    runOnUiThread(() -> {
+                        if (recording) stopRecordingAndFinish(false);
+                    }));
             recorder.prepare();
-            Surface recorderSurface = recorder.getSurface();
+            recordingSurface = recorder.getSurface();
+            final Surface recorderSurface = recordingSurface;
 
             session.close();
             session = null;
@@ -983,6 +1554,10 @@ public class CameraActivity extends Activity {
                     new CameraCaptureSession.StateCallback() {
                         @Override
                         public void onConfigured(CameraCaptureSession configured) {
+                            if (gen != generation) {
+                                configured.close();
+                                return;
+                            }
                             session = configured;
                             try {
                                 CaptureRequest.Builder builder =
@@ -995,52 +1570,89 @@ public class CameraActivity extends Activity {
                                         null, handler);
                                 recorder.start();
                                 recording = true;
+                                recordingStartedAt = System.currentTimeMillis();
                                 runOnUiThread(() -> {
-                                    shutterButton.setText("■");
-                                    shutterButton.setContentDescription("Stop recording");
-                                    statusView.setText("Recording… tap Stop "
-                                            + "to finish (max 3 minutes)");
+                                    updateModeUi();
+                                    setModeSwitchEnabled(false);
+                                    if (flipButton != null) {
+                                        flipButton.setAlpha(0.45f);
+                                    }
+                                    mainHandler.removeCallbacks(recordingTick);
+                                    recordingTick.run();
                                 });
                             } catch (Exception e) {
                                 runOnUiThread(() -> fail(
-                                        "Video recording failed: "
-                                                + e.getMessage()));
+                                        "Video recording failed"
+                                                + (e.getMessage() == null ? "."
+                                                        : ": " + e.getMessage())));
                             }
                         }
 
                         @Override
                         public void onConfigureFailed(CameraCaptureSession failed) {
-                            runOnUiThread(() -> fail(
-                                    "Video recording could not start."));
+                            if (gen == generation) {
+                                runOnUiThread(() -> fail(
+                                        "Video recording could not start."));
+                            }
                         }
                     }, handler);
         } catch (Exception e) {
-            fail("Video recording failed: " + e.getMessage());
+            fail("Video recording failed"
+                    + (e.getMessage() == null ? "." : ": " + e.getMessage()));
         }
     }
 
-    private void stopRecordingAndFinish() {
+    /**
+     * Stop and hand the file to MainActivity's pipeline. A
+     * too-short/corrupt recording (stop() throws, no moov, zero
+     * duration) is deleted: from the shutter the user stays in the
+     * camera to retry; from Back they leave as a plain cancel.
+     */
+    private void stopRecordingAndFinish(boolean exitIfInvalid) {
+        if (!recording) return;
+        mainHandler.removeCallbacks(recordingTick);
         stopRecorderQuietly();
         File out = outputFile();
-        if (out.exists() && out.length() > 0) {
+        if (out.exists() && out.length() > 0
+                && PhotoFiles.videoDurationMs(out) > 0) {
             succeed();
-        } else {
-            fail("The video file is empty.");
+            return;
         }
+        out.delete();
+        if (exitIfInvalid) {
+            cancelFinish();
+            return;
+        }
+        Toast.makeText(this,
+                "Recording was too short — nothing saved. Try again.",
+                Toast.LENGTH_LONG).show();
+        setModeSwitchEnabled(true);
+        updateModeUi();
+        updateControlAvailability();
+        // The recorder session is spent; reopen for a live preview.
+        closeCamera();
+        openCamera();
     }
 
-    private void stopRecorderQuietly() {
-        if (recorder == null) return;
-        try {
-            if (recording) recorder.stop();
-        } catch (Exception ignored) {
-            // Stopping too soon can throw; the file check decides.
+    /** Returns true if the recorder stopped cleanly. */
+    private boolean stopRecorderQuietly() {
+        boolean ok = false;
+        if (recorder != null) {
+            try {
+                if (recording) {
+                    recorder.stop();
+                    ok = true;
+                }
+            } catch (Exception ignored) {
+                // Stopping too soon can throw; the file check decides.
+            }
+            try {
+                recorder.reset();
+            } catch (Exception ignored) {
+            }
         }
         recording = false;
-        try {
-            recorder.reset();
-        } catch (Exception ignored) {
-        }
+        return ok;
     }
 
     // ---------- results ----------
@@ -1052,7 +1664,9 @@ public class CameraActivity extends Activity {
     private void succeed() {
         if (finished) return;
         finished = true;
-        setResult(RESULT_OK);
+        mainHandler.removeCallbacks(recordingTick);
+        mainHandler.removeCallbacks(captureWatchdog);
+        setResult(RESULT_OK, resultIntent());
         finish();
     }
 
@@ -1060,7 +1674,9 @@ public class CameraActivity extends Activity {
     private void fail(String message) {
         if (finished) return;
         finished = true;
-        Intent result = new Intent();
+        mainHandler.removeCallbacks(recordingTick);
+        mainHandler.removeCallbacks(captureWatchdog);
+        Intent result = resultIntent();
         result.putExtra(EXTRA_CAMERA_ERROR, message);
         setResult(RESULT_CANCELED, result);
         runOnUiThread(() -> {

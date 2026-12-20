@@ -1,10 +1,18 @@
 package io.github.hitduress67.sitecam;
 
+import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
+import android.provider.Settings;
 import android.text.InputType;
+import android.view.View;
+import android.widget.AdapterView;
+import android.widget.TextView;
 import android.widget.ArrayAdapter;
 import android.widget.CheckBox;
 import android.widget.EditText;
@@ -19,7 +27,13 @@ import android.widget.Toast;
  * data/storage — plus help/about and onboarding replay.
  */
 public class SettingsActivity extends Activity {
+    private static final int REQ_PERMISSION = 41;
+
     private LinearLayout root;
+    private boolean built;
+    private boolean dialogShowing;
+    /** Spinner listeners fire for the initial selection too. */
+    private boolean initialising;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -31,13 +45,46 @@ public class SettingsActivity extends Activity {
         root.setPadding(48, 48, 48, 48);
         scroll.addView(root);
         setContentView(scroll);
+        AppLock.install(getApplication());
         show();
+        built = true;
     }
 
     @Override
     protected void onResume() {
         super.onResume();
-        if (root != null) show();
+        // Refresh values changed elsewhere, but never rebuild under
+        // an open dialog. Capture/lock controls save immediately
+        // (see below), so there are no unsaved edits to lose.
+        if (built && root != null && !dialogShowing) show();
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode,
+            String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions,
+                grantResults);
+        if (requestCode == REQ_PERMISSION && root != null) show();
+    }
+
+    private void toast(String message) {
+        Toast.makeText(this, message, Toast.LENGTH_LONG).show();
+    }
+
+    /** Immediate-save spinner: one save semantics for every control. */
+    private void onSpinnerChosen(Spinner spinner,
+                                 java.util.function.IntConsumer apply) {
+        spinner.setOnItemSelectedListener(
+                new AdapterView.OnItemSelectedListener() {
+                    @Override
+                    public void onItemSelected(AdapterView<?> parent,
+                            View view, int position, long id) {
+                        if (!initialising) apply.accept(position);
+                    }
+
+                    @Override
+                    public void onNothingSelected(AdapterView<?> parent) {}
+                });
     }
 
     private Spinner spinner(String[] labels, int selected) {
@@ -50,6 +97,7 @@ public class SettingsActivity extends Activity {
     }
 
     private void show() {
+        initialising = true;
         root.removeAllViews();
         root.addView(Ui.text(this, "Settings", 26, Ui.TEXT));
         root.addView(Ui.text(this,
@@ -69,6 +117,12 @@ public class SettingsActivity extends Activity {
         }
         Spinner stampSpinner = spinner(AppSettings.STAMP_LABELS, stampIndex);
         stampSpinner.setContentDescription("Stamp format");
+        onSpinnerChosen(stampSpinner, position -> {
+            if (!AppSettings.setStampFormat(this,
+                    AppSettings.STAMP_FORMATS[position])) {
+                toast("Could not save the stamp format.");
+            }
+        });
         root.addView(stampSpinner);
         root.addView(Ui.text(this, "Camera", 14, Ui.MUTED));
         Spinner cameraSpinner = spinner(new String[]{
@@ -86,23 +140,59 @@ public class SettingsActivity extends Activity {
         grid.setTextColor(Ui.TEXT);
         grid.setMinHeight(Ui.dp(this, 48));
         grid.setChecked(AppSettings.cameraGrid(this));
+        // The grid only exists in the in-app camera; grey it out
+        // (visibly disabled) when the system camera is chosen.
+        grid.setEnabled(AppSettings.inAppCamera(this));
+        grid.setAlpha(grid.isEnabled() ? 1f : 0.5f);
+        grid.setOnCheckedChangeListener((button, checked) -> {
+            if (!initialising
+                    && !AppSettings.setCameraGrid(this, checked)) {
+                toast("Could not save the grid setting.");
+            }
+        });
         root.addView(grid);
+        onSpinnerChosen(cameraSpinner, position -> {
+            boolean inApp = position == 0;
+            if (!AppSettings.setInAppCamera(this, inApp)) {
+                toast("Could not save the camera choice.");
+            }
+            grid.setEnabled(inApp);
+            grid.setAlpha(inApp ? 1f : 0.5f);
+        });
         root.addView(Ui.text(this, "Distance units (map)", 14, Ui.MUTED));
         Spinner unitsSpinner = spinner(new String[]{
                 "Metric (m / km)", "Imperial (ft / mi)"},
                 AppSettings.imperial(this) ? 1 : 0);
         unitsSpinner.setContentDescription("Distance units");
+        onSpinnerChosen(unitsSpinner, position -> {
+            if (!AppSettings.setImperial(this, position == 1)) {
+                toast("Could not save the distance units.");
+            }
+        });
         root.addView(unitsSpinner);
-        root.addView(Ui.button(this, "Save capture settings", v -> {
-            AppSettings.setStampFormat(this,
-                    AppSettings.STAMP_FORMATS[
-                            stampSpinner.getSelectedItemPosition()]);
-            AppSettings.setInAppCamera(this,
-                    cameraSpinner.getSelectedItemPosition() == 0);
-            AppSettings.setCameraGrid(this, grid.isChecked());
-            AppSettings.setImperial(this,
-                    unitsSpinner.getSelectedItemPosition() == 1);
-            Toast.makeText(this, "Settings saved.", Toast.LENGTH_SHORT).show();
+        root.addView(Ui.text(this,
+                "Capture settings save as soon as you change them.",
+                13, Ui.MUTED));
+
+        // Permissions: status, grant, and the system settings route.
+        root.addView(Ui.text(this, "Permissions", 19, Ui.TEXT));
+        permissionRow("Location (GPS stamp)",
+                Manifest.permission.ACCESS_FINE_LOCATION);
+        permissionRow("Camera", Manifest.permission.CAMERA);
+        permissionRow("Microphone (video sound, voice notes)",
+                Manifest.permission.RECORD_AUDIO);
+        if (Build.VERSION.SDK_INT >= 33) {
+            permissionRow("Notifications (upload progress)",
+                    Manifest.permission.POST_NOTIFICATIONS);
+        }
+        root.addView(Ui.button(this, "Open Android app settings", v -> {
+            try {
+                startActivity(new Intent(
+                        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        Uri.parse("package:" + getPackageName())));
+            } catch (Exception e) {
+                toast("Could not open Android settings.");
+            }
         }));
 
         // Own server / branding / crew / data
@@ -150,11 +240,24 @@ public class SettingsActivity extends Activity {
                 biometric.setMinHeight(Ui.dp(this, 48));
                 biometric.setChecked(AppLock.biometricEnabled(this));
                 biometric.setOnCheckedChangeListener((button, checked) -> {
-                    AppLock.setBiometricEnabled(this, checked);
-                    Toast.makeText(this, checked
-                            ? "Biometric unlock on. Your PIN still works."
-                            : "Biometric unlock off.",
-                            Toast.LENGTH_SHORT).show();
+                    if (initialising) return;
+                    // Changing how the lock opens needs the PIN,
+                    // same as changing the PIN itself.
+                    confirmPin("Confirm your PIN to turn biometric "
+                            + "unlock " + (checked ? "on" : "off"),
+                            () -> {
+                                if (AppLock.setBiometricEnabled(
+                                        this, checked)) {
+                                    toast(checked
+                                            ? "Biometric unlock on. "
+                                                    + "Your PIN still works."
+                                            : "Biometric unlock off.");
+                                } else {
+                                    toast("Could not save that.");
+                                }
+                                show();
+                            },
+                            () -> show());
                 });
                 root.addView(biometric);
             } else {
@@ -174,13 +277,22 @@ public class SettingsActivity extends Activity {
             Spinner timeoutSpinner =
                     spinner(AppLock.TIMEOUT_LABELS, timeoutIndex);
             timeoutSpinner.setContentDescription("App lock timeout");
+            onSpinnerChosen(timeoutSpinner, position -> {
+                int minutes = AppLock.TIMEOUT_MINUTES[position];
+                if (minutes == AppLock.timeoutMinutes(this)) return;
+                confirmPin("Confirm your PIN to change when SiteCam "
+                        + "re-locks",
+                        () -> {
+                            if (AppLock.setTimeoutMinutes(this, minutes)) {
+                                toast("Lock timeout saved.");
+                            } else {
+                                toast("Could not save that timeout.");
+                            }
+                            show();
+                        },
+                        () -> show());
+            });
             root.addView(timeoutSpinner);
-            root.addView(Ui.button(this, "Save lock timeout", v -> {
-                AppLock.setTimeoutMinutes(this, AppLock.TIMEOUT_MINUTES[
-                        timeoutSpinner.getSelectedItemPosition()]);
-                Toast.makeText(this, "Lock timeout saved.",
-                        Toast.LENGTH_SHORT).show();
-            }));
             root.addView(Ui.button(this, "Turn app lock off",
                     v -> disableLockDialog()));
         }
@@ -188,7 +300,16 @@ public class SettingsActivity extends Activity {
         // Help / about / onboarding
         root.addView(Ui.text(this, "Help & about", 19, Ui.TEXT));
         root.addView(Ui.button(this, "▶ Replay the welcome tour",
-                v -> Onboarding.show(this, null)));
+                v -> Onboarding.showReplay(this, () -> {
+                    if (CrewStore.isAdmin(this)) {
+                        openMain(MainActivity.EXTRA_OPEN_SERVER);
+                    } else {
+                        toast("Server setup is admin-only for your "
+                                + "current crew profile. Captures stay "
+                                + "on this phone until an admin connects "
+                                + "a server.");
+                    }
+                })));
         root.addView(Ui.button(this, "❓ Help", v -> helpDialog()));
         root.addView(Ui.text(this,
                 Native.version() + "\nYour site, your server. No "
@@ -198,15 +319,75 @@ public class SettingsActivity extends Activity {
                         + "server you control.",
                 14, Ui.MUTED));
         root.addView(Ui.button(this, "← Back", v -> finish()));
+        initialising = false;
+    }
+
+    private void permissionRow(String label, String permission) {
+        boolean granted = checkSelfPermission(permission)
+                == PackageManager.PERMISSION_GRANTED;
+        root.addView(Ui.listRow(this, granted ? "✓" : "○", label,
+                granted ? "Allowed" : "Not allowed — tap to allow",
+                granted ? null : v -> requestPermissions(
+                        new String[]{permission}, REQ_PERMISSION)));
+    }
+
+    /**
+     * PIN confirmation for lock-setting changes. The dialog stays
+     * open with an error on a wrong PIN; attempts count towards
+     * the same lockout as the lock screen.
+     */
+    private void confirmPin(String title, Runnable onConfirmed,
+                            Runnable onCancelled) {
+        LinearLayout form = new LinearLayout(this);
+        form.setOrientation(LinearLayout.VERTICAL);
+        EditText pin = pinField("Current PIN");
+        TextView error = Ui.text(this, "", 14, Ui.DESTRUCTIVE);
+        form.addView(pin);
+        form.addView(error);
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle(title)
+                .setView(form)
+                .setPositiveButton("Confirm", null)
+                .setNegativeButton("Cancel", (d, w) -> onCancelled.run())
+                .setOnCancelListener(d -> onCancelled.run())
+                .create();
+        dialogShowing = true;
+        dialog.setOnDismissListener(d -> dialogShowing = false);
+        dialog.setOnShowListener(d -> dialog.getButton(
+                AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            if (AppLock.lockoutRemainingMs(this) > 0) {
+                error.setText("Too many wrong PINs. Wait "
+                        + (AppLock.lockoutRemainingMs(this) / 1000 + 1)
+                        + " second(s) and try again.");
+                return;
+            }
+            String entered = pin.getText().toString().trim();
+            error.setText("Checking…");
+            new Thread(() -> {
+                boolean ok = AppLock.verify(this, entered);
+                runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    if (ok) {
+                        dialog.dismiss();
+                        onConfirmed.run();
+                    } else {
+                        pin.setText("");
+                        error.setText("Wrong PIN. Try again.");
+                    }
+                });
+            }).start();
+        }));
+        dialog.show();
     }
 
     private void openMain(String extra) {
+        // No CLEAR_TOP and no finish(): Settings stays in the back
+        // stack, so Back from the server/branding dialog returns
+        // here instead of stranding the user on the project list.
         Intent intent = new Intent(this, MainActivity.class);
         intent.putExtra(extra, true);
-        intent.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP
-                | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        intent.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
         startActivity(intent);
-        finish();
     }
 
     private EditText pinField(String hint) {
@@ -228,65 +409,113 @@ public class SettingsActivity extends Activity {
         if (current != null) form.addView(current);
         EditText pin = pinField("New PIN (4-8 digits)");
         EditText confirm = pinField("Repeat new PIN");
+        TextView error = Ui.text(this, "", 14, Ui.DESTRUCTIVE);
         form.addView(pin);
         form.addView(confirm);
-        new AlertDialog.Builder(this)
+        form.addView(error);
+        AlertDialog dialog = new AlertDialog.Builder(this)
                 .setTitle(changing ? "Change PIN" : "Set a PIN")
                 .setMessage("The PIN is never stored — only a salted "
                         + "hash, encrypted with this phone's keystore. "
                         + "If you forget it, the lock cannot be opened "
                         + "from inside SiteCam.")
                 .setView(form)
-                .setPositiveButton("Save PIN", (dialog, which) -> {
-                    String wanted = pin.getText().toString().trim();
-                    if (!wanted.equals(confirm.getText().toString().trim())) {
-                        Toast.makeText(this, "PINs do not match.",
-                                Toast.LENGTH_LONG).show();
-                        return;
-                    }
-                    new Thread(() -> {
-                        boolean currentOk = !changing || AppLock.verify(
-                                this, current.getText().toString().trim());
-                        boolean saved = currentOk
-                                && AppLock.setPin(this, wanted);
-                        runOnUiThread(() -> {
-                            Toast.makeText(this, !currentOk
-                                    ? "Current PIN is wrong."
-                                    : saved ? "App lock PIN saved."
-                                            : "PIN must be 4-8 digits.",
-                                    Toast.LENGTH_LONG).show();
-                            show();
-                        });
-                    }).start();
-                })
+                .setPositiveButton("Save PIN", null)
                 .setNegativeButton("Cancel", null)
-                .show();
+                .create();
+        dialogShowing = true;
+        dialog.setOnDismissListener(d -> dialogShowing = false);
+        // Override the positive button so validation errors keep
+        // the dialog (and everything typed) instead of dismissing.
+        dialog.setOnShowListener(d -> dialog.getButton(
+                AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            String wanted = pin.getText().toString().trim();
+            if (wanted.length() < 4 || wanted.length() > 8
+                    || !wanted.chars().allMatch(Character::isDigit)) {
+                error.setText("PIN must be 4-8 digits.");
+                return;
+            }
+            if (!wanted.equals(confirm.getText().toString().trim())) {
+                error.setText("PINs do not match. Type the same PIN "
+                        + "twice.");
+                return;
+            }
+            if (changing && AppLock.lockoutRemainingMs(this) > 0) {
+                error.setText("Too many wrong PINs. Wait "
+                        + (AppLock.lockoutRemainingMs(this) / 1000 + 1)
+                        + " second(s) and try again.");
+                return;
+            }
+            String currentPin = current == null ? ""
+                    : current.getText().toString().trim();
+            error.setText("Checking…");
+            new Thread(() -> {
+                boolean currentOk = !changing
+                        || AppLock.verify(this, currentPin);
+                boolean saved = currentOk && AppLock.setPin(this, wanted);
+                runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    if (!currentOk) {
+                        if (current != null) current.setText("");
+                        error.setText("Current PIN is wrong.");
+                    } else if (!saved) {
+                        error.setText("Could not save the PIN. "
+                                + "Try again.");
+                    } else {
+                        dialog.dismiss();
+                        toast("App lock PIN saved.");
+                        show();
+                    }
+                });
+            }).start();
+        }));
+        dialog.show();
     }
 
     private void disableLockDialog() {
+        LinearLayout form = new LinearLayout(this);
+        form.setOrientation(LinearLayout.VERTICAL);
         EditText current = pinField("Current PIN");
-        new AlertDialog.Builder(this)
+        TextView error = Ui.text(this, "", 14, Ui.DESTRUCTIVE);
+        form.addView(current);
+        form.addView(error);
+        AlertDialog dialog = new AlertDialog.Builder(this)
                 .setTitle("Turn app lock off?")
-                .setView(current)
-                .setPositiveButton("Turn off", (dialog, which) -> {
-                    String pin = current.getText().toString().trim();
-                    new Thread(() -> {
-                        boolean ok = AppLock.verify(this, pin);
-                        runOnUiThread(() -> {
-                            if (ok) {
-                                AppLock.disable(this);
-                                Toast.makeText(this, "App lock off.",
-                                        Toast.LENGTH_SHORT).show();
-                            } else {
-                                Toast.makeText(this, "Wrong PIN.",
-                                        Toast.LENGTH_LONG).show();
-                            }
-                            show();
-                        });
-                    }).start();
-                })
+                .setView(form)
+                .setPositiveButton("Turn off", null)
                 .setNegativeButton("Cancel", null)
-                .show();
+                .create();
+        dialogShowing = true;
+        dialog.setOnDismissListener(d -> dialogShowing = false);
+        dialog.setOnShowListener(d -> dialog.getButton(
+                AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            if (AppLock.lockoutRemainingMs(this) > 0) {
+                error.setText("Too many wrong PINs. Wait "
+                        + (AppLock.lockoutRemainingMs(this) / 1000 + 1)
+                        + " second(s) and try again.");
+                return;
+            }
+            String entered = current.getText().toString().trim();
+            error.setText("Checking…");
+            new Thread(() -> {
+                boolean ok = AppLock.verify(this, entered);
+                runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    if (!ok) {
+                        current.setText("");
+                        error.setText("Wrong PIN. Try again.");
+                    } else if (!AppLock.disable(this)) {
+                        error.setText("Could not turn the lock off. "
+                                + "Try again.");
+                    } else {
+                        dialog.dismiss();
+                        toast("App lock off.");
+                        show();
+                    }
+                });
+            }).start();
+        }));
+        dialog.show();
     }
 
     private void helpDialog() {

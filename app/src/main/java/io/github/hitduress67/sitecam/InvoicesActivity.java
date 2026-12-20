@@ -59,10 +59,12 @@ public class InvoicesActivity extends Activity {
     private String editorKind = "invoice";
     private String editorSignoffId = "";
     private long editorCreatedAt;
+    private boolean buildingEditor;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        AppLock.install(getApplication());
         projectId = getIntent().getStringExtra(EXTRA_PROJECT_ID);
         ScrollView scroll = new ScrollView(this);
         scroll.setBackgroundColor(Ui.BG);
@@ -85,7 +87,13 @@ public class InvoicesActivity extends Activity {
     private File draftFile() {
         File dir = new File(getFilesDir(), "drafts");
         dir.mkdirs();
-        return new File(dir, "invoice-" + projectId + ".json");
+        // Hashed: projectId comes from an intent extra and must
+        // never become a path.
+        String key = Native.sha256Hex(
+                String.valueOf(projectId).getBytes(
+                        java.nio.charset.StandardCharsets.UTF_8))
+                .substring(0, 32);
+        return new File(dir, "invoice-" + key + ".json");
     }
 
     private final TextWatcher dirtyWatcher = new TextWatcher() {
@@ -95,6 +103,9 @@ public class InvoicesActivity extends Activity {
                 int start, int before, int count) {}
         @Override public void afterTextChanged(Editable s) {
             editorDirty = true;
+            if (totalsView != null && !buildingEditor) {
+                refreshTotals();
+            }
         }
     };
 
@@ -106,7 +117,8 @@ public class InvoicesActivity extends Activity {
     protected void onPause() {
         super.onPause();
         if (editorDirty && numberField != null
-                && openInvoiceId != null) {
+                && openInvoiceId != null
+                && CrewStore.canWrite(this)) {
             saveDraft();
         }
     }
@@ -327,14 +339,33 @@ public class InvoicesActivity extends Activity {
     }
 
     private void newDocument(String kind) {
+        if (!CrewStore.canWrite(this)) {
+            toast("Client viewer is read-only.");
+            return;
+        }
         JSONObject project = loadProject();
         if (project == null) return;
         JSONArray invoices = project.optJSONArray("invoices");
+        // Next number from the highest existing suffix, so deleting
+        // a document does not make the next one reuse its number.
+        String prefix = "estimate".equals(kind) ? "EST-" : "INV-";
         int count = 0;
         if (invoices != null) {
             for (int i = 0; i < invoices.length(); i++) {
                 JSONObject inv = invoices.optJSONObject(i);
-                if (inv != null && kind.equals(inv.optString("kind"))) count++;
+                if (inv == null || !kind.equals(inv.optString("kind"))) {
+                    continue;
+                }
+                String number = inv.optString("number").trim();
+                if (number.toUpperCase(java.util.Locale.US)
+                        .startsWith(prefix)) {
+                    try {
+                        count = Math.max(count, Integer.parseInt(
+                                number.substring(prefix.length())
+                                        .trim()));
+                    } catch (NumberFormatException ignored) {
+                    }
+                }
             }
         }
         try {
@@ -376,6 +407,7 @@ public class InvoicesActivity extends Activity {
     }
 
     private void buildEditor(JSONObject invoice) {
+        buildingEditor = true;
         editorKind = invoice.optString("kind", "invoice");
         editorSignoffId = invoice.optString("signoff_id");
         editorCreatedAt = invoice.optLong("created_at",
@@ -407,8 +439,11 @@ public class InvoicesActivity extends Activity {
         root.addView(statusSpinner);
         currencyField = Ui.field(this, root, "Currency symbol (e.g. £, $, €)",
                 invoice.optString("currency", "£"));
+        long taxBps = invoice.optLong("tax_rate_bps");
         taxField = Ui.field(this, root, "Tax/VAT rate % (e.g. 20)",
-                Native.formatQty(invoice.optLong("tax_rate_bps") * 10));
+                (taxBps / 100) + "."
+                        + String.format(java.util.Locale.US, "%02d",
+                                Math.abs(taxBps % 100)));
         taxField.setInputType(InputType.TYPE_CLASS_NUMBER
                 | InputType.TYPE_NUMBER_FLAG_DECIMAL);
         discountField = Ui.field(this, root, "Discount (e.g. 25.00)",
@@ -434,10 +469,12 @@ public class InvoicesActivity extends Activity {
             }
         }
         if (lineFields.isEmpty()) addLineRow("", "1", "");
-        root.addView(Ui.button(this, "+ Add line item", v -> {
-            addLineRow("", "1", "");
-            editorDirty = true;
-        }));
+        if (CrewStore.canWrite(this)) {
+            root.addView(Ui.button(this, "+ Add line item", v -> {
+                addLineRow("", "1", "");
+                editorDirty = true;
+            }));
+        }
 
         totalsView = Ui.text(this, "", 15, Ui.ACCENT);
         root.addView(totalsView);
@@ -460,7 +497,8 @@ public class InvoicesActivity extends Activity {
                     "Client viewer is read-only.", 14, Ui.ACCENT));
         }
 
-        if (openInvoiceId != null && !openInvoiceId.isEmpty()) {
+        if (openInvoiceId != null && !openInvoiceId.isEmpty()
+                && CrewStore.canWrite(this)) {
             String invoiceId = openInvoiceId;
             root.addView(Ui.text(this, "Share / upload", 19, Ui.TEXT));
             root.addView(Ui.button(this, "Share PDF",
@@ -480,7 +518,7 @@ public class InvoicesActivity extends Activity {
                     signer.isEmpty() ? "✍ Add sign-off"
                             : "✍ Signed by " + signer + " — sign again",
                     v -> {
-                        saveEditor(false);
+                        if (!saveEditor(false)) return;
                         Intent intent = new Intent(this, SignatureActivity.class);
                         intent.putExtra(SignatureActivity.EXTRA_PROJECT_ID,
                                 projectId);
@@ -507,8 +545,50 @@ public class InvoicesActivity extends Activity {
         watchDirty(discountField);
         watchDirty(bankField);
         watchDirty(notesField);
+        // Spinner changes are edits too (skip the initial
+        // selection callback fired while building).
+        watchSpinner(kindSpinner);
+        watchSpinner(statusSpinner);
+        boolean canWrite = CrewStore.canWrite(this);
+        kindSpinner.setEnabled(canWrite);
+        statusSpinner.setEnabled(canWrite);
+        for (EditText field : new EditText[]{numberField, clientField,
+                issueField, dueField, currencyField, taxField,
+                discountField, bankField, notesField}) {
+            field.setEnabled(canWrite);
+        }
+        for (EditText[] fields : lineFields) {
+            for (EditText field : fields) field.setEnabled(canWrite);
+        }
         editorDirty = false;
+        buildingEditor = false;
         refreshTotals();
+    }
+
+    private void watchSpinner(Spinner spinner) {
+        final boolean[] first = {true};
+        spinner.setOnItemSelectedListener(
+                new android.widget.AdapterView.OnItemSelectedListener() {
+                    @Override
+                    public void onItemSelected(
+                            android.widget.AdapterView<?> parent,
+                            android.view.View view, int position,
+                            long id) {
+                        if (first[0]) {
+                            first[0] = false;
+                            return;
+                        }
+                        editorDirty = true;
+                        if (totalsView != null && !buildingEditor) {
+                            refreshTotals();
+                        }
+                    }
+
+                    @Override
+                    public void onNothingSelected(
+                            android.widget.AdapterView<?> parent) {
+                    }
+                });
     }
 
     private Spinner spinner(String[] options, int selected) {
@@ -570,13 +650,15 @@ public class InvoicesActivity extends Activity {
         watchDirty(desc);
         watchDirty(qtyField);
         watchDirty(priceField);
-        Button remove = Ui.button(this, "Remove line", v -> {
-            linesBox.removeView(row);
-            lineFields.remove(fields);
-            editorDirty = true;
-            refreshTotals();
-        });
-        row.addView(remove);
+        if (CrewStore.canWrite(this)) {
+            Button remove = Ui.button(this, "Remove line", v -> {
+                linesBox.removeView(row);
+                lineFields.remove(fields);
+                editorDirty = true;
+                refreshTotals();
+            });
+            row.addView(remove);
+        }
         linesBox.addView(row);
         lineFields.add(fields);
     }
@@ -663,7 +745,8 @@ public class InvoicesActivity extends Activity {
                 .append("Subtotal ")
                 .append(Native.formatMoney(t.optLong("subtotal_minor"), currency));
         if (t.optLong("discount_minor") != 0) {
-            sb.append(" · Discount -")
+            sb.append(" · Discount ")
+                    .append(t.optLong("discount_minor") > 0 ? "-" : "")
                     .append(Native.formatMoney(
                             t.optLong("discount_minor"), currency));
         }
@@ -676,13 +759,13 @@ public class InvoicesActivity extends Activity {
         totalsView.setText(sb.toString());
     }
 
-    private void saveEditor(boolean announce) {
+    private boolean saveEditor(boolean announce) {
         if (!CrewStore.canWrite(this)) {
             toast("Client viewer is read-only.");
-            return;
+            return false;
         }
         JSONObject invoice = collectInvoice(true);
-        if (invoice == null) return;
+        if (invoice == null) return false;
         JSONObject t = totals(invoice);
         JSONArray errors = t.optJSONArray("errors");
         if (errors != null && errors.length() > 0) {
@@ -696,10 +779,32 @@ public class InvoicesActivity extends Activity {
                     .setMessage(sb.toString())
                     .setPositiveButton("OK", null)
                     .show();
-            return;
+            return false;
         }
         JSONObject project = loadProject();
-        if (project == null) return;
+        if (project == null) return false;
+        // Duplicate kind+number makes documents indistinguishable
+        // and their generated files collide.
+        JSONArray existingInvoices = project.optJSONArray("invoices");
+        if (existingInvoices != null) {
+            for (int i = 0; i < existingInvoices.length(); i++) {
+                JSONObject other = existingInvoices.optJSONObject(i);
+                if (other != null
+                        && !invoice.optString("id")
+                                .equals(other.optString("id"))
+                        && invoice.optString("kind")
+                                .equals(other.optString("kind"))
+                        && invoice.optString("number").trim()
+                                .equalsIgnoreCase(
+                                        other.optString("number")
+                                                .trim())) {
+                    toast("Another " + invoice.optString("kind")
+                            + " already uses number "
+                            + invoice.optString("number") + ".");
+                    return false;
+                }
+            }
+        }
         try {
             JSONArray invoices = project.optJSONArray("invoices");
             if (invoices == null) {
@@ -720,6 +825,17 @@ public class InvoicesActivity extends Activity {
                                 existing.optString("author_id"));
                         invoice.put("author_name",
                                 existing.optString("author_name"));
+                    }
+                    // A sign-off recorded after this editor opened
+                    // must not be erased by the stale editor value.
+                    if (!existing.optString("signoff_id").isEmpty()
+                            && !existing.optString("signoff_id")
+                                    .equals(invoice
+                                            .optString("signoff_id"))) {
+                        invoice.put("signoff_id",
+                                existing.optString("signoff_id"));
+                        editorSignoffId =
+                                existing.optString("signoff_id");
                     }
                     invoices.put(i, invoice);
                     replaced = true;
@@ -747,8 +863,10 @@ public class InvoicesActivity extends Activity {
                         invoice.optString("currency", "£")));
             }
             showEditor(openInvoiceId);
+            return true;
         } catch (Exception e) {
             toast("Could not save: " + e.getMessage());
+            return false;
         }
     }
 
@@ -769,7 +887,13 @@ public class InvoicesActivity extends Activity {
 
     /** Generate PDF/HTML (saving first) then share or queue for upload. */
     private void exportDocument(String invoiceId, boolean pdf, boolean upload) {
-        saveEditor(false);
+        if (!CrewStore.canWrite(this)) {
+            toast("Client viewer is read-only.");
+            return;
+        }
+        // Never export the stale saved copy when the editor has
+        // unsaved/invalid changes.
+        if (!saveEditor(false)) return;
         if (openInvoiceId == null || openInvoiceId.isEmpty()) return;
         String savedId = openInvoiceId;
         new Thread(() -> {
@@ -786,12 +910,14 @@ public class InvoicesActivity extends Activity {
                     String html = Native.invoiceHtml(project.toString(), savedId,
                             BrandingSettings.load(this)
                                     .toJson(this, true).toString());
+                    ShareManager.requireHtml(html, "invoice page");
                     file = new File(ProjectStore.projectDir(this, projectId),
                             PdfReports.invoiceFileStem(invoice) + ".html");
                     ProjectStore.writeText(file, html);
                 }
                 String fileName = file.getName();
                 runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) return;
                     if (upload) {
                         UploadQueue.enqueueFile(this, projectId, fileName);
                         UploadQueue.process(this, true);
@@ -808,8 +934,12 @@ public class InvoicesActivity extends Activity {
                     }
                 });
             } catch (Exception e) {
-                runOnUiThread(() -> toast("Could not build document: "
-                        + e.getMessage()));
+                runOnUiThread(() -> {
+                    if (!isFinishing() && !isDestroyed()) {
+                        toast("Could not build document: "
+                                + e.getMessage());
+                    }
+                });
             }
         }).start();
     }
@@ -821,16 +951,24 @@ public class InvoicesActivity extends Activity {
         send.putExtra(Intent.EXTRA_STREAM, uri);
         send.putExtra(Intent.EXTRA_SUBJECT, subject);
         send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        AppLock.beginExternalActivity();
+
         startActivity(Intent.createChooser(send, "Share " + subject));
     }
 
     /** Generate the PDF, upload it to the user's server, share its URL. */
     private void shareInvoiceLink(String invoiceId) {
+        if (!CrewStore.canWrite(this)) {
+            toast("Client viewer is read-only.");
+            return;
+        }
+        if (!saveEditor(false)) return;
+        String savedId = openInvoiceId;
         toast("Building PDF and uploading to your server…");
         new Thread(() -> {
             try {
                 JSONObject project = loadProject();
-                JSONObject invoice = findInvoice(project, invoiceId);
+                JSONObject invoice = findInvoice(project, savedId);
                 if (project == null || invoice == null) {
                     throw new Exception("Document not found.");
                 }
@@ -838,7 +976,9 @@ public class InvoicesActivity extends Activity {
                         this, project, invoice);
                 String link = ShareManager.reportLink(
                         this, projectId, file.getName());
-                runOnUiThread(() -> new AlertDialog.Builder(this)
+                runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    new AlertDialog.Builder(this)
                         .setTitle("Share link")
                         .setMessage(link + "\n\n" + ShareManager.HONESTY)
                         .setPositiveButton("Share link", (d, w) ->
@@ -846,9 +986,14 @@ public class InvoicesActivity extends Activity {
                                         invoice.optString("number")
                                                 + " — SiteCam", link)))
                         .setNegativeButton("Close", null)
-                        .show());
+                        .show();
+                });
             } catch (Exception e) {
-                runOnUiThread(() -> toast(e.getMessage()));
+                runOnUiThread(() -> {
+                    if (!isFinishing() && !isDestroyed()) {
+                        toast(e.getMessage());
+                    }
+                });
             }
         }).start();
     }
@@ -857,6 +1002,10 @@ public class InvoicesActivity extends Activity {
         new AlertDialog.Builder(this)
                 .setTitle("Delete this document?")
                 .setPositiveButton("Delete", (d, w) -> {
+                    if (!CrewStore.isAdmin(this)) {
+                        toast("Only an admin can delete documents.");
+                        return;
+                    }
                     JSONObject project = loadProject();
                     JSONArray invoices = project == null
                             ? null : project.optJSONArray("invoices");
@@ -870,7 +1019,10 @@ public class InvoicesActivity extends Activity {
                         }
                         try {
                             ProjectStore.save(this, project);
-                        } catch (Exception ignored) {
+                        } catch (Exception e) {
+                            toast("Could not delete: "
+                                    + e.getMessage());
+                            return;
                         }
                     }
                     toast("Document deleted.");

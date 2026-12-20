@@ -57,34 +57,42 @@ final class ShareManager {
         String projectName = project.optString("name");
         JSONObject options = new JSONObject();
         options.put("template", "client");
+        // Client-facing: no voice notes or transcripts
+        // (include_transcripts gates both in the core).
+        options.put("include_transcripts", false);
         options.put("branding",
                 BrandingSettings.load(context).toJson(context, true));
         String html = Native.reportHtmlOptions(project.toString(),
                 options.toString());
-        // Rewrite capture references to <date>/<file> server paths
-        // and make sure those files are on the server.
+        requireHtml(html, "client update");
+        // Upload ONLY the files the page actually references
+        // (display file per capture + signoff signatures).
+        // Uploading every variant — originals, voice notes — put
+        // unreferenced private files in a folder the user may
+        // have made public for the client.
         File dir = ProjectStore.projectDir(context, projectId);
+        java.util.Map<String, String> uploaded =
+                new java.util.HashMap<>();
         JSONArray captures = project.optJSONArray("captures");
         if (captures != null) {
             for (int i = 0; i < captures.length(); i++) {
                 JSONObject c = captures.optJSONObject(i);
                 if (c == null) continue;
-                for (String field : new String[]{"markup_file", "scan_file",
-                        "stamped_file", "thumbnail_file", "file_name",
-                        "voice_file"}) {
-                    String name = c.optString(field);
-                    if (name.trim().isEmpty()) continue;
-                    String key = Native.uploadKey(projectName,
-                            c.optLong("taken_at"), name);
-                    String relative = key.substring(
-                            key.indexOf('/') + 1);
-                    html = html.replace("src=\"" + name + "\"",
-                            "src=\"" + relative + "\"");
-                    File local = new File(dir, name);
-                    if (local.exists() && !UploadQueue.isDone(
-                            context, projectId, name)) {
-                        Uploader.putKey(settings, key, local);
-                    }
+                String displayName = displayName(c);
+                if (displayName.isEmpty()
+                        || uploaded.containsKey(displayName)) {
+                    continue;
+                }
+                String key = Native.uploadKey(projectName,
+                        c.optLong("taken_at"), displayName);
+                String relative = key.substring(
+                        key.indexOf('/') + 1);
+                html = rewriteSrc(html, displayName, relative);
+                uploaded.put(displayName, relative);
+                File local = ProjectStore.childFile(dir, displayName);
+                if (local.isFile() && !UploadQueue.isDoneCurrent(
+                        context, projectId, displayName, local)) {
+                    Uploader.putKey(settings, key, local);
                 }
             }
         }
@@ -94,14 +102,18 @@ final class ShareManager {
                 JSONObject s = signoffs.optJSONObject(i);
                 if (s == null) continue;
                 String name = s.optString("signature_file");
-                if (name.isEmpty()) continue;
+                if (name.isEmpty() || uploaded.containsKey(name)) {
+                    continue;
+                }
                 String key = Native.uploadKey(projectName,
                         s.optLong("signed_at"), name);
-                html = html.replace("src=\"" + name + "\"",
-                        "src=\"" + key.substring(key.indexOf('/') + 1)
-                                + "\"");
-                File local = new File(dir, name);
-                if (local.exists()) Uploader.putKey(settings, key, local);
+                html = rewriteSrc(html, name,
+                        key.substring(key.indexOf('/') + 1));
+                uploaded.put(name, key);
+                File local = ProjectStore.childFile(dir, name);
+                if (local.isFile()) {
+                    Uploader.putKey(settings, key, local);
+                }
             }
         }
         File page = new File(dir, "client-update.html");
@@ -112,6 +124,66 @@ final class ShareManager {
         ActivityLog.log(context, projectId, "share",
                 "Client update page uploaded to your server", "");
         return url(settings, key);
+    }
+
+    /** Display-file choice mirroring the Rust core. */
+    private static String displayName(JSONObject capture) {
+        for (String field : new String[]{"markup_file", "scan_file",
+                "stamped_file"}) {
+            String name = capture.optString(field);
+            if (!name.trim().isEmpty()) return name;
+        }
+        if (!capture.optBoolean("original_removed")
+                && !capture.optString("file_name").trim().isEmpty()) {
+            return capture.optString("file_name");
+        }
+        return capture.optString("thumbnail_file");
+    }
+
+    /**
+     * Rewrite src="name" to the date-folder path. Rust percent-
+     * encodes src values, so match the encoded form too; the
+     * replacement path is encoded segment by segment.
+     */
+    private static String rewriteSrc(String html, String name,
+                                     String relative) {
+        String encodedRelative = encodePath(relative);
+        String out = html.replace("src=\"" + encodePath(name) + "\"",
+                "src=\"" + encodedRelative + "\"");
+        out = out.replace("src=\"" + name + "\"",
+                "src=\"" + encodedRelative + "\"");
+        return out;
+    }
+
+    private static String encodePath(String path) {
+        StringBuilder out = new StringBuilder();
+        for (String segment : path.split("/", -1)) {
+            if (out.length() > 0) out.append('/');
+            for (byte b : segment.getBytes(StandardCharsets.UTF_8)) {
+                int c = b & 0xff;
+                boolean unreserved = (c >= 'A' && c <= 'Z')
+                        || (c >= 'a' && c <= 'z')
+                        || (c >= '0' && c <= '9')
+                        || c == '-' || c == '.' || c == '_'
+                        || c == '~';
+                if (unreserved) {
+                    out.append((char) c);
+                } else {
+                    out.append(String.format("%%%02X", c));
+                }
+            }
+        }
+        return out.toString();
+    }
+
+    /** Rust returns an HTML comment on failure, not a page. */
+    static void requireHtml(String html, String what) throws Exception {
+        if (html == null || html.startsWith("<!-- SiteCam:")) {
+            throw new Exception("Could not generate the " + what
+                    + ": " + (html == null ? "no output"
+                            : html.replace("<!--", "")
+                                    .replace("-->", "").trim()));
+        }
     }
 
     /** Upload one capture's display file (if needed) and link to it. */
@@ -128,7 +200,8 @@ final class ShareManager {
         }
         String key = Native.uploadKey(project.optString("name"),
                 capture.optLong("taken_at"), display.getName());
-        if (!UploadQueue.isDone(context, projectId, display.getName())) {
+        if (!UploadQueue.isDoneCurrent(context, projectId,
+                display.getName(), display)) {
             Uploader.putKey(settings, key, display);
         }
         ActivityLog.log(context, projectId, "share",
@@ -143,16 +216,16 @@ final class ShareManager {
         ServerSettings settings = requireServer(context);
         JSONObject project = ProjectStore.load(context, projectId);
         if (project == null) throw new Exception("Project not found.");
-        File file = new File(ProjectStore.projectDir(context, projectId),
-                fileName);
-        if (!file.exists()) {
+        File file = ProjectStore.childFile(
+                ProjectStore.projectDir(context, projectId), fileName);
+        if (!file.isFile()) {
             throw new Exception("Generate the report first.");
         }
         String key = SyncEngine.projectSegment(project.optString("name"))
-                + "/" + fileName;
+                + "/" + file.getName();
         Uploader.putKey(settings, key, file);
         ActivityLog.log(context, projectId, "share",
-                "Shared a link to " + fileName, "");
+                "Shared a link to " + file.getName(), "");
         return url(settings, key);
     }
 

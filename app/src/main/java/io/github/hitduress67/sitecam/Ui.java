@@ -34,6 +34,9 @@ final class Ui {
     /** Pale blue wash behind icons, chips and selected states. */
     static final int ACCENT_SOFT = Color.rgb(0xE8, 0xF1, 0xFC);
     static final int AMBER_SOFT = Color.rgb(0xFE, 0xF3, 0xC7);
+    static final int DESTRUCTIVE = Color.rgb(0xB3, 0x26, 0x1E);
+    static final int DESTRUCTIVE_SOFT = Color.rgb(0xFD, 0xEC, 0xEA);
+    static final int DISABLED_TEXT = Color.rgb(0x9A, 0xA3, 0xAD);
 
     private Ui() {}
 
@@ -111,6 +114,34 @@ final class Ui {
         return b;
     }
 
+    /** Destructive action: pale red, dark-red bold text. */
+    static Button destructiveButton(Activity a, String label,
+                                    View.OnClickListener onClick) {
+        Button b = baseButton(a, label, onClick);
+        b.setTextColor(DESTRUCTIVE);
+        b.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        b.setBackground(ripple(a, DESTRUCTIVE_SOFT, 12, DESTRUCTIVE, 1));
+        return b;
+    }
+
+    /** Enable/disable with a visible disabled style, not just alpha. */
+    static void setButtonEnabled(Activity a, Button b, boolean enabled,
+                                 boolean primary) {
+        b.setEnabled(enabled);
+        b.setAlpha(enabled ? 1f : 0.55f);
+        if (!enabled) {
+            b.setTextColor(DISABLED_TEXT);
+            b.setBackground(rounded(a, Color.rgb(0xEE, 0xF0, 0xF2), 12,
+                    DIVIDER, 1));
+        } else if (primary) {
+            b.setTextColor(Color.WHITE);
+            b.setBackground(ripple(a, ACCENT, 12, Color.TRANSPARENT, 0));
+        } else {
+            b.setTextColor(TEXT);
+            b.setBackground(ripple(a, CARD, 12, DIVIDER, 1));
+        }
+    }
+
     /** Primary action: solid blue, white bold text. One per screen. */
     static Button primaryButton(Activity a, String label,
                                 View.OnClickListener onClick) {
@@ -134,6 +165,12 @@ final class Ui {
         b.setPadding(dp(a, 16), dp(a, 8), dp(a, 16), dp(a, 8));
         b.setContentDescription(label);
         b.setOnClickListener(onClick);
+        if (onClick == null) {
+            // A button with no action must look and behave disabled.
+            b.setEnabled(false);
+            b.setAlpha(0.55f);
+            b.setTextColor(DISABLED_TEXT);
+        }
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT);
@@ -176,7 +213,8 @@ final class Ui {
         t.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         t.setTextColor(selected ? Color.WHITE : NAVY);
         t.setGravity(Gravity.CENTER);
-        t.setMinHeight(dp(a, 40));
+        t.setMinHeight(dp(a, 48));
+        t.setMinWidth(dp(a, 48));
         t.setPadding(dp(a, 14), dp(a, 8), dp(a, 14), dp(a, 8));
         t.setBackground(selected
                 ? ripple(a, ACCENT, 20, Color.TRANSPARENT, 0)
@@ -205,7 +243,11 @@ final class Ui {
         LinearLayout row = new LinearLayout(a);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setBackground(ripple(a, CARD, 16, DIVIDER, 1));
+        // Non-clickable rows get no ripple and (below) no chevron:
+        // nothing should suggest a tap that does nothing.
+        row.setBackground(onClick != null
+                ? ripple(a, CARD, 16, DIVIDER, 1)
+                : rounded(a, CARD, 16, DIVIDER, 1));
         row.setElevation(dp(a, 1));
         row.setMinimumHeight(dp(a, 64));
         row.setPadding(dp(a, 12), dp(a, 8), dp(a, 12), dp(a, 8));
@@ -251,16 +293,18 @@ final class Ui {
         row.addView(texts, new LinearLayout.LayoutParams(
                 0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
 
-        TextView chevron = new TextView(a);
-        chevron.setText("›");
-        chevron.setTextSize(24);
-        chevron.setTextColor(MUTED);
-        chevron.setGravity(Gravity.CENTER);
-        chevron.setImportantForAccessibility(
-                View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-        chevron.setLayoutParams(new LinearLayout.LayoutParams(
-                dp(a, 32), LinearLayout.LayoutParams.WRAP_CONTENT));
-        row.addView(chevron);
+        if (onClick != null) {
+            TextView chevron = new TextView(a);
+            chevron.setText("›");
+            chevron.setTextSize(24);
+            chevron.setTextColor(MUTED);
+            chevron.setGravity(Gravity.CENTER);
+            chevron.setImportantForAccessibility(
+                    View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+            chevron.setLayoutParams(new LinearLayout.LayoutParams(
+                    dp(a, 32), LinearLayout.LayoutParams.WRAP_CONTENT));
+            row.addView(chevron);
+        }
         return row;
     }
 
@@ -279,6 +323,15 @@ final class Ui {
     // ---------- input ----------
 
     static EditText field(Activity a, LinearLayout form, String hint, String value) {
+        // A visible label above the field: a hint alone disappears
+        // as soon as the user types, leaving the field unlabelled.
+        if (hint != null && !hint.isEmpty()) {
+            TextView label = text(a, hint, 14, MUTED);
+            label.setPadding(0, dp(a, 8), 0, 0);
+            label.setImportantForAccessibility(
+                    View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+            form.addView(label);
+        }
         EditText input = new EditText(a);
         input.setHint(hint);
         input.setText(value == null ? "" : value);

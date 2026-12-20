@@ -23,6 +23,7 @@ final class PhotoFiles {
 
     /** IMG_1.jpg -> IMG_1_stamped.jpg (mirrors the Rust core helper). */
     static String stampedName(String fileName) {
+        if (fileName == null || fileName.isEmpty()) fileName = "capture.jpg";
         int dot = fileName.lastIndexOf('.');
         if (dot > 0 && dot < fileName.length() - 1) {
             return fileName.substring(0, dot) + "_stamped" + fileName.substring(dot);
@@ -31,6 +32,7 @@ final class PhotoFiles {
     }
 
     private static String derivedName(String fileName, String suffix, String ext) {
+        if (fileName == null || fileName.isEmpty()) fileName = "capture.jpg";
         int dot = fileName.lastIndexOf('.');
         if (dot > 0) return fileName.substring(0, dot) + suffix + "." + ext;
         return fileName + suffix + "." + ext;
@@ -53,6 +55,7 @@ final class PhotoFiles {
      * new bitmap. The source is left untouched.
      */
     static Bitmap enhanceDocument(Bitmap source) {
+        if (source == null || source.isRecycled()) return null;
         Bitmap out = Bitmap.createBitmap(source.getWidth(), source.getHeight(),
                 Bitmap.Config.ARGB_8888);
         Canvas canvas = new Canvas(out);
@@ -72,14 +75,32 @@ final class PhotoFiles {
         return out;
     }
 
+    /**
+     * Write via a temp file + rename, so a failed re-write (markup,
+     * scan, re-stamp) never truncates the previous good copy, and a
+     * failed first write leaves no partial file behind.
+     */
     static boolean writeJpeg(Bitmap bitmap, File file, int quality) {
-        try (FileOutputStream out = new FileOutputStream(file)) {
-            return bitmap.compress(Bitmap.CompressFormat.JPEG, quality, out)
-                    && file.exists() && file.length() > 0;
+        if (bitmap == null || file == null || bitmap.isRecycled()) return false;
+        File parent = file.getParentFile();
+        if (parent != null) parent.mkdirs();
+        File temp = new File(parent, file.getName() + ".tmp-"
+                + System.nanoTime());
+        try (FileOutputStream out = new FileOutputStream(temp)) {
+            if (!bitmap.compress(Bitmap.CompressFormat.JPEG, quality, out)) {
+                temp.delete();
+                return false;
+            }
+            out.getFD().sync();
         } catch (Exception e) {
-            file.delete();
+            temp.delete();
             return false;
         }
+        if (temp.length() == 0 || !temp.renameTo(file)) {
+            temp.delete();
+            return false;
+        }
+        return file.exists() && file.length() > 0;
     }
 
     /**
@@ -87,12 +108,19 @@ final class PhotoFiles {
      * applying EXIF orientation. Null if the file cannot be decoded.
      */
     static Bitmap decodeDownsampled(File file, int maxDim) {
+        if (file == null || maxDim <= 0 || !file.exists()) return null;
         BitmapFactory.Options bounds = new BitmapFactory.Options();
         bounds.inJustDecodeBounds = true;
         BitmapFactory.decodeFile(file.getAbsolutePath(), bounds);
         if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null;
+        // Sample so the decoded long side lands near maxDim (at
+        // most ~1.33x it). The textbook >= maxDim loop decoded a
+        // 5000px photo at full size for a 2560 cap — an OOM risk
+        // in markup/viewer on large-sensor phones.
+        int longest = Math.max(bounds.outWidth, bounds.outHeight);
         int sample = 1;
-        while (Math.max(bounds.outWidth, bounds.outHeight) / (sample * 2) >= maxDim) {
+        while (sample < 64
+                && longest / (sample * 2) >= maxDim * 3 / 4) {
             sample *= 2;
         }
         BitmapFactory.Options opts = new BitmapFactory.Options();
@@ -144,17 +172,70 @@ final class PhotoFiles {
         }
     }
 
-    /** A representative frame from a video, downsampled. Null on failure. */
-    static Bitmap videoFrame(File file, int maxDim) {
+    /** Duration of a video file in ms, or 0 if unreadable/corrupt
+     *  (e.g. a recording stopped before the moov atom was written). */
+    static long videoDurationMs(File file) {
+        if (file == null || !file.exists() || file.length() == 0) return 0;
         MediaMetadataRetriever retriever = new MediaMetadataRetriever();
         try {
             retriever.setDataSource(file.getAbsolutePath());
+            String duration = retriever.extractMetadata(
+                    MediaMetadataRetriever.METADATA_KEY_DURATION);
+            return duration == null ? 0 : Long.parseLong(duration);
+        } catch (Exception e) {
+            return 0;
+        } finally {
+            try {
+                retriever.release();
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    /** A representative frame from a video, downsampled. Null on failure. */
+    static Bitmap videoFrame(File file, int maxDim) {
+        if (file == null || maxDim <= 0 || !file.exists()) return null;
+        MediaMetadataRetriever retriever = new MediaMetadataRetriever();
+        try {
+            retriever.setDataSource(file.getAbsolutePath());
+            // A frame ~1s in (or halfway for very short clips) is
+            // rarely the black/fade first frame.
+            long durationMs = 0;
+            try {
+                String d = retriever.extractMetadata(
+                        MediaMetadataRetriever.METADATA_KEY_DURATION);
+                if (d != null) durationMs = Long.parseLong(d);
+            } catch (Exception ignored) {
+            }
+            long atUs = Math.min(1_000_000L, durationMs * 500L);
             Bitmap frame;
             if (Build.VERSION.SDK_INT >= 27) {
-                frame = retriever.getScaledFrameAtTime(0,
-                        MediaMetadataRetriever.OPTION_CLOSEST_SYNC, maxDim, maxDim);
+                // Preserve aspect: passing maxDim for both sides
+                // squashed portrait video into a square.
+                int width = parseMetaInt(retriever,
+                        MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH);
+                int height = parseMetaInt(retriever,
+                        MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT);
+                int rotation = parseMetaInt(retriever,
+                        MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION);
+                if (rotation == 90 || rotation == 270) {
+                    int swap = width;
+                    width = height;
+                    height = swap;
+                }
+                int scaledW = maxDim;
+                int scaledH = maxDim;
+                if (width > 0 && height > 0) {
+                    float ratio = Math.min(1f, (float) maxDim
+                            / Math.max(width, height));
+                    scaledW = Math.max(1, Math.round(width * ratio));
+                    scaledH = Math.max(1, Math.round(height * ratio));
+                }
+                frame = retriever.getScaledFrameAtTime(atUs,
+                        MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                        scaledW, scaledH);
             } else {
-                frame = retriever.getFrameAtTime(0,
+                frame = retriever.getFrameAtTime(atUs,
                         MediaMetadataRetriever.OPTION_CLOSEST_SYNC);
             }
             if (frame == null) return null;
@@ -162,8 +243,8 @@ final class PhotoFiles {
             if (longest > maxDim) {
                 float ratio = (float) maxDim / longest;
                 Bitmap scaled = Bitmap.createScaledBitmap(frame,
-                        Math.round(frame.getWidth() * ratio),
-                        Math.round(frame.getHeight() * ratio), true);
+                        Math.max(1, Math.round(frame.getWidth() * ratio)),
+                        Math.max(1, Math.round(frame.getHeight() * ratio)), true);
                 if (scaled != frame) frame.recycle();
                 return scaled;
             }
@@ -178,6 +259,15 @@ final class PhotoFiles {
         }
     }
 
+    private static int parseMetaInt(MediaMetadataRetriever retriever, int key) {
+        try {
+            String value = retriever.extractMetadata(key);
+            return value == null ? 0 : Integer.parseInt(value);
+        } catch (Exception e) {
+            return 0;
+        }
+    }
+
     /**
      * Write a stamped copy of {@code original} to {@code stamped}: the
      * photo (downsampled to at most 2560px on the long side) with a
@@ -185,6 +275,8 @@ final class PhotoFiles {
      * Returns false, leaving no partial file, if anything fails.
      */
     static boolean burnStamp(File original, File stamped, String stampText) {
+        if (original == null || stamped == null) return false;
+        if (stampText == null) stampText = "";
         Bitmap decoded = decodeDownsampled(original, 2560);
         if (decoded == null) return false;
         Bitmap canvasBitmap = decoded.copy(Bitmap.Config.ARGB_8888, true);
@@ -205,6 +297,14 @@ final class PhotoFiles {
                 size *= 0.92f;
                 text.setTextSize(size);
             }
+            if (text.measureText(stampText) > width - 2 * pad) {
+                // Still too wide at minimum size: ellipsise rather
+                // than run off the edge of the photo.
+                stampText = android.text.TextUtils.ellipsize(stampText,
+                        new android.text.TextPaint(text),
+                        width - 2 * pad,
+                        android.text.TextUtils.TruncateAt.END).toString();
+            }
 
             float barHeight = size * 2.2f;
             float barTop = height - barHeight;
@@ -217,15 +317,8 @@ final class PhotoFiles {
             float baseline = barTop + (barHeight + size * 0.7f) / 2f;
             canvas.drawText(stampText, pad, baseline, text);
 
-            try (FileOutputStream out = new FileOutputStream(stamped)) {
-                if (!canvasBitmap.compress(Bitmap.CompressFormat.JPEG, 90, out)) {
-                    stamped.delete();
-                    return false;
-                }
-            }
-            return stamped.exists() && stamped.length() > 0;
+            return writeJpeg(canvasBitmap, stamped, 90);
         } catch (Exception e) {
-            stamped.delete();
             return false;
         } finally {
             canvasBitmap.recycle();

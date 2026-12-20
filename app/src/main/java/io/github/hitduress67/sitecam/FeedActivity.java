@@ -32,6 +32,8 @@ public class FeedActivity extends Activity {
     private String projectId;
     private String captureId; // null/empty = project feed
     private LinearLayout root;
+    private boolean built;
+    private boolean dialogShowing;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -45,7 +47,15 @@ public class FeedActivity extends Activity {
         root.setPadding(48, 48, 48, 48);
         scroll.addView(root);
         setContentView(scroll);
+        AppLock.install(getApplication());
         show();
+        built = true;
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (built && !dialogShowing) show();
     }
 
     private String when(long seconds) {
@@ -58,13 +68,34 @@ public class FeedActivity extends Activity {
     }
 
     private void show() {
-        JSONObject project = ProjectStore.load(this, projectId);
+        JSONObject project = projectId == null || projectId.isEmpty()
+                ? null : ProjectStore.load(this, projectId);
         root.removeAllViews();
         if (project == null) {
             root.addView(Ui.text(this, "Project not found.", 16, Ui.TEXT));
+            root.addView(Ui.text(this,
+                    "It may have been deleted on this phone.",
+                    14, Ui.MUTED));
+            root.addView(Ui.button(this, "← Back", v -> finish()));
             return;
         }
         boolean captureMode = captureId != null && !captureId.isEmpty();
+        if (captureMode && captureById(project, captureId) == null) {
+            // A bogus/deleted capture must not collect comments
+            // that belong to nothing.
+            root.addView(Ui.text(this, "Capture not found", 26, Ui.TEXT));
+            root.addView(Ui.text(this,
+                    "That capture is no longer in “"
+                            + project.optString("name")
+                            + "”, so it cannot be commented on.",
+                    15, Ui.MUTED));
+            root.addView(Ui.button(this, "Project feed", v -> {
+                captureId = "";
+                show();
+            }));
+            root.addView(Ui.button(this, "← Back", v -> finish()));
+            return;
+        }
         root.addView(Ui.text(this,
                 captureMode ? "Capture comments" : "Project feed",
                 26, Ui.TEXT));
@@ -202,7 +233,14 @@ public class FeedActivity extends Activity {
         line.append(Native.initials(comment.optString("author_name")))
                 .append(" · ").append(comment.optString("author_name"))
                 .append(" · ").append(when(comment.optLong("created_at")));
-        if (comment.optLong("edited_at") > 0) line.append(" (edited)");
+        if (comment.optLong("edited_at") > 0) {
+            String editor = comment.optString("edited_by_name");
+            // An admin editing someone else's comment is attributed
+            // to the admin, not silently to the author.
+            line.append(editor.isEmpty()
+                    || editor.equals(comment.optString("author_name"))
+                    ? " (edited)" : " (edited by " + editor + ")");
+        }
         JSONArray mentions = comment.optJSONArray("mentions");
         if (mentions != null && mentions.length() > 0) {
             List<String> names = new ArrayList<>();
@@ -267,38 +305,93 @@ public class FeedActivity extends Activity {
     }
 
     private void commentDialog(JSONObject existing, String forCaptureId) {
+        if (!CrewStore.canWrite(this)) {
+            Toast.makeText(this,
+                    "Client viewer is read-only — comments are disabled.",
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
         JSONObject project = ProjectStore.load(this, projectId);
+        if (project == null) {
+            Toast.makeText(this, "Project not found.",
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
+        if (forCaptureId != null && !forCaptureId.isEmpty()
+                && captureById(project, forCaptureId) == null) {
+            Toast.makeText(this,
+                    "That capture is no longer in this project.",
+                    Toast.LENGTH_LONG).show();
+            show();
+            return;
+        }
         EditText input = new EditText(this);
         input.setHint("Comment — @Name mentions a crew member");
+        input.setContentDescription("Comment");
+        input.setMinHeight(Ui.dp(this, 56));
         if (existing != null) input.setText(existing.optString("body"));
+        android.widget.TextView error =
+                Ui.text(this, "", 14, Ui.DESTRUCTIVE);
+        LinearLayout form = new LinearLayout(this);
+        form.setOrientation(LinearLayout.VERTICAL);
+        form.addView(input);
+        form.addView(error);
         StringBuilder hint = new StringBuilder();
-        if (project != null) {
-            JSONArray crew = CrewStore.crewJsonForMentions(this, project);
-            for (int i = 0; i < crew.length(); i++) {
-                JSONObject m = crew.optJSONObject(i);
-                if (m == null) continue;
-                if (hint.length() > 0) hint.append(", ");
-                hint.append("@").append(m.optString("name"));
-            }
+        JSONArray crew = CrewStore.crewJsonForMentions(this, project);
+        for (int i = 0; i < crew.length(); i++) {
+            JSONObject m = crew.optJSONObject(i);
+            if (m == null) continue;
+            if (hint.length() > 0) hint.append(", ");
+            hint.append("@").append(m.optString("name"));
         }
-        new AlertDialog.Builder(this)
+        AlertDialog dialog = new AlertDialog.Builder(this)
                 .setTitle(existing == null ? "Add comment" : "Edit comment")
                 .setMessage(hint.length() == 0 ? null
                         : "Mention crew with " + hint)
-                .setView(input)
-                .setPositiveButton("Save", (d, w) -> {
-                    String body = input.getText().toString().trim();
-                    if (body.isEmpty()) return;
-                    saveComment(existing, forCaptureId, body);
-                })
+                .setView(form)
+                .setPositiveButton("Save", null)
                 .setNegativeButton("Cancel", null)
-                .show();
+                .create();
+        dialogShowing = true;
+        dialog.setOnDismissListener(d -> dialogShowing = false);
+        dialog.setOnShowListener(d -> dialog.getButton(
+                AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            String body = input.getText().toString().trim();
+            if (body.isEmpty()) {
+                error.setText("Write a comment first, or tap Cancel.");
+                return;
+            }
+            if (saveComment(existing, forCaptureId, body)) {
+                dialog.dismiss();
+            } else {
+                error.setText("Could not save — see the message "
+                        + "above and try again.");
+            }
+        }));
+        dialog.show();
     }
 
-    private void saveComment(JSONObject existing, String forCaptureId,
-                             String body) {
+    private boolean saveComment(JSONObject existing, String forCaptureId,
+                                String body) {
+        if (!CrewStore.canWrite(this)) {
+            Toast.makeText(this,
+                    "Client viewer is read-only — comments are disabled.",
+                    Toast.LENGTH_LONG).show();
+            return false;
+        }
         JSONObject project = ProjectStore.load(this, projectId);
-        if (project == null) return;
+        if (project == null) {
+            Toast.makeText(this, "Project not found.",
+                    Toast.LENGTH_LONG).show();
+            return false;
+        }
+        if (forCaptureId != null && !forCaptureId.isEmpty()
+                && captureById(project, forCaptureId) == null) {
+            Toast.makeText(this,
+                    "That capture is no longer in this project.",
+                    Toast.LENGTH_LONG).show();
+            return false;
+        }
         try {
             JSONArray comments = project.optJSONArray("comments");
             if (comments == null) {
@@ -326,45 +419,107 @@ public class FeedActivity extends Activity {
                                 + preview(body),
                         forCaptureId == null ? "" : forCaptureId);
             } else {
+                boolean found = false;
                 for (int i = 0; i < comments.length(); i++) {
                     JSONObject c = comments.optJSONObject(i);
                     if (c != null && existing.optString("id")
                             .equals(c.optString("id"))) {
+                        boolean mine = CrewStore.currentId(this)
+                                .equals(c.optString("author_id"));
+                        if (!mine && !CrewStore.isAdmin(this)) {
+                            Toast.makeText(this,
+                                    "Only the author or an admin can "
+                                            + "edit this comment.",
+                                    Toast.LENGTH_LONG).show();
+                            return false;
+                        }
                         c.put("body", body);
                         c.put("edited_at", System.currentTimeMillis() / 1000);
+                        c.put("edited_by", CrewStore.currentId(this));
+                        c.put("edited_by_name",
+                                CrewStore.currentName(this));
                         c.put("mentions", mentions);
+                        found = true;
                         break;
                     }
+                }
+                if (!found) {
+                    Toast.makeText(this,
+                            "That comment has already been deleted.",
+                            Toast.LENGTH_LONG).show();
+                    show();
+                    return false;
                 }
             }
             ProjectStore.save(this, project);
             Toast.makeText(this, "Comment saved.", Toast.LENGTH_LONG).show();
             show();
+            return true;
         } catch (Exception e) {
             Toast.makeText(this, "Could not save comment: "
                     + e.getMessage(), Toast.LENGTH_LONG).show();
+            return false;
         }
     }
 
     private void deleteComment(JSONObject comment) {
-        JSONObject project = ProjectStore.load(this, projectId);
-        if (project == null) return;
-        JSONArray comments = project.optJSONArray("comments");
-        if (comments != null) {
-            for (int i = comments.length() - 1; i >= 0; i--) {
-                JSONObject c = comments.optJSONObject(i);
-                if (c != null && comment.optString("id")
-                        .equals(c.optString("id"))) {
-                    comments.remove(i);
-                }
-            }
-        }
-        try {
-            ProjectStore.save(this, project);
-        } catch (Exception ignored) {
-        }
-        Toast.makeText(this, "Comment deleted.", Toast.LENGTH_LONG).show();
-        show();
+        new AlertDialog.Builder(this)
+                .setTitle("Delete this comment?")
+                .setMessage("“" + preview(comment.optString("body"))
+                        + "”\n\nThis cannot be undone.")
+                .setPositiveButton("Delete", (d, w) -> {
+                    JSONObject project =
+                            ProjectStore.load(this, projectId);
+                    if (project == null) {
+                        Toast.makeText(this, "Project not found.",
+                                Toast.LENGTH_LONG).show();
+                        return;
+                    }
+                    JSONArray comments = project.optJSONArray("comments");
+                    boolean removed = false;
+                    if (comments != null) {
+                        for (int i = comments.length() - 1; i >= 0; i--) {
+                            JSONObject c = comments.optJSONObject(i);
+                            if (c != null && comment.optString("id")
+                                    .equals(c.optString("id"))) {
+                                boolean mine = CrewStore.currentId(this)
+                                        .equals(c.optString("author_id"));
+                                if (!mine && !CrewStore.isAdmin(this)) {
+                                    Toast.makeText(this,
+                                            "Only the author or an "
+                                                    + "admin can delete "
+                                                    + "this comment.",
+                                            Toast.LENGTH_LONG).show();
+                                    return;
+                                }
+                                comments.remove(i);
+                                removed = true;
+                            }
+                        }
+                    }
+                    if (!removed) {
+                        Toast.makeText(this,
+                                "That comment has already been deleted.",
+                                Toast.LENGTH_LONG).show();
+                        show();
+                        return;
+                    }
+                    try {
+                        ProjectStore.save(this, project);
+                    } catch (Exception e) {
+                        Toast.makeText(this,
+                                "Could not delete comment: "
+                                        + e.getMessage(),
+                                Toast.LENGTH_LONG).show();
+                        show();
+                        return;
+                    }
+                    Toast.makeText(this, "Comment deleted.",
+                            Toast.LENGTH_LONG).show();
+                    show();
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
     }
 
     private String preview(String body) {

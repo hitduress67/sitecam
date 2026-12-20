@@ -21,15 +21,27 @@ import java.util.List;
 final class CaptureActions {
     private CaptureActions() {}
 
+    /** Request code shared with MainActivity's REQ_VIEWER (3): the
+     *  caller just refreshes on return. PhotoViewerActivity also
+     *  treats 3 as "reload" for comments opened from there. */
+    static final int REQ_REFRESH = 3;
+    private static final java.util.concurrent.atomic.AtomicBoolean SHARING =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+
     static void longPressMenu(Activity activity, String projectId,
                               JSONObject capture, Runnable onChanged) {
-        boolean isVideo = capture.optString("file_name")
-                .toLowerCase(java.util.Locale.US).endsWith(".mp4");
+        boolean isVideo = "video".equals(capture.optString("kind"))
+                || capture.optString("file_name")
+                        .toLowerCase(java.util.Locale.US).endsWith(".mp4");
         List<String> items = new ArrayList<>();
         items.add("💬 Comments");
         items.add("🔗 Share link (my server)");
-        items.add(capture.optBoolean("favourite")
-                ? "★ Remove favourite" : "☆ Mark favourite");
+        // Favourite is shared project metadata, not a personal
+        // bookmark: viewers (read-only) do not get to change it.
+        if (CrewStore.canWrite(activity)) {
+            items.add(capture.optBoolean("favourite")
+                    ? "★ Remove favourite" : "☆ Mark favourite");
+        }
         if (CrewStore.canWrite(activity)) {
             items.add("🖼 Use as project cover");
         }
@@ -66,7 +78,7 @@ final class CaptureActions {
                                 projectId);
                         intent.putExtra(MarkupActivity.EXTRA_CAPTURE_ID,
                                 capture.optString("id"));
-                        activity.startActivityForResult(intent, 3);
+                        activity.startActivityForResult(intent, REQ_REFRESH);
                     } else {
                         confirmDelete(activity, projectId, capture,
                                 onChanged);
@@ -81,32 +93,50 @@ final class CaptureActions {
         intent.putExtra(FeedActivity.EXTRA_PROJECT_ID, projectId);
         intent.putExtra(FeedActivity.EXTRA_CAPTURE_ID,
                 capture.optString("id"));
-        activity.startActivityForResult(intent, 3);
+        activity.startActivityForResult(intent, REQ_REFRESH);
     }
 
     /** Upload (if needed) and share the capture's server URL. */
     static void shareLink(Activity activity, String projectId,
                           JSONObject capture) {
+        if (!SHARING.compareAndSet(false, true)) {
+            Toast.makeText(activity, "Already preparing a share link…",
+                    Toast.LENGTH_SHORT).show();
+            return;
+        }
         Toast.makeText(activity, "Uploading to your server…",
                 Toast.LENGTH_SHORT).show();
         new Thread(() -> {
             try {
                 String link = ShareManager.captureLink(
                         activity, projectId, capture);
-                activity.runOnUiThread(() -> new AlertDialog.Builder(activity)
-                        .setTitle("Share link")
-                        .setMessage(link + "\n\n" + ShareManager.HONESTY)
-                        .setPositiveButton("Share link", (d, w) ->
-                                activity.startActivity(
-                                        ShareManager.shareIntent(
-                                                capture.optString("file_name")
-                                                        + " — SiteCam",
-                                                link)))
-                        .setNegativeButton("Close", null)
-                        .show());
+                activity.runOnUiThread(() -> {
+                    SHARING.set(false);
+                    if (activity.isFinishing() || activity.isDestroyed()) {
+                        return;
+                    }
+                    new AlertDialog.Builder(activity)
+                            .setTitle("Share link")
+                            .setMessage(link + "\n\n" + ShareManager.HONESTY)
+                            .setPositiveButton("Share link", (d, w) ->
+                                    activity.startActivity(
+                                            ShareManager.shareIntent(
+                                                    capture.optString("file_name")
+                                                            + " — SiteCam",
+                                                    link)))
+                            .setNegativeButton("Close", null)
+                            .show();
+                });
             } catch (Exception e) {
-                activity.runOnUiThread(() -> Toast.makeText(activity,
-                        e.getMessage(), Toast.LENGTH_LONG).show());
+                String message = e.getMessage() == null
+                        ? "Could not create a share link." : e.getMessage();
+                activity.runOnUiThread(() -> {
+                    SHARING.set(false);
+                    if (!activity.isFinishing() && !activity.isDestroyed()) {
+                        Toast.makeText(activity, message,
+                                Toast.LENGTH_LONG).show();
+                    }
+                });
             }
         }).start();
     }
@@ -178,6 +208,11 @@ final class CaptureActions {
     /** Star/unstar a capture (0.6.0); stored in project.json + sidecar. */
     static void toggleFavourite(Activity activity, String projectId,
                                 JSONObject capture, Runnable onChanged) {
+        if (!CrewStore.canWrite(activity)) {
+            Toast.makeText(activity, "Client viewer is read-only.",
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
         boolean now = !capture.optBoolean("favourite");
         try {
             JSONObject patch = new JSONObject();
@@ -198,8 +233,18 @@ final class CaptureActions {
     /** Make this capture the project's cover photo (0.6.0). */
     static void setCover(Activity activity, String projectId,
                          JSONObject capture, Runnable onChanged) {
-        JSONObject project = ProjectStore.load(activity, projectId);
-        if (project == null) return;
+        if (!CrewStore.canWrite(activity)) {
+            Toast.makeText(activity, "Client viewer is read-only.",
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
+        JSONObject project = projectId == null ? null
+                : ProjectStore.load(activity, projectId);
+        if (project == null) {
+            Toast.makeText(activity, "Could not set the cover photo.",
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
         try {
             project.put("cover_capture_id", capture.optString("id"));
             ProjectStore.save(activity, project);
@@ -213,12 +258,23 @@ final class CaptureActions {
     }
 
     static void openInMaps(Activity activity, JSONObject capture) {
+        if (capture.isNull("latitude") || capture.isNull("longitude")) {
+            Toast.makeText(activity, "No GPS location on this capture.",
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
         double lat = capture.optDouble("latitude");
         double lon = capture.optDouble("longitude");
+        if (lat < -90 || lat > 90 || lon < -180 || lon > 180) {
+            Toast.makeText(activity, "GPS location on this capture "
+                    + "looks invalid.", Toast.LENGTH_LONG).show();
+            return;
+        }
         String uri = String.format(java.util.Locale.US,
                 "geo:%f,%f?q=%f,%f(%s)", lat, lon, lat, lon,
                 android.net.Uri.encode(capture.optString("file_name")));
         try {
+            AppLock.beginExternalActivity();
             activity.startActivity(new Intent(Intent.ACTION_VIEW,
                     android.net.Uri.parse(uri)));
         } catch (Exception e) {

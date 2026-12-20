@@ -95,7 +95,28 @@ final class PdfReports {
             y = HEADER_H + 24;
         }
 
+        private boolean closed;
+
+        /** Idempotent: safe in a finally after writeTo. */
+        void close() {
+            if (closed) return;
+            closed = true;
+            try {
+                if (page != null) {
+                    doc.finishPage(page);
+                    page = null;
+                }
+            } catch (Exception ignored) {
+            }
+            try {
+                doc.close();
+            } catch (Exception ignored) {
+            }
+            if (logo != null && !logo.isRecycled()) logo.recycle();
+        }
+
         void finishPage() {
+            if (page == null) return;
             Paint footer = new Paint(Paint.ANTI_ALIAS_FLAG);
             footer.setColor(Color.GRAY);
             footer.setTextSize(9);
@@ -179,11 +200,25 @@ final class PdfReports {
 
         void writeTo(File file) throws Exception {
             if (page != null) finishPage();
-            try (FileOutputStream out = new FileOutputStream(file)) {
-                doc.writeTo(out);
+            // Temp + rename: a failed write must not truncate the
+            // previous report.pdf / invoice PDF.
+            File temp = new File(file.getParentFile(),
+                    file.getName() + ".tmp-" + System.nanoTime());
+            try {
+                try (FileOutputStream out = new FileOutputStream(temp)) {
+                    doc.writeTo(out);
+                    out.flush();
+                    try {
+                        out.getFD().sync();
+                    } catch (Exception ignored) {
+                    }
+                }
+                ProjectStore.moveReplacing(temp, file);
+            } catch (Exception e) {
+                temp.delete();
+                throw e;
             } finally {
-                doc.close();
-                if (logo != null) logo.recycle();
+                close();
             }
         }
 
@@ -205,28 +240,47 @@ final class PdfReports {
     }
 
     private static String dateOf(long unixSeconds) {
+        long clamped = Math.max(-62167219200L,
+                Math.min(253402300799L, unixSeconds));
         return DateTimeFormatter.ofPattern("yyyy-MM-dd")
                 .withZone(ZoneOffset.UTC)
-                .format(Instant.ofEpochSecond(unixSeconds));
+                .format(Instant.ofEpochSecond(clamped));
     }
 
     private static String stampOf(JSONObject capture) {
+        double lat = capture.optDouble("latitude", Double.NaN);
+        double lon = capture.optDouble("longitude", Double.NaN);
         boolean hasGps = !capture.isNull("latitude")
-                && !capture.isNull("longitude");
+                && !capture.isNull("longitude")
+                && Double.isFinite(lat) && Double.isFinite(lon)
+                && lat >= -90 && lat <= 90
+                && lon >= -180 && lon <= 180;
         return Native.stamp(capture.optLong("taken_at"),
                 hasGps ? capture.optDouble("latitude") : 0,
                 hasGps ? capture.optDouble("longitude") : 0, hasGps);
     }
 
     private static boolean isVideo(JSONObject capture) {
+        String name = capture.optString("file_name")
+                .toLowerCase(java.util.Locale.US);
         return "video".equals(capture.optString("kind"))
-                || capture.optString("file_name").toLowerCase().endsWith(".mp4");
+                || name.endsWith(".mp4") || name.endsWith(".mov")
+                || name.endsWith(".mkv") || name.endsWith(".webm")
+                || name.endsWith(".3gp");
     }
 
     private static Bitmap captureBitmap(Context context, String projectId,
                                         JSONObject capture, int maxDim) {
         File file = ProjectStore.displayFile(context, projectId, capture);
-        return isVideo(capture) ? PhotoFiles.videoFrame(file, maxDim)
+        String name = file.getName().toLowerCase(java.util.Locale.US);
+        boolean displayIsImage = name.endsWith(".jpg")
+                || name.endsWith(".jpeg") || name.endsWith(".png")
+                || name.endsWith(".webp");
+        // A video whose display file is its thumbnail/stamped
+        // image must be decoded as an image, not fed to the
+        // video frame extractor.
+        return isVideo(capture) && !displayIsImage
+                ? PhotoFiles.videoFrame(file, maxDim)
                 : PhotoFiles.decodeDownsampled(file, maxDim);
     }
 
@@ -241,7 +295,7 @@ final class PdfReports {
                 ? project.optString("name") + " — client update"
                 : project.optString("name") + " — report";
         Pager pager = new Pager(context, branding, title);
-
+        try {
         // Filtering decided by the Rust core, identical to HTML.
         Set<String> included = new HashSet<>();
         JSONArray ids = new JSONArray(Native.reportCaptureIds(
@@ -249,13 +303,14 @@ final class PdfReports {
         for (int i = 0; i < ids.length(); i++) included.add(ids.optString(i));
         List<JSONObject> captures = new ArrayList<>();
         JSONArray all = project.optJSONArray("captures");
-        if (all != null) {
-            for (int i = 0; i < all.length(); i++) {
-                JSONObject c = all.optJSONObject(i);
-                if (c != null && included.contains(c.optString("id"))) {
-                    captures.add(c);
-                }
-            }
+        // Rust order (chronological), matching the HTML report —
+        // not raw project order.
+        java.util.Set<String> seenIds = new HashSet<>();
+        for (int i = 0; i < ids.length(); i++) {
+            String id = ids.optString(i);
+            if (!seenIds.add(id)) continue;
+            JSONObject c = ProjectStore.findCapture(project, id);
+            if (c != null) captures.add(c);
         }
 
         String sub = project.optString("client");
@@ -412,9 +467,25 @@ final class PdfReports {
             if (isVideo(c)) pager.small("Video capture (frame shown)");
             pager.text(stampOf(c), 11, false, branding.colourInt());
             if (!c.optString("note").isEmpty()) pager.para(c.optString("note"));
+            if (options.optBoolean("include_comments", true)) {
+                JSONArray comments = project.optJSONArray("comments");
+                if (comments != null) {
+                    for (int i = 0; i < comments.length(); i++) {
+                        JSONObject comment = comments.optJSONObject(i);
+                        if (comment != null && c.optString("id").equals(
+                                comment.optString("capture_id"))) {
+                            pager.small(comment.optString("author_name")
+                                    + " · " + dateOf(comment
+                                            .optLong("created_at")));
+                            pager.para(comment.optString("body"));
+                        }
+                    }
+                }
+            }
             String tags = ProjectStore.tagsCsv(c);
             if (!tags.isEmpty()) pager.small("Tags: " + tags);
-            if (options.optBoolean("include_transcripts", true)
+            if (!"client".equals(template)
+                    && options.optBoolean("include_transcripts", true)
                     && !c.optString("transcript").trim().isEmpty()) {
                 pager.para("Transcript: " + c.optString("transcript").trim());
             }
@@ -456,6 +527,24 @@ final class PdfReports {
             pager.y += 10;
         }
 
+        if (options.optBoolean("include_activity", true)
+                && !"client".equals(template)) {
+            JSONArray activity = project.optJSONArray("activity");
+            if (activity != null && activity.length() > 0) {
+                pager.heading("Activity");
+                int shown = 0;
+                for (int i = activity.length() - 1; i >= 0
+                        && shown < 100; i--) {
+                    JSONObject event = activity.optJSONObject(i);
+                    if (event == null) continue;
+                    shown++;
+                    pager.small(dateOf(event.optLong("created_at"))
+                            + " · " + event.optString("actor_name")
+                            + " · " + event.optString("detail"));
+                }
+            }
+        }
+
         if (options.optBoolean("include_signoff", true)) {
             JSONArray signoffs = project.optJSONArray("signoffs");
             if (signoffs != null) {
@@ -472,6 +561,9 @@ final class PdfReports {
                 "report.pdf");
         pager.writeTo(file);
         return file;
+        } finally {
+            pager.close();
+        }
     }
 
     /** Mirrors the Rust core's satisfied rule for display. */
@@ -490,7 +582,9 @@ final class PdfReports {
         String sigFile = signoff.optString("signature_file");
         if (!sigFile.trim().isEmpty()) {
             Bitmap bitmap = PhotoFiles.decodeDownsampled(
-                    new File(ProjectStore.projectDir(context, projectId), sigFile),
+                    ProjectStore.childFile(
+                            ProjectStore.projectDir(context, projectId),
+                            sigFile),
                     640);
             if (bitmap != null) {
                 pager.imageBlock(bitmap, 120);
@@ -509,8 +603,14 @@ final class PdfReports {
         String number = invoice.optString("number").trim();
         String safe = number.replaceAll("[^A-Za-z0-9._-]", "-");
         if (safe.isEmpty()) safe = "document";
+        // Short id suffix: two documents sharing a number must not
+        // overwrite each other's PDF/HTML.
+        String id = invoice.optString("id")
+                .replaceAll("[^A-Za-z0-9]", "");
+        String suffix = id.length() >= 6
+                ? "-" + id.substring(0, 6) : "";
         return ("estimate".equals(invoice.optString("kind"))
-                ? "estimate_" : "invoice_") + safe;
+                ? "estimate_" : "invoice_") + safe + suffix;
     }
 
     static File writeInvoicePdf(Context context, JSONObject project,
@@ -519,11 +619,21 @@ final class PdfReports {
         BrandingSettings branding = BrandingSettings.load(context);
         String title = ("estimate".equals(invoice.optString("kind"))
                 ? "Estimate " : "Invoice ") + invoice.optString("number");
-        Pager pager = new Pager(context, branding, title);
-        String currency = invoice.optString("currency", "£").trim();
-        if (currency.isEmpty()) currency = "£";
         JSONObject totals = new JSONObject(
                 Native.invoiceTotalsJson(invoice.toString()));
+        JSONArray errors = totals.optJSONArray("errors");
+        if (errors != null && errors.length() > 0) {
+            StringBuilder message = new StringBuilder(
+                    "This document cannot be generated yet:");
+            for (int i = 0; i < errors.length(); i++) {
+                message.append("\n• ").append(errors.optString(i));
+            }
+            throw new Exception(message.toString());
+        }
+        Pager pager = new Pager(context, branding, title);
+        try {
+        String currency = invoice.optString("currency", "£").trim();
+        if (currency.isEmpty()) currency = "£";
 
         pager.para("Project: " + project.optString("name")
                 + " · Status: " + invoice.optString("status", "draft"));
@@ -561,21 +671,48 @@ final class PdfReports {
                 if (item == null) continue;
                 long qty = item.optLong("qty_milli");
                 long unit = item.optLong("unit_price_minor");
-                long lineTotal = Math.round(qty * unit / 1000.0);
-                // Exact line total comes from the same rounding as the
-                // core: recompute with integer half-away-from-zero.
-                long product = qty * unit;
-                lineTotal = product >= 0 ? (product + 500) / 1000
-                        : -((-product + 500) / 1000);
+                // BigInteger: qty*unit overflows long on absurd
+                // (or hostile imported) values.
+                java.math.BigInteger product =
+                        java.math.BigInteger.valueOf(qty)
+                                .multiply(java.math.BigInteger
+                                        .valueOf(unit));
+                java.math.BigInteger rounded = product.signum() >= 0
+                        ? product.add(java.math.BigInteger
+                                .valueOf(500))
+                        : product.subtract(java.math.BigInteger
+                                .valueOf(500));
+                long lineTotal = rounded.divide(
+                        java.math.BigInteger.valueOf(1000))
+                        .longValue();
                 Paint p = Pager.paint(12, false, Color.rgb(0x22, 0x22, 0x22));
                 String desc = item.optString("description");
                 List<String> lines = wrap(p, desc, 290);
-                pager.ensure(Math.max(20, lines.size() * 17 + 6));
-                float top = pager.y;
+                float top = -1;
                 for (String line : lines) {
+                    int pageBefore = pager.pageNo;
+                    pager.ensure(23);
+                    if (pager.pageNo != pageBefore) {
+                        // Repeat the table header on the new page.
+                        pager.canvas.drawText("Description", MARGIN,
+                                pager.y, head);
+                        drawRight(pager, "Qty", qtyX + 50, pager.y,
+                                head);
+                        drawRight(pager, "Unit price", unitX + 70,
+                                pager.y, head);
+                        drawRight(pager, "Amount", amountRight,
+                                pager.y, head);
+                        pager.y += 6;
+                        pager.canvas.drawRect(MARGIN, pager.y,
+                                amountRight, pager.y + 2, rule);
+                        pager.y += 18;
+                        top = -1;
+                    }
+                    if (top < 0) top = pager.y;
                     pager.canvas.drawText(line, MARGIN, pager.y, p);
                     pager.y += 17;
                 }
+                if (top < 0) top = pager.y;
                 drawRight(pager, Native.formatQty(qty), qtyX + 50, top, p);
                 drawRight(pager, Native.formatMoney(unit, currency),
                         unitX + 70, top, p);
@@ -590,13 +727,17 @@ final class PdfReports {
                 Native.formatMoney(totals.optLong("subtotal_minor"), currency),
                 false);
         if (totals.optLong("discount_minor") != 0) {
-            totalLine(pager, "Discount", "-"
-                    + Native.formatMoney(totals.optLong("discount_minor"), currency),
+            long discount = totals.optLong("discount_minor");
+            totalLine(pager, "Discount",
+                    (discount > 0 ? "-" : "")
+                            + Native.formatMoney(discount, currency),
                     false);
         }
         if (invoice.optLong("tax_rate_bps") != 0) {
-            totalLine(pager, "Tax/VAT ("
-                    + Native.formatQty(invoice.optLong("tax_rate_bps") * 10) + "%)",
+            long bps = invoice.optLong("tax_rate_bps");
+            String percent = (bps / 100) + "."
+                    + String.format("%02d", Math.abs(bps % 100));
+            totalLine(pager, "Tax/VAT (" + percent + "%)",
                     Native.formatMoney(totals.optLong("tax_minor"), currency),
                     false);
         }
@@ -627,6 +768,9 @@ final class PdfReports {
                 invoiceFileStem(invoice) + ".pdf");
         pager.writeTo(file);
         return file;
+        } finally {
+            pager.close();
+        }
     }
 
     private static List<String> wrap(Paint p, String s, float maxW) {

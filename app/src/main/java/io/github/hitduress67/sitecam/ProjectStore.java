@@ -17,7 +17,55 @@ import java.nio.charset.StandardCharsets;
  * stamped copies and a metadata sidecar (&lt;photo&gt;.json) per capture.
  */
 final class ProjectStore {
+    /** Serialises load-modify-save cycles within this process. */
+    static final Object LOCK = new Object();
+    private static final long MAX_JSON_BYTES = 64L * 1024 * 1024;
+
     private ProjectStore() {}
+
+    /**
+     * A project id safe to use as one folder name. Ids come from
+     * imported/synced JSON as well as from this phone, so anything
+     * that is not a plain token (path separators, "..", empty) is
+     * mapped deterministically to a hashed folder instead of ever
+     * resolving outside filesDir/projects.
+     */
+    static String safeProjectId(String id) {
+        if (id != null && id.matches("[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+                && !id.contains("..")) {
+            return id;
+        }
+        try {
+            java.security.MessageDigest digest =
+                    java.security.MessageDigest.getInstance("SHA-256");
+            byte[] hash = digest.digest(
+                    String.valueOf(id).getBytes(StandardCharsets.UTF_8));
+            StringBuilder sb = new StringBuilder("invalid-");
+            for (int i = 0; i < 12; i++) {
+                sb.append(String.format(java.util.Locale.US, "%02x",
+                        hash[i] & 0xFF));
+            }
+            return sb.toString();
+        } catch (Exception e) {
+            return "invalid-project";
+        }
+    }
+
+    /**
+     * A file directly inside {@code dir} for a stored file name.
+     * Capture/report/signature names are flat by design; any path
+     * components in a (possibly imported) name are stripped so the
+     * result can never escape the project folder.
+     */
+    static File childFile(File dir, String name) {
+        String base = name == null ? "" : name.trim();
+        int slash = Math.max(base.lastIndexOf('/'), base.lastIndexOf('\\'));
+        if (slash >= 0) base = base.substring(slash + 1);
+        if (base.isEmpty() || ".".equals(base) || "..".equals(base)) {
+            base = "__invalid__";
+        }
+        return new File(dir, base);
+    }
 
     static File projectsDir(Context context) {
         File dir = new File(context.getFilesDir(), "projects");
@@ -26,7 +74,7 @@ final class ProjectStore {
     }
 
     static File projectDir(Context context, String id) {
-        File dir = new File(projectsDir(context), id);
+        File dir = new File(projectsDir(context), safeProjectId(id));
         dir.mkdirs();
         return dir;
     }
@@ -47,7 +95,7 @@ final class ProjectStore {
      * A successful backup read heals the main file.
      */
     static JSONObject readJsonObject(File f) {
-        String text = readJsonText(f);
+        String text = readJsonText(f, true);
         if (text == null) return null;
         try {
             return new JSONObject(text);
@@ -58,7 +106,7 @@ final class ProjectStore {
 
     /** JSONArray twin of {@link #readJsonObject(File)}; null if absent/corrupt. */
     static JSONArray readJsonArray(File f) {
-        String text = readJsonText(f);
+        String text = readJsonText(f, false);
         if (text == null) return null;
         try {
             return new JSONArray(text);
@@ -67,12 +115,14 @@ final class ProjectStore {
         }
     }
 
-    private static String readJsonText(File f) {
-        if (!f.exists()) return null;
-        String text = tryReadJson(f);
+    private static String readJsonText(File f, boolean object) {
+        String text = f.exists() ? tryReadJson(f, object) : null;
         if (text != null) return text;
+        // Main file corrupt, wrong JSON type, or missing entirely
+        // (deleted/quarantined): the .bak copy is the recovery path
+        // in every case, not only when the main file exists.
         File bak = new File(f.getParentFile(), f.getName() + ".bak");
-        String bakText = bak.exists() ? tryReadJson(bak) : null;
+        String bakText = bak.exists() ? tryReadJson(bak, object) : null;
         if (bakText != null) {
             try {
                 writeText(f, bakText); // heal the main file
@@ -80,19 +130,30 @@ final class ProjectStore {
             }
             return bakText;
         }
-        quarantine(f);
+        if (f.exists()) quarantine(f);
         return null;
     }
 
-    /** File text if it is non-empty and parses as JSON, else null. */
+    /** File text if it parses as the expected JSON type, else null. */
     private static String tryReadJson(File f) {
+        return tryReadJson(f, null);
+    }
+
+    private static String tryReadJson(File f, Boolean object) {
         try {
+            if (f.length() > MAX_JSON_BYTES) return null;
             String text = readText(f);
-            if (text.trim().isEmpty()) return null;
             String trimmed = text.trim();
-            if (trimmed.startsWith("{")) new JSONObject(trimmed);
-            else if (trimmed.startsWith("[")) new JSONArray(trimmed);
-            else return null;
+            if (trimmed.isEmpty()) return null;
+            if (trimmed.startsWith("{")) {
+                if (Boolean.FALSE.equals(object)) return null;
+                new JSONObject(trimmed);
+            } else if (trimmed.startsWith("[")) {
+                if (Boolean.TRUE.equals(object)) return null;
+                new JSONArray(trimmed);
+            } else {
+                return null;
+            }
             return text;
         } catch (Exception e) {
             return null;
@@ -104,7 +165,8 @@ final class ProjectStore {
         try {
             if (f.exists() && f.length() > 0) {
                 File aside = new File(f.getParentFile(), f.getName()
-                        + ".corrupt-" + System.currentTimeMillis());
+                        + ".corrupt-" + System.currentTimeMillis()
+                        + "-" + System.nanoTime());
                 if (!f.renameTo(aside)) {
                     // Leave it in place rather than delete user data.
                 }
@@ -120,12 +182,20 @@ final class ProjectStore {
      * last-write-wins clock) and refreshes the crew snapshot.
      */
     static void save(Context context, JSONObject project) throws Exception {
-        try {
-            project.put("updated_at", System.currentTimeMillis() / 1000);
-        } catch (Exception ignored) {
+        synchronized (LOCK) {
+            try {
+                // Monotonic: two edits in the same second (or a
+                // clock step backwards) must still order correctly
+                // for sync last-write-wins.
+                long now = System.currentTimeMillis() / 1000;
+                long previous = project.optLong("updated_at");
+                project.put("updated_at",
+                        previous >= now ? previous + 1 : now);
+            } catch (Exception ignored) {
+            }
+            CrewStore.mergeWithProject(context, project);
+            saveRaw(context, project);
         }
-        CrewStore.mergeWithProject(context, project);
-        saveRaw(context, project);
     }
 
     /**
@@ -134,8 +204,14 @@ final class ProjectStore {
      * to what the server/other phone produced.
      */
     static void saveRaw(Context context, JSONObject project) throws Exception {
-        File f = new File(projectDir(context, project.getString("id")), "project.json");
-        writeText(f, project.toString(2));
+        synchronized (LOCK) {
+            String id = project.optString("id");
+            if (id.trim().isEmpty()) {
+                throw new Exception("Project has no id — not saving.");
+            }
+            File f = new File(projectDir(context, id), "project.json");
+            writeText(f, project.toString(2));
+        }
     }
 
     /** Canonical bytes of project.json as stored (sync hashing). */
@@ -149,11 +225,15 @@ final class ProjectStore {
 
     /** Total bytes of every file in a project folder. */
     static long projectBytes(Context context, String id) {
+        return dirBytes(projectDir(context, id));
+    }
+
+    private static long dirBytes(File dir) {
         long total = 0;
-        File[] files = projectDir(context, id).listFiles();
+        File[] files = dir.listFiles();
         if (files != null) {
             for (File f : files) {
-                if (f.isFile()) total += f.length();
+                total += f.isDirectory() ? dirBytes(f) : f.length();
             }
         }
         return total;
@@ -164,7 +244,13 @@ final class ProjectStore {
              ByteArrayOutputStream buf = new ByteArrayOutputStream()) {
             byte[] chunk = new byte[8192];
             int n;
-            while ((n = in.read(chunk)) > 0) buf.write(chunk, 0, n);
+            while ((n = in.read(chunk)) > 0) {
+                buf.write(chunk, 0, n);
+                if (buf.size() > MAX_JSON_BYTES) {
+                    throw new Exception("File too large to read as text: "
+                            + f.getName());
+                }
+            }
             return buf.toString(StandardCharsets.UTF_8.name());
         }
     }
@@ -179,37 +265,53 @@ final class ProjectStore {
     static void writeText(File f, String text) throws Exception {
         File dir = f.getParentFile();
         if (dir != null) dir.mkdirs();
-        File tmp = new File(dir, f.getName() + ".tmp-"
-                + System.identityHashCode(Thread.currentThread()) + "-"
-                + System.nanoTime());
-        try (FileOutputStream out = new FileOutputStream(tmp)) {
-            out.write(text.getBytes(StandardCharsets.UTF_8));
-            out.flush();
-            try {
-                out.getFD().sync();
-            } catch (Exception ignored) {
-                // fsync unsupported on some filesystems; rename is
-                // still atomic.
-            }
-        }
-        if (f.getName().endsWith(".json") && f.exists() && f.length() > 0
-                && tryReadJson(f) != null) {
-            File bak = new File(dir, f.getName() + ".bak");
-            try {
-                java.nio.file.Files.copy(f.toPath(), bak.toPath(),
-                        java.nio.file.StandardCopyOption.REPLACE_EXISTING);
-            } catch (Exception ignored) {
-                // Backup is best-effort; the atomic rename still runs.
-            }
-        }
-        if (!tmp.renameTo(f)) {
-            // Same-folder rename should not fail; fall back to a
-            // direct write rather than losing the update.
-            try (FileOutputStream out = new FileOutputStream(f)) {
+        String suffix = ".tmp-" + System.identityHashCode(Thread.currentThread())
+                + "-" + System.nanoTime();
+        File tmp = new File(dir, f.getName() + suffix);
+        try {
+            try (FileOutputStream out = new FileOutputStream(tmp)) {
                 out.write(text.getBytes(StandardCharsets.UTF_8));
-            } finally {
-                tmp.delete();
+                out.flush();
+                try {
+                    out.getFD().sync();
+                } catch (Exception ignored) {
+                    // fsync unsupported on some filesystems; rename
+                    // is still atomic.
+                }
             }
+            if (f.getName().endsWith(".json") && f.exists() && f.length() > 0
+                    && tryReadJson(f) != null) {
+                // Refresh .bak atomically too: a crash while copying
+                // must not destroy the previous good backup.
+                File bak = new File(dir, f.getName() + ".bak");
+                File bakTmp = new File(dir, bak.getName() + suffix);
+                try {
+                    java.nio.file.Files.copy(f.toPath(), bakTmp.toPath(),
+                            java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                    moveReplacing(bakTmp, bak);
+                } catch (Exception ignored) {
+                    bakTmp.delete();
+                    // Backup is best-effort; the atomic rename of
+                    // the new contents still runs.
+                }
+            }
+            moveReplacing(tmp, f);
+        } finally {
+            if (tmp.exists()) tmp.delete();
+        }
+    }
+
+    /** Rename over the target; never falls back to a truncating
+     *  direct write, which would destroy the old file on failure. */
+    static void moveReplacing(File from, File to) throws Exception {
+        if (from.renameTo(to)) return;
+        try {
+            java.nio.file.Files.move(from.toPath(), to.toPath(),
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                    java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+        } catch (java.nio.file.AtomicMoveNotSupportedException e) {
+            java.nio.file.Files.move(from.toPath(), to.toPath(),
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING);
         }
     }
 
@@ -249,15 +351,15 @@ final class ProjectStore {
      */
     static File displayFile(Context context, String projectId, JSONObject capture) {
         File dir = projectDir(context, projectId);
-        for (String key : new String[]{"markup_file", "scan_file", "stamped_file",
-                "thumbnail_file"}) {
+        for (String key : new String[]{"markup_file", "scan_file",
+                "stamped_file", "file_name", "thumbnail_file"}) {
             String name = capture.optString(key);
             if (!name.trim().isEmpty()) {
-                File f = new File(dir, name);
-                if (f.exists()) return f;
+                File f = childFile(dir, name);
+                if (f.isFile()) return f;
             }
         }
-        return new File(dir, capture.optString("file_name"));
+        return childFile(dir, capture.optString("file_name"));
     }
 
     /** Base image for new markup: stamped copy if any, else original
@@ -267,11 +369,11 @@ final class ProjectStore {
         for (String key : new String[]{"scan_file", "stamped_file"}) {
             String name = capture.optString(key);
             if (!name.trim().isEmpty()) {
-                File f = new File(dir, name);
-                if (f.exists()) return f;
+                File f = childFile(dir, name);
+                if (f.isFile()) return f;
             }
         }
-        return new File(dir, capture.optString("file_name"));
+        return childFile(dir, capture.optString("file_name"));
     }
 
     /**
@@ -280,6 +382,13 @@ final class ProjectStore {
      */
     static JSONObject updateCapture(Context context, String projectId,
                                     String captureId, JSONObject patch) {
+        synchronized (LOCK) {
+            return updateCaptureLocked(context, projectId, captureId, patch);
+        }
+    }
+
+    private static JSONObject updateCaptureLocked(Context context,
+            String projectId, String captureId, JSONObject patch) {
         JSONObject project = load(context, projectId);
         if (project == null) return null;
         JSONObject capture = findCapture(project, captureId);
@@ -308,6 +417,7 @@ final class ProjectStore {
     }
 
     static JSONObject findCapture(JSONObject project, String captureId) {
+        if (project == null || captureId == null) return null;
         JSONArray captures = project.optJSONArray("captures");
         if (captures == null) return null;
         for (int i = 0; i < captures.length(); i++) {
@@ -320,9 +430,13 @@ final class ProjectStore {
     static JSONArray parseTags(String csv) {
         JSONArray tags = new JSONArray();
         if (csv != null) {
+            java.util.Set<String> seen = new java.util.HashSet<>();
             for (String t : csv.split(",")) {
                 String tag = t.trim();
-                if (!tag.isEmpty()) tags.put(tag);
+                if (!tag.isEmpty()
+                        && seen.add(tag.toLowerCase(java.util.Locale.US))) {
+                    tags.put(tag);
+                }
             }
         }
         return tags;
@@ -342,14 +456,24 @@ final class ProjectStore {
 
     static void writeSidecar(Context context, String projectId, JSONObject capture)
             throws Exception {
-        File sidecar = new File(projectDir(context, projectId),
-                capture.optString("file_name") + ".json");
+        String fileName = capture.optString("file_name").trim();
+        if (fileName.isEmpty()) return;
+        File sidecar = childFile(projectDir(context, projectId),
+                fileName + ".json");
         writeText(sidecar, capture.toString(2));
     }
 
     /** Update note/tags in project.json and the sidecar. False if not found. */
     static boolean updateNoteTags(Context context, String projectId, String captureId,
                                   String note, String tagsCsv) {
+        synchronized (LOCK) {
+            return updateNoteTagsLocked(context, projectId, captureId,
+                    note, tagsCsv);
+        }
+    }
+
+    private static boolean updateNoteTagsLocked(Context context,
+            String projectId, String captureId, String note, String tagsCsv) {
         JSONObject project = load(context, projectId);
         if (project == null) return false;
         JSONObject capture = findCapture(project, captureId);
@@ -369,90 +493,124 @@ final class ProjectStore {
      * Delete a capture completely: JSON entry, original photo, stamped
      * copy and sidecar. False if the capture was not found.
      */
-    static boolean deleteCapture(Context context, String projectId, String captureId) {
-        JSONObject project = load(context, projectId);
-        if (project == null) return false;
-        JSONArray captures = project.optJSONArray("captures");
-        if (captures == null) return false;
-        for (int i = 0; i < captures.length(); i++) {
-            JSONObject c = captures.optJSONObject(i);
-            if (c == null || !captureId.equals(c.optString("id"))) continue;
-            captures.remove(i);
-            try {
-                save(context, project);
-            } catch (Exception e) {
-                return false;
-            }
-            // Prune before/after pairs and walkthroughs referencing it.
-            try {
-                JSONArray pairs = project.optJSONArray("pairs");
-                if (pairs != null) {
-                    for (int j = pairs.length() - 1; j >= 0; j--) {
-                        JSONObject pair = pairs.optJSONObject(j);
-                        if (pair != null && (captureId.equals(pair.optString("before_id"))
-                                || captureId.equals(pair.optString("after_id")))) {
-                            pairs.remove(j);
-                        }
-                    }
+    static boolean deleteCapture(Context context, String projectId,
+                                 String captureId) {
+        synchronized (LOCK) {
+            JSONObject project = load(context, projectId);
+            if (project == null || captureId == null) return false;
+            JSONArray captures = project.optJSONArray("captures");
+            if (captures == null) return false;
+            for (int i = 0; i < captures.length(); i++) {
+                JSONObject c = captures.optJSONObject(i);
+                if (c == null || !captureId.equals(c.optString("id"))) {
+                    continue;
                 }
-                JSONArray sequences = project.optJSONArray("sequences");
-                if (sequences != null) {
-                    for (int j = 0; j < sequences.length(); j++) {
-                        JSONObject seq = sequences.optJSONObject(j);
-                        JSONArray ids = seq == null ? null
-                                : seq.optJSONArray("capture_ids");
-                        if (ids != null) {
-                            for (int k = ids.length() - 1; k >= 0; k--) {
-                                if (captureId.equals(ids.optString(k))) ids.remove(k);
+                captures.remove(i);
+                // Prune every reference BEFORE the single save, so a
+                // failure cannot leave dangling pairs/forms/comments
+                // pointing at a capture that no longer exists.
+                try {
+                    JSONArray pairs = project.optJSONArray("pairs");
+                    if (pairs != null) {
+                        for (int j = pairs.length() - 1; j >= 0; j--) {
+                            JSONObject pair = pairs.optJSONObject(j);
+                            if (pair != null && (captureId.equals(
+                                            pair.optString("before_id"))
+                                    || captureId.equals(
+                                            pair.optString("after_id")))) {
+                                pairs.remove(j);
                             }
                         }
                     }
-                }
-                JSONArray forms = project.optJSONArray("forms");
-                if (forms != null) {
-                    for (int j = 0; j < forms.length(); j++) {
-                        JSONObject form = forms.optJSONObject(j);
-                        JSONArray items = form == null ? null
-                                : form.optJSONArray("items");
-                        if (items == null) continue;
-                        for (int k = 0; k < items.length(); k++) {
-                            JSONObject item = items.optJSONObject(k);
-                            if (item != null && captureId.equals(
-                                    item.optString("photo_capture_id"))) {
-                                item.put("photo_capture_id", "");
-                                if (item.optBoolean("required_photo")) {
-                                    item.put("done", false);
-                                    item.put("done_at", JSONObject.NULL);
+                    JSONArray sequences = project.optJSONArray("sequences");
+                    if (sequences != null) {
+                        for (int j = 0; j < sequences.length(); j++) {
+                            JSONObject seq = sequences.optJSONObject(j);
+                            JSONArray ids = seq == null ? null
+                                    : seq.optJSONArray("capture_ids");
+                            if (ids != null) {
+                                for (int k = ids.length() - 1; k >= 0; k--) {
+                                    if (captureId.equals(ids.optString(k))) {
+                                        ids.remove(k);
+                                    }
                                 }
                             }
                         }
                     }
-                }
-                JSONArray comments = project.optJSONArray("comments");
-                if (comments != null) {
-                    for (int j = comments.length() - 1; j >= 0; j--) {
-                        JSONObject comment = comments.optJSONObject(j);
-                        if (comment != null && captureId.equals(
-                                comment.optString("capture_id"))) {
-                            comments.remove(j);
+                    JSONArray forms = project.optJSONArray("forms");
+                    if (forms != null) {
+                        for (int j = 0; j < forms.length(); j++) {
+                            JSONObject form = forms.optJSONObject(j);
+                            JSONArray items = form == null ? null
+                                    : form.optJSONArray("items");
+                            if (items == null) continue;
+                            for (int k = 0; k < items.length(); k++) {
+                                JSONObject item = items.optJSONObject(k);
+                                if (item != null && captureId.equals(
+                                        item.optString("photo_capture_id"))) {
+                                    item.put("photo_capture_id", "");
+                                    if (item.optBoolean("required_photo")) {
+                                        item.put("done", false);
+                                        item.put("done_at", JSONObject.NULL);
+                                    }
+                                }
+                            }
                         }
                     }
+                    JSONArray comments = project.optJSONArray("comments");
+                    if (comments != null) {
+                        for (int j = comments.length() - 1; j >= 0; j--) {
+                            JSONObject comment = comments.optJSONObject(j);
+                            if (comment != null && captureId.equals(
+                                    comment.optString("capture_id"))) {
+                                comments.remove(j);
+                            }
+                        }
+                    }
+                    if (captureId.equals(
+                            project.optString("cover_capture_id"))) {
+                        project.put("cover_capture_id", "");
+                    }
+                    save(context, project);
+                } catch (Exception e) {
+                    return false;
                 }
-                save(context, project);
-            } catch (Exception ignored) {
-                // Capture entry is already removed; pruning is best effort.
+                // Delete files only when no surviving capture still
+                // references the same name (duplicate imports can
+                // share a file name).
+                java.util.Set<String> stillUsed = new java.util.HashSet<>();
+                for (int j = 0; j < captures.length(); j++) {
+                    JSONObject other = captures.optJSONObject(j);
+                    if (other == null) continue;
+                    stillUsed.add(other.optString("file_name"));
+                    for (String key : new String[]{"stamped_file",
+                            "markup_file", "scan_file", "voice_file",
+                            "thumbnail_file"}) {
+                        stillUsed.add(other.optString(key));
+                    }
+                }
+                File dir = projectDir(context, projectId);
+                java.util.List<String> names = new java.util.ArrayList<>();
+                names.add(c.optString("file_name"));
+                for (String key : new String[]{"stamped_file",
+                        "markup_file", "scan_file", "voice_file",
+                        "thumbnail_file"}) {
+                    names.add(c.optString(key));
+                }
+                for (String name : names) {
+                    if (!name.trim().isEmpty() && !stillUsed.contains(name)) {
+                        deleteQuietly(childFile(dir, name));
+                    }
+                }
+                String sidecar = c.optString("file_name") + ".json";
+                if (!stillUsed.contains(c.optString("file_name"))) {
+                    deleteQuietly(childFile(dir, sidecar));
+                    deleteQuietly(childFile(dir, sidecar + ".bak"));
+                }
+                return true;
             }
-            File dir = projectDir(context, projectId);
-            deleteQuietly(new File(dir, c.optString("file_name")));
-            for (String key : new String[]{"stamped_file", "markup_file",
-                    "scan_file", "voice_file", "thumbnail_file"}) {
-                String name = c.optString(key);
-                if (!name.trim().isEmpty()) deleteQuietly(new File(dir, name));
-            }
-            deleteQuietly(new File(dir, c.optString("file_name") + ".json"));
-            return true;
+            return false;
         }
-        return false;
     }
 
     private static void deleteQuietly(File f) {
@@ -468,7 +626,7 @@ final class ProjectStore {
         File[] dirs = projectsDir(context).listFiles();
         if (dirs != null) {
             for (File d : dirs) {
-                if (d.isDirectory()) {
+                if (d.isDirectory() && !d.getName().startsWith(".")) {
                     JSONObject project = load(context, d.getName());
                     if (project != null) out.add(project);
                 }

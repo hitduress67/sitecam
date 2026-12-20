@@ -59,6 +59,10 @@ public class PhotoViewerActivity extends Activity {
     private Button playButton;
     private Button prevButton;
     private Button nextButton;
+    private Button favouriteButton;
+    private String pendingDictationCaptureId;
+    private String pendingScanCaptureId;
+    private String playingVoiceCaptureId;
 
     private static final int REQ_MARKUP = 10;
     private static final int REQ_SPEECH = 11;
@@ -84,6 +88,7 @@ public class PhotoViewerActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        AppLock.install(getApplication());
         projectId = getIntent().getStringExtra(EXTRA_PROJECT_ID);
         String captureId = getIntent().getStringExtra(EXTRA_CAPTURE_ID);
         setResult(RESULT_OK);
@@ -123,19 +128,35 @@ public class PhotoViewerActivity extends Activity {
         stampView = text(15, ACCENT);
         stampView.setTypeface(
                 Typeface.create("sans-serif-medium", Typeface.BOLD));
+        stampView.setSingleLine(true);
+        stampView.setEllipsize(android.text.TextUtils.TruncateAt.END);
         infoView = text(13, MUTED);
+        // Long transcripts/document text must not push the action
+        // rows off screen or bury the photo.
+        infoView.setMaxLines(6);
+        infoView.setEllipsize(android.text.TextUtils.TruncateAt.END);
         overlay.addView(stampView);
         overlay.addView(infoView);
 
         playButton = rowButton("▶", "Play video", v -> {
             JSONObject capture = current();
             if (capture == null) return;
+            File videoFile = new File(
+                    ProjectStore.projectDir(this, projectId),
+                    capture.optString("file_name"));
+            if (!videoFile.exists() || videoFile.length() == 0) {
+                toast("Video file is not on this phone (it may have "
+                        + "been removed after upload — Data & storage "
+                        + "can re-download it).");
+                return;
+            }
             android.content.Intent intent = new android.content.Intent(
                     android.content.Intent.ACTION_VIEW);
             intent.setDataAndType(ProofProvider.uriFor(projectId,
                     capture.optString("file_name")), "video/mp4");
             intent.addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION);
             try {
+                AppLock.beginExternalActivity();
                 startActivity(intent);
             } catch (Exception e) {
                 Toast.makeText(this, "No video player found.",
@@ -158,13 +179,14 @@ public class PhotoViewerActivity extends Activity {
         prevButton = rowButton("←", "Prev", v -> show(index - 1));
         nextButton = rowButton("→", "Next", v -> show(index + 1));
         row.addView(prevButton);
-        row.addView(rowButton("★", "Favourite", v -> {
+        favouriteButton = rowButton("☆", "Favourite", v -> {
             JSONObject capture = current();
             if (capture != null) {
                 CaptureActions.toggleFavourite(this, projectId, capture,
                         () -> reload(capture.optString("id")));
             }
-        }));
+        });
+        if (CrewStore.canWrite(this)) row.addView(favouriteButton);
         if (CrewStore.canWrite(this)) {
             row.addView(rowButton("✎", "Edit", v -> {
                 JSONObject capture = current();
@@ -284,7 +306,8 @@ public class PhotoViewerActivity extends Activity {
     /** Re-read project.json; keep showing keepCaptureId if given. */
     private void reload(String keepCaptureId) {
         captures.clear();
-        JSONObject project = ProjectStore.load(this, projectId);
+        JSONObject project = projectId == null ? null
+                : ProjectStore.load(this, projectId);
         JSONArray array = project == null ? null : project.optJSONArray("captures");
         if (array != null) {
             for (int i = array.length() - 1; i >= 0; i--) {
@@ -386,16 +409,29 @@ public class PhotoViewerActivity extends Activity {
         infoView.setText(info.toString());
 
         prevButton.setEnabled(index > 0);
+        prevButton.setAlpha(index > 0 ? 1f : 0.45f);
         nextButton.setEnabled(index < captures.size() - 1);
+        nextButton.setAlpha(index < captures.size() - 1 ? 1f : 0.45f);
+        boolean favourite = capture.optBoolean("favourite");
+        if (favouriteButton != null) {
+            favouriteButton.setText((favourite ? "★" : "☆")
+                    + "\n" + (favourite ? "Favourited" : "Favourite"));
+            favouriteButton.setContentDescription(favourite
+                    ? "Favourited — tap to remove favourite"
+                    : "Mark favourite");
+        }
 
         boolean isVideo = isVideo(capture);
         playButton.setVisibility(isVideo
                 ? android.view.View.VISIBLE : android.view.View.GONE);
+        // Never leave the previous capture under this stamp/info.
+        image.setImageBitmap(null);
         File file = ProjectStore.displayFile(this, projectId, capture);
         new Thread(() -> {
             Bitmap bitmap = isVideo ? PhotoFiles.videoFrame(file, 1280)
                     : PhotoFiles.decodeDownsampled(file, 2048);
             runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
                 JSONObject now = current();
                 if (now != null && captureId.equals(now.optString("id"))) {
                     if (bitmap != null) image.setImageBitmap(bitmap);
@@ -428,25 +464,34 @@ public class PhotoViewerActivity extends Activity {
     private void moreMenu() {
         JSONObject capture = current();
         if (capture == null) return;
-        String[] items = {
-                "Compare before/after",
-                "Pair as before/after…",
-                "Scan barcode/QR (scanner app)",
-                "Enter code manually",
-                "Dictate transcript (speech-to-text)",
-                "Play voice note",
-        };
+        boolean canWrite = CrewStore.canWrite(this);
+        boolean hasVoice = !capture.optString("voice_file").trim().isEmpty();
+        List<String> items = new ArrayList<>();
+        if (canWrite) {
+            items.add("Pair as before/after…");
+            items.add("Scan barcode/QR (scanner app)");
+            items.add("Enter code manually");
+            items.add("Dictate transcript (speech-to-text)");
+        }
+        if (hasVoice) items.add("Play voice note");
+        if (items.isEmpty()) {
+            toast("Nothing more here — client viewer is read-only.");
+            return;
+        }
         new AlertDialog.Builder(this)
                 .setTitle(capture.optString("file_name"))
-                .setItems(items, (dialog, which) -> {
-                    switch (which) {
-                        case 0: openCompare(capture); break;
-                        case 1: pairDialog(capture); break;
-                        case 2: scanCode(); break;
-                        case 3: manualCodeDialog(capture); break;
-                        case 4: dictate(); break;
-                        case 5: playVoice(capture); break;
-                        default: break;
+                .setItems(items.toArray(new String[0]), (dialog, which) -> {
+                    String chosen = items.get(which);
+                    if (chosen.startsWith("Pair")) {
+                        pairDialog(capture);
+                    } else if (chosen.startsWith("Scan")) {
+                        scanCode();
+                    } else if (chosen.startsWith("Enter")) {
+                        manualCodeDialog(capture);
+                    } else if (chosen.startsWith("Dictate")) {
+                        dictate();
+                    } else if (chosen.startsWith("Play voice")) {
+                        playVoice(capture);
                     }
                 })
                 .show();
@@ -485,14 +530,31 @@ public class PhotoViewerActivity extends Activity {
     private void startRecording(JSONObject capture) {
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO)
                 != PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO},
-                    REQ_AUDIO_PERMISSION);
-            toast("Microphone permission is needed for voice notes.");
+            boolean asked = getSharedPreferences("camera_prefs", MODE_PRIVATE)
+                    .getBoolean("audio_asked", false);
+            if (!asked || shouldShowRequestPermissionRationale(
+                    Manifest.permission.RECORD_AUDIO)) {
+                getSharedPreferences("camera_prefs", MODE_PRIVATE).edit()
+                        .putBoolean("audio_asked", true).apply();
+                requestPermissions(
+                        new String[]{Manifest.permission.RECORD_AUDIO},
+                        REQ_AUDIO_PERMISSION);
+                toast("Microphone permission is needed for voice notes.");
+            } else {
+                // Permanently denied: explain instead of re-asking
+                // into an auto-denied loop every tap.
+                toast("Microphone permission is off for SiteCam. "
+                        + "Enable it in Android Settings > Apps > "
+                        + "SiteCam > Permissions to record voice notes.");
+            }
             return;
         }
         stopPlayback();
         String voiceName = PhotoFiles.voiceName(capture.optString("file_name"));
-        recordingFile = new File(ProjectStore.projectDir(this, projectId), voiceName);
+        // Record to a temp file: Discard / too-short must keep any
+        // previous voice note, not delete it.
+        recordingFile = new File(ProjectStore.projectDir(this, projectId),
+                voiceName + ".tmp");
         recordingCaptureId = capture.optString("id");
         try {
             recorder = new MediaRecorder();
@@ -502,6 +564,18 @@ public class PhotoViewerActivity extends Activity {
             recorder.setAudioEncodingBitRate(64_000);
             recorder.setAudioSamplingRate(44_100);
             recorder.setOutputFile(recordingFile.getAbsolutePath());
+            recorder.setMaxDuration(300_000);
+            recorder.setOnInfoListener((mr, what, extra) -> {
+                if (what == MediaRecorder
+                        .MEDIA_RECORDER_INFO_MAX_DURATION_REACHED) {
+                    runOnUiThread(() -> {
+                        if (recordingDialog != null) {
+                            recordingDialog.dismiss();
+                        }
+                        finishRecording(true);
+                    });
+                }
+            });
             recorder.prepare();
             recorder.start();
         } catch (Exception e) {
@@ -536,35 +610,36 @@ public class PhotoViewerActivity extends Activity {
         if (!save || !ok || recordingFile == null
                 || !recordingFile.exists() || recordingFile.length() == 0) {
             if (recordingFile != null) recordingFile.delete();
-            // If a previous voice note was overwritten, clear the field
-            // rather than pointing at a deleted file.
-            JSONObject capture = current();
-            if (save && capture != null
-                    && recordingCaptureId != null
-                    && recordingCaptureId.equals(capture.optString("id"))
-                    && !capture.optString("voice_file").trim().isEmpty()) {
-                try {
-                    JSONObject patch = new JSONObject();
-                    patch.put("voice_file", "");
-                    ProjectStore.updateCapture(this, projectId,
-                            recordingCaptureId, patch);
-                    reload(recordingCaptureId);
-                } catch (Exception ignored) {
-                }
-            }
             toast(save ? "Recording too short — nothing saved."
                     : "Voice note discarded.");
             recordingFile = null;
             recordingCaptureId = null;
             return;
         }
+        // Promote the temp recording over any previous voice note.
+        String tempName = recordingFile.getName();
+        String voiceName = tempName.endsWith(".tmp")
+                ? tempName.substring(0, tempName.length() - 4) : tempName;
+        File target = new File(recordingFile.getParentFile(), voiceName);
+        if (target.exists()) target.delete();
+        if (!recordingFile.renameTo(target)) {
+            recordingFile.delete();
+            toast("Could not save voice note file.");
+            recordingFile = null;
+            recordingCaptureId = null;
+            return;
+        }
         try {
             JSONObject patch = new JSONObject();
-            patch.put("voice_file", recordingFile.getName());
+            patch.put("voice_file", voiceName);
             JSONObject updated = ProjectStore.updateCapture(
                     this, projectId, recordingCaptureId, patch);
-            ProjectStore.maybeAutoUpload(this, projectId, updated);
-            toast("Voice note saved.");
+            if (updated == null) {
+                toast("Voice note recorded but metadata failed.");
+            } else {
+                ProjectStore.maybeAutoUpload(this, projectId, updated);
+                toast("Voice note saved.");
+            }
             reload(recordingCaptureId);
         } catch (Exception e) {
             toast("Could not save voice note metadata.");
@@ -591,6 +666,12 @@ public class PhotoViewerActivity extends Activity {
             toast("Voice note file is missing.");
             return;
         }
+        if (player != null
+                && capture.optString("id").equals(playingVoiceCaptureId)) {
+            stopPlayback();
+            toast("Voice note stopped.");
+            return;
+        }
         stopPlayback();
         try {
             player = new MediaPlayer();
@@ -598,14 +679,17 @@ public class PhotoViewerActivity extends Activity {
             player.setOnCompletionListener(mp -> stopPlayback());
             player.prepare();
             player.start();
-            toast("Playing voice note…");
+            playingVoiceCaptureId = capture.optString("id");
+            toast("Playing voice note… tap Play again to stop.");
         } catch (Exception e) {
             stopPlayback();
-            toast("Could not play voice note: " + e.getMessage());
+            toast("Could not play voice note"
+                    + (e.getMessage() == null ? "." : ": " + e.getMessage()));
         }
     }
 
     private void stopPlayback() {
+        playingVoiceCaptureId = null;
         if (player != null) {
             try { player.stop(); } catch (Exception ignored) {}
             try { player.release(); } catch (Exception ignored) {}
@@ -619,15 +703,18 @@ public class PhotoViewerActivity extends Activity {
         if (!voice.trim().isEmpty()) {
             new File(ProjectStore.projectDir(this, projectId), voice).delete();
         }
+        boolean ok = false;
         try {
             JSONObject patch = new JSONObject();
             patch.put("voice_file", "");
             JSONObject updated = ProjectStore.updateCapture(this, projectId,
                     capture.optString("id"), patch);
+            ok = updated != null;
             ProjectStore.maybeAutoUpload(this, projectId, updated);
         } catch (Exception ignored) {
         }
-        toast("Voice note deleted.");
+        toast(ok ? "Voice note deleted."
+                : "Voice file removed but metadata update failed.");
         reload(capture.optString("id"));
     }
 
@@ -635,6 +722,7 @@ public class PhotoViewerActivity extends Activity {
 
     private void dictate() {
         if (current() == null) return;
+        pendingDictationCaptureId = current().optString("id");
         Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
         intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL,
                 RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
@@ -660,6 +748,7 @@ public class PhotoViewerActivity extends Activity {
 
     private void scanCode() {
         if (current() == null) return;
+        pendingScanCaptureId = current().optString("id");
         // ZXing scanner-app intent. SiteCam does not bundle a barcode
         // engine (see FEATURES.md); any installed scanner app that
         // answers this intent works, otherwise manual entry is offered.
@@ -717,6 +806,10 @@ public class PhotoViewerActivity extends Activity {
             patch.put("codes", codes);
             JSONObject updated = ProjectStore.updateCapture(this, projectId,
                     capture.optString("id"), patch);
+            if (updated == null) {
+                toast("Could not save code.");
+                return;
+            }
             ProjectStore.maybeAutoUpload(this, projectId, updated);
             toast("Code saved: " + value.trim());
             reload(capture.optString("id"));
@@ -728,6 +821,7 @@ public class PhotoViewerActivity extends Activity {
     // ----- before/after pairing -----
 
     private JSONObject pairFor(String captureId) {
+        if (captureId == null || projectId == null) return null;
         JSONObject project = ProjectStore.load(this, projectId);
         JSONArray pairs = project == null ? null : project.optJSONArray("pairs");
         if (pairs == null) return null;
@@ -744,8 +838,13 @@ public class PhotoViewerActivity extends Activity {
     private void openCompare(JSONObject capture) {
         JSONObject pair = pairFor(capture.optString("id"));
         if (pair == null) {
-            toast("This capture is not paired yet. Use "
-                    + "\"Pair as before/after…\" first.");
+            if (CrewStore.canWrite(this)) {
+                // Compare with nothing paired: go straight to
+                // pairing instead of a toast-only dead end.
+                pairDialog(capture);
+            } else {
+                toast("This capture is not paired for before/after.");
+            }
             return;
         }
         Intent intent = new Intent(this, CompareActivity.class);
@@ -803,8 +902,12 @@ public class PhotoViewerActivity extends Activity {
     }
 
     private void savePair(String beforeId, String afterId) {
-        JSONObject project = ProjectStore.load(this, projectId);
-        if (project == null) return;
+        JSONObject project = projectId == null ? null
+                : ProjectStore.load(this, projectId);
+        if (project == null) {
+            toast("Could not save pair.");
+            return;
+        }
         try {
             JSONArray pairs = project.optJSONArray("pairs");
             if (pairs == null) {
@@ -843,11 +946,26 @@ public class PhotoViewerActivity extends Activity {
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
         JSONObject capture = current();
-        if (requestCode == REQ_MARKUP) {
+        if (requestCode == REQ_MARKUP
+                || requestCode == CaptureActions.REQ_REFRESH) {
+            // Markup or comments: re-read so edits show immediately.
             if (capture != null) reload(capture.optString("id"));
             return;
         }
-        if (resultCode != RESULT_OK || capture == null) return;
+        if (resultCode != RESULT_OK) return;
+        // Speech/scan results belong to the capture they were
+        // started on, even if the viewer moved meanwhile.
+        if (requestCode == REQ_SPEECH && pendingDictationCaptureId != null) {
+            JSONObject target = captureById(pendingDictationCaptureId);
+            if (target != null) capture = target;
+            pendingDictationCaptureId = null;
+        }
+        if (requestCode == REQ_SCAN && pendingScanCaptureId != null) {
+            JSONObject target = captureById(pendingScanCaptureId);
+            if (target != null) capture = target;
+            pendingScanCaptureId = null;
+        }
+        if (capture == null) return;
         if (requestCode == REQ_SPEECH && data != null) {
             ArrayList<String> results = data.getStringArrayListExtra(
                     RecognizerIntent.EXTRA_RESULTS);
@@ -865,6 +983,10 @@ public class PhotoViewerActivity extends Activity {
                 patch.put("transcript", transcript);
                 JSONObject updated = ProjectStore.updateCapture(this, projectId,
                         capture.optString("id"), patch);
+                if (updated == null) {
+                    toast("Could not save transcript.");
+                    return;
+                }
                 ProjectStore.maybeAutoUpload(this, projectId, updated);
                 toast("Transcript saved.");
                 reload(capture.optString("id"));
@@ -881,6 +1003,14 @@ public class PhotoViewerActivity extends Activity {
             addCode(capture, format == null || format.trim().isEmpty()
                     ? "scanned" : format.trim(), contents);
         }
+    }
+
+    private JSONObject captureById(String captureId) {
+        if (captureId == null) return null;
+        for (JSONObject c : captures) {
+            if (captureId.equals(c.optString("id"))) return c;
+        }
+        return null;
     }
 
     @Override
@@ -903,9 +1033,17 @@ public class PhotoViewerActivity extends Activity {
     @Override
     protected void onDestroy() {
         handler.removeCallbacks(recordingTick);
+        if (recordingDialog != null) {
+            recordingDialog.dismiss();
+            recordingDialog = null;
+        }
         if (recorder != null) {
             try { recorder.stop(); } catch (Exception ignored) {}
             releaseRecorder();
+            // Unsaved temp recording: previous voice note (if any)
+            // is untouched and still referenced.
+            if (recordingFile != null) recordingFile.delete();
+            recordingFile = null;
         }
         stopPlayback();
         super.onDestroy();

@@ -98,7 +98,10 @@ public class MainActivity extends Activity {
     private static final int REQ_VIEWER = 3;
     private static final int REQ_LOGO = 4;
     private static final int REQ_NOTIFICATIONS = 5;
+    private static final int REQ_DOCUMENT = 7;
     private static final long GPS_WAIT_MS = 8000;
+    /** Last-known fixes older than this are not stamped. */
+    private static final long GPS_MAX_AGE_MS = 10 * 60 * 1000L;
 
     // Light theme (redesign): same values as Ui.BG/CARD/TEXT/MUTED/
     // ACCENT so this shell matches the other activities.
@@ -117,6 +120,13 @@ public class MainActivity extends Activity {
     private final TextView[] navLabels = new TextView[5];
     private int screen;                // 0 projects, 1 project, 2 more
     private int projectTab;            // 0 photos, 1 checklists, 2 reports, 3 info
+    private int navSelected;           // bottom-bar highlight (0,1,3,4)
+    private int restoredScrollY;
+    private boolean onboardingShowing;
+    private boolean recoveryShowing;
+    private boolean recoveryDeferred;
+    private AlertDialog activeDialog;
+    private boolean refreshDeferred;
     private String projectQuery = "";
     private boolean keepScroll;        // refresh without losing place
     private String openProjectId;      // null = project list
@@ -126,10 +136,23 @@ public class MainActivity extends Activity {
     private boolean pendingIsDocument;
     private long pendingTakenAt;
 
-    // 0.6.0 list/filter state.
+    // 0.6.0 list/filter state. Capture filters are per project:
+    // a filter set in one project must not hide another's captures.
     private String projectFilter = "all";
-    private JSONObject captureFilter; // null = no filter
-    private String captureFilterLabel = "";
+    private final java.util.Map<String, JSONObject> captureFilters =
+            new java.util.HashMap<>();
+    private final java.util.Map<String, String> captureFilterLabels =
+            new java.util.HashMap<>();
+
+    private JSONObject captureFilterFor(String projectId) {
+        return projectId == null ? null : captureFilters.get(projectId);
+    }
+
+    private String captureFilterLabelFor(String projectId) {
+        String label = projectId == null ? null
+                : captureFilterLabels.get(projectId);
+        return label == null ? "" : label;
+    }
 
     // Live GPS fix state.
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
@@ -165,14 +188,77 @@ public class MainActivity extends Activity {
     // ---------- storage (delegates to ProjectStore) ----------
 
     private JSONObject loadProject(String id) {
+        // Guard here so a null/empty id never reaches the store
+        // (which would create a hashed "invalid" folder).
+        if (id == null || id.isEmpty()) return null;
         return ProjectStore.load(this, id);
     }
 
-    private void saveProject(JSONObject project) {
+    /** False on failure; callers must not navigate on as if saved. */
+    private boolean saveProject(JSONObject project) {
         try {
             ProjectStore.save(this, project);
+            return true;
         } catch (Exception e) {
             toast("Could not save: " + e.getMessage());
+            return false;
+        }
+    }
+
+    /** Viewer gate for every write path. True when allowed. */
+    private boolean requireWrite(String action) {
+        if (CrewStore.canWrite(this)) return true;
+        toast("Read-only: viewers can't " + action
+                + ". Ask an admin to change your role in Crew & roles.");
+        return false;
+    }
+
+    private boolean requireAdmin(String action) {
+        if (CrewStore.isAdmin(this)) return true;
+        toast("Only an admin can " + action + ".");
+        return false;
+    }
+
+    /**
+     * Track a showing dialog so a return from Search/Settings/etc.
+     * does not rebuild the screen underneath it; the refresh is
+     * deferred until the dialog closes.
+     */
+    private AlertDialog trackDialog(AlertDialog dialog) {
+        activeDialog = dialog;
+        dialog.setOnDismissListener(d -> {
+            if (activeDialog == dialog) activeDialog = null;
+            if (refreshDeferred && !isFinishing() && !isDestroyed()) {
+                refreshDeferred = false;
+                refreshCurrent();
+            }
+            maybeStartPermissionFlow();
+        });
+        return dialog;
+    }
+
+    private boolean dialogShowing() {
+        return activeDialog != null && activeDialog.isShowing();
+    }
+
+    /** startActivityForResult that cannot crash the capture flow. */
+    private boolean launchForResult(Intent intent, int requestCode) {
+        try {
+            startActivityForResult(intent, requestCode);
+            return true;
+        } catch (Exception e) {
+            toast("Could not open that screen: " + e.getMessage());
+            return false;
+        }
+    }
+
+    private boolean launch(Intent intent) {
+        try {
+            startActivity(intent);
+            return true;
+        } catch (Exception e) {
+            toast("Could not open that screen: " + e.getMessage());
+            return false;
         }
     }
 
@@ -304,7 +390,8 @@ public class MainActivity extends Activity {
         t.setText(label);
         t.setTextSize(14);
         t.setGravity(Gravity.CENTER);
-        t.setMinHeight(dp(40));
+        t.setMinHeight(dp(48));
+        t.setMinWidth(dp(48));
         t.setPadding(dp(14), dp(6), dp(14), dp(6));
         t.setTextColor(selected ? Color.WHITE : MUTED);
         if (selected) t.setTypeface(Typeface.DEFAULT_BOLD);
@@ -433,6 +520,10 @@ public class MainActivity extends Activity {
 
     /** Rebuild whichever screen is showing (dialogs, returns). */
     private void refreshCurrent() {
+        if (dialogShowing() || onboardingShowing || recoveryShowing) {
+            refreshDeferred = true;
+            return;
+        }
         if (screen == 2) showMore();
         else if (openProjectId != null) showProject(openProjectId);
         else showProjects();
@@ -452,58 +543,77 @@ public class MainActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         setContentView(buildShell());
-        // Ask for location once (1.0.0): denied means captures stamp
-        // date/time only, and re-asking every launch helps nobody.
-        // It can be granted later in Android Settings > Apps >
-        // SiteCam > Permissions.
-        if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION)
-                != PackageManager.PERMISSION_GRANTED
-                && !getSharedPreferences("app", MODE_PRIVATE)
-                        .getBoolean("asked_location", false)) {
-            getSharedPreferences("app", MODE_PRIVATE).edit()
-                    .putBoolean("asked_location", true).apply();
-            requestPermissions(
-                    new String[]{Manifest.permission.ACCESS_FINE_LOCATION}, REQ_LOCATION);
-        }
         CrewStore.load(this);
         Notifications.ensureChannels(this);
-        if (android.os.Build.VERSION.SDK_INT >= 33
-                && !Notifications.permitted(this)
-                && !getSharedPreferences("app", MODE_PRIVATE)
-                        .getBoolean("asked_notifications", false)) {
-            getSharedPreferences("app", MODE_PRIVATE).edit()
-                    .putBoolean("asked_notifications", true).apply();
-            requestPermissions(new String[]{
-                    Manifest.permission.POST_NOTIFICATIONS},
-                    REQ_NOTIFICATIONS);
-        }
         AppLock.install(getApplication());
         restorePendingCapture();
-        showProjects();
-        handleOpenIntent(getIntent());
+        // Restore saved state BEFORE handling a deep link, so the
+        // link wins and a restored tab never overwrites it.
+        boolean restoredProject = false;
         if (savedInstanceState != null) {
+            screen = savedInstanceState.getInt("screen", 0);
             projectTab = savedInstanceState.getInt("project_tab", 0);
-            String restoredProject =
-                    savedInstanceState.getString("open_project_id");
-            if (restoredProject != null && openProjectId == null
-                    && loadProject(restoredProject) != null) {
-                showProject(restoredProject);
+            projectQuery = savedInstanceState.getString(
+                    "project_query", "");
+            projectFilter = savedInstanceState.getString(
+                    "project_filter", "all");
+            navSelected = savedInstanceState.getInt("nav_selected", 0);
+            restoredScrollY = savedInstanceState.getInt("scroll_y", 0);
+            String filterProject = savedInstanceState.getString(
+                    "capture_filter_project");
+            String filterJson = savedInstanceState.getString(
+                    "capture_filter");
+            if (filterProject != null && filterJson != null) {
+                try {
+                    captureFilters.put(filterProject,
+                            new JSONObject(filterJson));
+                    captureFilterLabels.put(filterProject,
+                            savedInstanceState.getString(
+                                    "capture_filter_label", ""));
+                } catch (Exception ignored) {
+                }
             }
-            // Recreated after process death: a camera result may
-            // still be delivered to onActivityResult, and the
-            // restored pending fields make that work.
+            String restoredId =
+                    savedInstanceState.getString("open_project_id");
+            if (restoredId != null && loadProject(restoredId) != null
+                    && screen == 1) {
+                openProjectId = restoredId;
+                restoredProject = true;
+            }
+        }
+        if (restoredProject) {
+            keepScroll = false;
+            showProject(openProjectId);
+            if (restoredScrollY > 0 && scrollView != null) {
+                int y = restoredScrollY;
+                scrollView.post(() -> scrollView.scrollTo(0, y));
+            }
+        } else if (screen == 2) {
+            showMore();
+            if (restoredScrollY > 0 && scrollView != null) {
+                int y = restoredScrollY;
+                scrollView.post(() -> scrollView.scrollTo(0, y));
+            }
         } else {
+            showProjects();
+            if (restoredScrollY > 0 && scrollView != null) {
+                int y = restoredScrollY;
+                scrollView.post(() -> scrollView.scrollTo(0, y));
+            }
+        }
+        handleOpenIntent(getIntent());
+        if (savedInstanceState == null) {
+            // Recovery first; onboarding/permissions wait their
+            // turn instead of stacking dialogs on first launch.
             offerPendingRecovery();
         }
-        if (!AppSettings.onboardingDone(this)) {
-            Onboarding.show(this, () -> {
-                if (CrewStore.isAdmin(this)) serverSettingsDialog();
-            });
-        }
+        maybeShowOnboarding();
+        maybeStartPermissionFlow();
         UploadQueue.setChangeListener(() -> runOnUiThread(() -> {
             // Refresh upload badges in place: same project, same tab,
             // same scroll position — never yank the user elsewhere.
-            if (screen == 1 && openProjectId != null && !isFinishing()) {
+            if (screen == 1 && openProjectId != null && !isFinishing()
+                    && !dialogShowing()) {
                 keepScroll = true;
                 showProject(openProjectId);
             }
@@ -514,12 +624,99 @@ public class MainActivity extends Activity {
     }
 
     @Override
+    protected void onResume() {
+        super.onResume();
+        // After unlock / onboarding / recovery, the deferred
+        // first-launch steps get their turn.
+        if (recoveryDeferred && !AppLock.shouldLock(this)
+                && !recoveryShowing) {
+            recoveryDeferred = false;
+            offerPendingRecovery();
+        }
+        maybeShowOnboarding();
+        maybeStartPermissionFlow();
+    }
+
+    private void maybeShowOnboarding() {
+        if (onboardingShowing || recoveryShowing || dialogShowing()
+                || AppSettings.onboardingDone(this)
+                || AppLock.shouldLock(this)
+                || isFinishing() || isDestroyed()) {
+            return;
+        }
+        onboardingShowing = true;
+        Onboarding.show(this, () -> {
+            if (CrewStore.isAdmin(this)) {
+                serverSettingsDialog();
+            } else {
+                toast("Server setup is admin-only for your current "
+                        + "crew profile. Captures stay on this phone "
+                        + "until an admin connects a server.");
+            }
+        }, () -> {
+            onboardingShowing = false;
+            maybeStartPermissionFlow();
+        });
+    }
+
+    /**
+     * Location, then notifications — one at a time, only after
+     * onboarding/recovery/lock are out of the way. The asked-flag
+     * is set when the result arrives, not before the request, so
+     * process death mid-dialog does not burn the one ask.
+     */
+    private void maybeStartPermissionFlow() {
+        if (onboardingShowing || recoveryShowing || dialogShowing()
+                || !AppSettings.onboardingDone(this)
+                || AppLock.shouldLock(this)
+                || isFinishing() || isDestroyed()) {
+            return;
+        }
+        android.content.SharedPreferences appPrefs =
+                getSharedPreferences("app", MODE_PRIVATE);
+        if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION)
+                        != PackageManager.PERMISSION_GRANTED
+                && !appPrefs.getBoolean("asked_location", false)) {
+            requestPermissions(
+                    new String[]{Manifest.permission.ACCESS_FINE_LOCATION},
+                    REQ_LOCATION);
+            return;
+        }
+        maybeAskNotifications();
+    }
+
+    private void maybeAskNotifications() {
+        if (android.os.Build.VERSION.SDK_INT >= 33
+                && !Notifications.permitted(this)
+                && !getSharedPreferences("app", MODE_PRIVATE)
+                        .getBoolean("asked_notifications", false)
+                && !isFinishing() && !isDestroyed()) {
+            requestPermissions(new String[]{
+                    Manifest.permission.POST_NOTIFICATIONS},
+                    REQ_NOTIFICATIONS);
+        }
+    }
+
+    @Override
     protected void onSaveInstanceState(Bundle outState) {
         super.onSaveInstanceState(outState);
         // Rotation is handled via configChanges; this covers process
         // death while the app is backgrounded (1.0.0).
         outState.putString("open_project_id", openProjectId);
         outState.putInt("project_tab", projectTab);
+        outState.putInt("screen", screen);
+        outState.putString("project_query", projectQuery);
+        outState.putString("project_filter", projectFilter);
+        outState.putInt("nav_selected", navSelected);
+        outState.putInt("scroll_y",
+                scrollView == null ? 0 : scrollView.getScrollY());
+        JSONObject filter = captureFilterFor(openProjectId);
+        if (openProjectId != null && filter != null) {
+            outState.putString("capture_filter_project", openProjectId);
+            outState.putString("capture_filter", filter.toString());
+            outState.putString("capture_filter_label",
+                    captureFilterLabelFor(openProjectId));
+        }
     }
 
     @Override
@@ -527,16 +724,24 @@ public class MainActivity extends Activity {
             String[] permissions, int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions,
                 grantResults);
-        if (requestCode == REQ_LOCATION
-                && (grantResults.length == 0
-                        || grantResults[0]
-                                != PackageManager.PERMISSION_GRANTED)) {
-            toast("No location permission — captures will stamp "
-                    + "date/time only. You can grant it later in "
-                    + "Android Settings > Apps > SiteCam > Permissions.");
+        if (requestCode == REQ_LOCATION) {
+            getSharedPreferences("app", MODE_PRIVATE).edit()
+                    .putBoolean("asked_location", true).commit();
+            if (grantResults.length == 0
+                    || grantResults[0]
+                            != PackageManager.PERMISSION_GRANTED) {
+                toast("No location permission — captures will stamp "
+                        + "date/time only. You can grant it later in "
+                        + "Settings > Permissions.");
+            }
+            // Sequenced: notifications only after location resolves.
+            maybeAskNotifications();
+        } else if (requestCode == REQ_NOTIFICATIONS) {
+            getSharedPreferences("app", MODE_PRIVATE).edit()
+                    .putBoolean("asked_notifications", true).commit();
+            // Notification denial needs no message: uploads still
+            // run, there are just no notifications.
         }
-        // Notification denial needs no message: uploads still run,
-        // there are just no notifications (documented in Settings).
     }
 
     // ---------- pending capture persistence (1.0.0) ----------
@@ -554,6 +759,7 @@ public class MainActivity extends Activity {
                 .putString("file_name", pendingPhotoName)
                 .putBoolean("is_video", pendingIsVideo)
                 .putBoolean("is_document", pendingIsDocument)
+                .putLong("taken_at", pendingTakenAt)
                 .putLong("started_at", System.currentTimeMillis())
                 .commit();
     }
@@ -562,6 +768,7 @@ public class MainActivity extends Activity {
         pendingProjectId = null;
         pendingPhotoName = null;
         pendingIsDocument = false;
+        pendingTakenAt = 0;
         getSharedPreferences("pending_capture", MODE_PRIVATE)
                 .edit().clear().commit();
     }
@@ -576,11 +783,17 @@ public class MainActivity extends Activity {
         pendingPhotoName = fileName;
         pendingIsVideo = prefs.getBoolean("is_video", false);
         pendingIsDocument = prefs.getBoolean("is_document", false);
+        pendingTakenAt = prefs.getLong("taken_at", 0);
     }
 
     /** Fresh launch with a stranded completed capture: offer it. */
     private void offerPendingRecovery() {
         if (pendingProjectId == null || pendingPhotoName == null) return;
+        if (AppLock.shouldLock(this)) {
+            // Never stack recovery under/over the lock screen.
+            recoveryDeferred = true;
+            return;
+        }
         String projectId = pendingProjectId;
         String photoName = pendingPhotoName;
         boolean isVideo = pendingIsVideo;
@@ -609,7 +822,8 @@ public class MainActivity extends Activity {
             clearPendingCapture();
             return;
         }
-        new AlertDialog.Builder(this)
+        recoveryShowing = true;
+        AlertDialog recovery = new AlertDialog.Builder(this)
                 .setTitle("Recover capture?")
                 .setMessage("SiteCam was closed while a "
                         + (isVideo ? "video" : "photo")
@@ -617,11 +831,20 @@ public class MainActivity extends Activity {
                         + "saved. Add it to \u201c"
                         + project.optString("name") + "\u201d?")
                 .setPositiveButton("Add to project", (d, w) -> {
-                    clearPendingCapture();
-                    long takenAt = photo.lastModified() / 1000;
+                    // Pending stays until the note/tags prompt or
+                    // the document screen completes, so dying
+                    // there still recovers the file next launch.
+                    long takenAt = pendingTakenAt > 0 ? pendingTakenAt
+                            : photo.lastModified() / 1000;
                     if (takenAt <= 0) {
                         takenAt = System.currentTimeMillis() / 1000;
                     }
+                    pendingProjectId = projectId;
+                    pendingPhotoName = photoName;
+                    pendingIsVideo = isVideo;
+                    pendingIsDocument = isDocument;
+                    pendingTakenAt = takenAt;
+                    persistPendingCapture();
                     if (isDocument) {
                         Intent intent = new Intent(this,
                                 DocumentActivity.class);
@@ -631,7 +854,10 @@ public class MainActivity extends Activity {
                                 photoName);
                         intent.putExtra(DocumentActivity.EXTRA_TAKEN_AT,
                                 takenAt);
-                        startActivityForResult(intent, REQ_VIEWER);
+                        if (!launchForResult(intent, REQ_DOCUMENT)) {
+                            toast("Document screen unavailable — the "
+                                    + "file is kept for recovery.");
+                        }
                     } else {
                         promptNoteTags(projectId, photoName, takenAt,
                                 isVideo);
@@ -642,7 +868,13 @@ public class MainActivity extends Activity {
                     clearPendingCapture();
                 })
                 .setCancelable(false)
-                .show();
+                .create();
+        recovery.setOnDismissListener(d -> {
+            recoveryShowing = false;
+            maybeShowOnboarding();
+            maybeStartPermissionFlow();
+        });
+        recovery.show();
     }
 
     @Override
@@ -663,21 +895,33 @@ public class MainActivity extends Activity {
     private void handleOpenIntent(Intent intent) {
         if (intent == null) return;
         String projectId = intent.getStringExtra(EXTRA_OPEN_PROJECT);
+        boolean openInvoices =
+                intent.getBooleanExtra(EXTRA_OPEN_INVOICES, false);
+        boolean openServer =
+                intent.getBooleanExtra(EXTRA_OPEN_SERVER, false);
+        boolean openBranding =
+                intent.getBooleanExtra(EXTRA_OPEN_BRANDING, false);
+        // Consume the extras: recreation with the same intent
+        // must not reopen dialogs or re-navigate.
+        intent.removeExtra(EXTRA_OPEN_PROJECT);
+        intent.removeExtra(EXTRA_OPEN_INVOICES);
+        intent.removeExtra(EXTRA_OPEN_SERVER);
+        intent.removeExtra(EXTRA_OPEN_BRANDING);
         if (projectId != null && loadProject(projectId) != null) {
             showProject(projectId);
-            if (intent.getBooleanExtra(EXTRA_OPEN_INVOICES, false)) {
+            if (openInvoices) {
                 Intent invoices = new Intent(this, InvoicesActivity.class);
                 invoices.putExtra(InvoicesActivity.EXTRA_PROJECT_ID, projectId);
-                startActivityForResult(invoices, REQ_VIEWER);
+                launchForResult(invoices, REQ_VIEWER);
             }
             return;
         }
-        if (intent.getBooleanExtra(EXTRA_OPEN_SERVER, false)
-                && CrewStore.isAdmin(this)) {
-            serverSettingsDialog();
-        } else if (intent.getBooleanExtra(EXTRA_OPEN_BRANDING, false)
-                && CrewStore.isAdmin(this)) {
-            brandingDialog();
+        if (openServer) {
+            if (CrewStore.isAdmin(this)) serverSettingsDialog();
+            else requireAdmin("change server settings");
+        } else if (openBranding) {
+            if (CrewStore.isAdmin(this)) brandingDialog();
+            else requireAdmin("change company branding");
         }
     }
 
@@ -700,8 +944,8 @@ public class MainActivity extends Activity {
      * Persistent shell: scrolling content over a white bottom bar —
      * Projects | Activity | (raised camera) | Reports | More.
      * Activity and Reports are actions (they open the feed / report
-     * options for the open or a picked project), so the selected
-     * highlight only ever sits on Projects or More.
+     * options for the open or a picked project); tapping one moves
+     * the selected highlight to it until another tab is chosen.
      */
     private View buildShell() {
         FrameLayout shell = new FrameLayout(this);
@@ -790,7 +1034,7 @@ public class MainActivity extends Activity {
     }
 
     private void updateNav() {
-        int selected = screen == 2 ? 4 : 0;
+        int selected = screen == 2 ? 4 : navSelected;
         for (int i = 0; i < navLabels.length; i++) {
             if (navLabels[i] == null) continue;
             boolean isSelected = i == selected;
@@ -819,7 +1063,7 @@ public class MainActivity extends Activity {
         }
         if (projects.isEmpty()) {
             if (CrewStore.canWrite(this)) {
-                new AlertDialog.Builder(this)
+                trackDialog(new AlertDialog.Builder(this)
                         .setTitle("No projects yet")
                         .setMessage("Create your first project, then "
                                 + "captures, activity and reports live "
@@ -827,7 +1071,7 @@ public class MainActivity extends Activity {
                         .setPositiveButton("New project",
                                 (d, w) -> newProjectDialog())
                         .setNegativeButton("Cancel", null)
-                        .show();
+                        .create()).show();
             } else {
                 toast("No projects yet. An admin or crew member "
                         + "needs to create one first.");
@@ -841,22 +1085,30 @@ public class MainActivity extends Activity {
                     + (p.optString("client").isEmpty() ? ""
                             : " · " + p.optString("client"));
         }
-        new AlertDialog.Builder(this)
+        trackDialog(new AlertDialog.Builder(this)
                 .setTitle(title)
                 .setItems(labels, (d, which) ->
                         action.run(projects.get(which).optString("id")))
                 .setNegativeButton("Cancel", null)
-                .show();
+                .create()).show();
     }
 
     /** Centre camera button: capture in the open or a picked project. */
     private void cameraTab() {
-        if (!CrewStore.canWrite(this)) {
-            toast("Read-only: viewers can't capture. "
-                    + "Ask an admin to change your role in Crew & roles.");
-            return;
-        }
+        if (!requireWrite("capture")) return;
         if (openProjectId != null) {
+            JSONObject open = loadProject(openProjectId);
+            if (open != null && "archived".equals(
+                    ProjectStore.statusOf(open))) {
+                toast("“" + open.optString("name")
+                        + "” is archived — change its status or pick "
+                        + "another project to capture into.");
+                pickProject("Capture photo in…", id -> {
+                    showProject(id);
+                    capturePhoto(id, false);
+                });
+                return;
+            }
             capturePhoto(openProjectId, false);
         } else {
             pickProject("Capture photo in…", id -> {
@@ -869,16 +1121,21 @@ public class MainActivity extends Activity {
     private void openFeed(String projectId) {
         Intent intent = new Intent(this, FeedActivity.class);
         intent.putExtra(FeedActivity.EXTRA_PROJECT_ID, projectId);
-        startActivityForResult(intent, REQ_VIEWER);
+        launchForResult(intent, REQ_VIEWER);
     }
 
     /** Activity tab: the feed needs a project, so pick one if needed. */
     private void activityTab() {
+        navSelected = 1;
+        updateNav();
         if (openProjectId != null) openFeed(openProjectId);
         else pickProject("Activity for…", this::openFeed);
     }
 
     private void reportsTab() {
+        navSelected = 3;
+        updateNav();
+        if (!requireWrite("create or share reports")) return;
         if (openProjectId != null) reportOptionsDialog(openProjectId);
         else pickProject("Report for…", this::reportOptionsDialog);
     }
@@ -888,6 +1145,7 @@ public class MainActivity extends Activity {
 
     private void showProjects() {
         screen = 0;
+        navSelected = 0;
         keepScroll = false;
         openProjectId = null;
         updateNav();
@@ -919,10 +1177,10 @@ public class MainActivity extends Activity {
         searchButton.setGravity(Gravity.CENTER);
         searchButton.setBackground(rounded(CARD, 22, DIVIDER));
         searchButton.setContentDescription("Search all captures");
-        searchButton.setOnClickListener(v -> startActivityForResult(
+        searchButton.setOnClickListener(v -> launchForResult(
                 new Intent(this, SearchActivity.class), REQ_VIEWER));
         topBar.addView(searchButton, new LinearLayout.LayoutParams(
-                dp(44), dp(44)));
+                dp(48), dp(48)));
         root.addView(topBar);
         root.addView(text("You are " + CrewStore.describeCurrent(this)
                 + (CrewStore.isViewer(this)
@@ -1173,6 +1431,7 @@ public class MainActivity extends Activity {
      */
     private void showMore() {
         screen = 2;
+        navSelected = 4;
         keepScroll = false;
         updateNav();
         root.removeAllViews();
@@ -1199,13 +1458,18 @@ public class MainActivity extends Activity {
                         }),
                 listRow("⬇", "Download shared projects",
                         "Import projects shared on your server",
-                        v -> discoverShared()),
+                        v -> {
+                            if (requireWrite("download shared projects")) {
+                                discoverShared();
+                            }
+                        }),
                 listRow("⇅", "Sync now",
                         projectId == null
                                 ? "Pick a project to sync with your server"
                                 : "Sync \u201c" + openName
                                         + "\u201d with your server",
                         v -> {
+                            if (!requireWrite("sync")) return;
                             if (projectId != null) syncNow(projectId);
                             else pickProject("Sync…", this::syncNow);
                         }));
@@ -1216,7 +1480,7 @@ public class MainActivity extends Activity {
         addRows(crew,
                 listRow("👥", "Crew & roles",
                         CrewStore.describeCurrent(this),
-                        v -> startActivityForResult(
+                        v -> launchForResult(
                                 new Intent(this, CrewActivity.class),
                                 REQ_VIEWER)),
                 listRow("🏢", "Company branding",
@@ -1234,7 +1498,7 @@ public class MainActivity extends Activity {
         LinearLayout find = card();
         addRows(find,
                 listRow("🔍", "Search", "Across all projects",
-                        v -> startActivityForResult(
+                        v -> launchForResult(
                                 new Intent(this, SearchActivity.class),
                                 REQ_VIEWER)),
                 listRow("📍", "Map",
@@ -1248,7 +1512,7 @@ public class MainActivity extends Activity {
                                         MapActivity.EXTRA_PROJECT_ID,
                                         projectId);
                             }
-                            startActivityForResult(intent, REQ_VIEWER);
+                            launchForResult(intent, REQ_VIEWER);
                         }),
                 listRow("🕘", "Timeline",
                         projectId == null ? "All projects by date"
@@ -1261,7 +1525,7 @@ public class MainActivity extends Activity {
                                         TimelineActivity.EXTRA_PROJECT_ID,
                                         projectId);
                             }
-                            startActivityForResult(intent, REQ_VIEWER);
+                            launchForResult(intent, REQ_VIEWER);
                         }),
                 listRow("⧉", "Duplicates",
                         projectId == null
@@ -1287,7 +1551,7 @@ public class MainActivity extends Activity {
                                         DataActivity.EXTRA_PROJECT_ID,
                                         projectId);
                             }
-                            startActivityForResult(intent, REQ_VIEWER);
+                            launchForResult(intent, REQ_VIEWER);
                         }));
         root.addView(data);
 
@@ -1295,7 +1559,7 @@ public class MainActivity extends Activity {
         LinearLayout app = card();
         addRows(app,
                 listRow("⚙", "Settings", "Camera, stamps, lock and more",
-                        v -> startActivityForResult(
+                        v -> launchForResult(
                                 new Intent(this, SettingsActivity.class),
                                 REQ_VIEWER)),
                 listRow("ℹ", "About SiteCam", Native.version(),
@@ -1304,7 +1568,7 @@ public class MainActivity extends Activity {
     }
 
     private void aboutDialog() {
-        new AlertDialog.Builder(this)
+        trackDialog(new AlertDialog.Builder(this)
                 .setTitle("About SiteCam")
                 .setMessage(Native.version() + "\n\n"
                         + "Your site, your server. Job-site photo and "
@@ -1315,7 +1579,7 @@ public class MainActivity extends Activity {
                         + "the only network traffic is to the endpoint "
                         + "you set.")
                 .setPositiveButton("Done", null)
-                .show();
+                .create()).show();
     }
 
     /**
@@ -1326,9 +1590,21 @@ public class MainActivity extends Activity {
     private void duplicatesDialog(String onlyProjectId) {
         toast("Checking capture hashes…");
         new Thread(() -> {
-            String json = Native.duplicatesJson(
-                    ProjectStore.allProjectsJson(this));
+            String json;
+            try {
+                json = Native.duplicatesJson(
+                        ProjectStore.allProjectsJson(this));
+            } catch (Exception e) {
+                runOnUiThread(() -> {
+                    if (!isFinishing() && !isDestroyed()) {
+                        toast("Could not check duplicates: "
+                                + e.getMessage());
+                    }
+                });
+                return;
+            }
             runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
                 try {
                     JSONArray groups = new JSONArray(json);
                     List<String> labels = new ArrayList<>();
@@ -1363,32 +1639,47 @@ public class MainActivity extends Activity {
                         }
                     }
                     if (labels.isEmpty()) {
-                        new AlertDialog.Builder(this)
+                        trackDialog(new AlertDialog.Builder(this)
                                 .setTitle("Duplicates")
                                 .setMessage("No duplicate captures found. "
                                         + "Every hashed capture is unique.")
                                 .setPositiveButton("Done", null)
-                                .show();
+                                .create()).show();
                         return;
                     }
-                    new AlertDialog.Builder(this)
+                    // Group headers are disabled rows, not dead taps.
+                    ArrayAdapter<String> adapter =
+                            new ArrayAdapter<String>(this,
+                                    android.R.layout
+                                            .simple_list_item_1,
+                                    labels) {
+                                @Override
+                                public boolean isEnabled(int position) {
+                                    return targets.get(position) != null;
+                                }
+
+                                @Override
+                                public boolean areAllItemsEnabled() {
+                                    return false;
+                                }
+                            };
+                    trackDialog(new AlertDialog.Builder(this)
                             .setTitle("Duplicate captures (same SHA-256)")
-                            .setItems(labels.toArray(new String[0]),
-                                    (dialog, which) -> {
-                                        String[] target = targets.get(which);
-                                        if (target == null) return;
-                                        Intent intent = new Intent(this,
-                                                PhotoViewerActivity.class);
-                                        intent.putExtra(
-                                                PhotoViewerActivity.EXTRA_PROJECT_ID,
-                                                target[0]);
-                                        intent.putExtra(
-                                                PhotoViewerActivity.EXTRA_CAPTURE_ID,
-                                                target[1]);
-                                        startActivityForResult(intent, REQ_VIEWER);
-                                    })
+                            .setAdapter(adapter, (dialog, which) -> {
+                                String[] target = targets.get(which);
+                                if (target == null) return;
+                                Intent intent = new Intent(this,
+                                        PhotoViewerActivity.class);
+                                intent.putExtra(
+                                        PhotoViewerActivity.EXTRA_PROJECT_ID,
+                                        target[0]);
+                                intent.putExtra(
+                                        PhotoViewerActivity.EXTRA_CAPTURE_ID,
+                                        target[1]);
+                                launchForResult(intent, REQ_VIEWER);
+                            })
                             .setNegativeButton("Close", null)
-                            .show();
+                            .create()).show();
                 } catch (Exception e) {
                     toast("Could not check duplicates: " + e.getMessage());
                 }
@@ -1397,6 +1688,7 @@ public class MainActivity extends Activity {
     }
 
     private void newProjectDialog() {
+        if (!requireWrite("create projects")) return;
         LinearLayout form = new LinearLayout(this);
         form.setOrientation(LinearLayout.VERTICAL);
         form.setPadding(dp(8), dp(8), dp(8), dp(8));
@@ -1406,48 +1698,193 @@ public class MainActivity extends Activity {
         client.setHint("Client (optional)");
         EditText address = styleInput(new EditText(this));
         address.setHint("Site address (optional)");
+        TextView error = text("", 14, Color.rgb(0xB3, 0x26, 0x1E));
         form.addView(name);
         form.addView(client);
         form.addView(address);
-        new AlertDialog.Builder(this)
+        form.addView(error);
+        AlertDialog dialog = new AlertDialog.Builder(this)
                 .setTitle("New project")
                 .setView(form)
-                .setPositiveButton("Create", (d, w) -> {
-                    String projectName = name.getText().toString().trim();
-                    if (projectName.isEmpty()) {
-                        toast("Give the project a name first.");
+                .setPositiveButton("Create", null)
+                .setNegativeButton("Cancel", null)
+                .create();
+        trackDialog(dialog);
+        dialog.setOnShowListener(d -> dialog.getButton(
+                AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            String projectName = name.getText().toString().trim();
+            if (projectName.isEmpty()) {
+                error.setText("Give the project a name first.");
+                name.requestFocus();
+                return;
+            }
+            try {
+                JSONObject p = new JSONObject();
+                p.put("id", UUID.randomUUID().toString());
+                p.put("name", projectName);
+                p.put("client", client.getText().toString().trim());
+                p.put("address", address.getText().toString().trim());
+                p.put("created_at", System.currentTimeMillis() / 1000);
+                p.put("captures", new JSONArray());
+                p.put("checklist", new JSONArray());
+                p.put("pairs", new JSONArray());
+                p.put("sequences", new JSONArray());
+                p.put("forms", new JSONArray());
+                p.put("invoices", new JSONArray());
+                p.put("signoffs", new JSONArray());
+                p.put("updated_at", System.currentTimeMillis() / 1000);
+                p.put("crew", new JSONArray());
+                p.put("status", "active");
+                p.put("cover_capture_id", "");
+                p.put("comments", new JSONArray());
+                p.put("activity", new JSONArray());
+                ActivityLog.append(this, p, "project",
+                        "Created the project", "");
+                if (!saveProject(p)) {
+                    error.setText("Could not save the project. "
+                            + "Check storage and try again.");
+                    return;
+                }
+                dialog.dismiss();
+                showProject(p.getString("id"));
+            } catch (Exception e) {
+                error.setText("Could not create project: "
+                        + e.getMessage());
+            }
+        }));
+        dialog.show();
+    }
+
+    /** Edit name/client/address (admin only). */
+    private void editProjectDialog(String projectId) {
+        if (!requireAdmin("edit projects")) return;
+        JSONObject project = loadProject(projectId);
+        if (project == null) {
+            toast("Project not found.");
+            return;
+        }
+        LinearLayout form = new LinearLayout(this);
+        form.setOrientation(LinearLayout.VERTICAL);
+        form.setPadding(dp(8), dp(8), dp(8), dp(8));
+        EditText name = styleInput(new EditText(this));
+        name.setHint("Project name");
+        name.setText(project.optString("name"));
+        EditText client = styleInput(new EditText(this));
+        client.setHint("Client (optional)");
+        client.setText(project.optString("client"));
+        EditText address = styleInput(new EditText(this));
+        address.setHint("Site address (optional)");
+        address.setText(project.optString("address"));
+        TextView error = text("", 14, Color.rgb(0xB3, 0x26, 0x1E));
+        form.addView(name);
+        form.addView(client);
+        form.addView(address);
+        form.addView(error);
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("Edit project")
+                .setView(form)
+                .setPositiveButton("Save", null)
+                .setNegativeButton("Cancel", null)
+                .create();
+        trackDialog(dialog);
+        dialog.setOnShowListener(d -> dialog.getButton(
+                AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            String projectName = name.getText().toString().trim();
+            if (projectName.isEmpty()) {
+                error.setText("Give the project a name first.");
+                name.requestFocus();
+                return;
+            }
+            JSONObject fresh = loadProject(projectId);
+            if (fresh == null) {
+                error.setText("Project not found.");
+                return;
+            }
+            try {
+                fresh.put("name", projectName);
+                fresh.put("client", client.getText().toString().trim());
+                fresh.put("address", address.getText().toString().trim());
+                ActivityLog.append(this, fresh, "project",
+                        "Edited project details", "");
+            } catch (Exception e) {
+                error.setText("Could not edit project: "
+                        + e.getMessage());
+                return;
+            }
+            if (!saveProject(fresh)) {
+                error.setText("Could not save. Check storage "
+                        + "and try again.");
+                return;
+            }
+            dialog.dismiss();
+            toast("Project saved.");
+            showProject(projectId);
+        }));
+        dialog.show();
+    }
+
+    /** Delete a project and its files (admin only, confirmed). */
+    private void deleteProjectDialog(String projectId) {
+        if (!requireAdmin("delete projects")) return;
+        JSONObject project = loadProject(projectId);
+        if (project == null) {
+            toast("Project not found.");
+            return;
+        }
+        int captures = project.optJSONArray("captures") == null ? 0
+                : project.optJSONArray("captures").length();
+        trackDialog(new AlertDialog.Builder(this)
+                .setTitle("Delete “" + project.optString("name") + "”?")
+                .setMessage("This permanently deletes the project and "
+                        + "its " + captures + " capture(s), reports "
+                        + "and files on this phone. Copies already "
+                        + "uploaded to your server are not touched. "
+                        + "This cannot be undone.")
+                .setPositiveButton("Delete project", (d, w) -> {
+                    File dir = ProjectStore.projectDir(this, projectId);
+                    try {
+                        File parent = ProjectStore.projectsDir(this)
+                                .getCanonicalFile();
+                        File canonical = dir.getCanonicalFile();
+                        if (!parent.equals(canonical.getParentFile())) {
+                            toast("Refusing to delete outside the "
+                                    + "projects folder.");
+                            return;
+                        }
+                    } catch (Exception e) {
+                        toast("Could not delete project: "
+                                + e.getMessage());
                         return;
                     }
-                    try {
-                        JSONObject p = new JSONObject();
-                        p.put("id", UUID.randomUUID().toString());
-                        p.put("name", projectName);
-                        p.put("client", client.getText().toString().trim());
-                        p.put("address", address.getText().toString().trim());
-                        p.put("created_at", System.currentTimeMillis() / 1000);
-                        p.put("captures", new JSONArray());
-                        p.put("checklist", new JSONArray());
-                        p.put("pairs", new JSONArray());
-                        p.put("sequences", new JSONArray());
-                        p.put("forms", new JSONArray());
-                        p.put("invoices", new JSONArray());
-                        p.put("signoffs", new JSONArray());
-                        p.put("updated_at", System.currentTimeMillis() / 1000);
-                        p.put("crew", new JSONArray());
-                        p.put("status", "active");
-                        p.put("cover_capture_id", "");
-                        p.put("comments", new JSONArray());
-                        p.put("activity", new JSONArray());
-                        ActivityLog.append(this, p, "project",
-                                "Created the project", "");
-                        saveProject(p);
-                        showProject(p.getString("id"));
-                    } catch (Exception e) {
-                        toast("Could not create project: " + e.getMessage());
+                    if (!deleteRecursively(dir)) {
+                        toast("Could not delete every project file. "
+                                + "The project may still be listed.");
+                        refreshCurrent();
+                        return;
                     }
+                    captureFilters.remove(projectId);
+                    captureFilterLabels.remove(projectId);
+                    if (projectId.equals(pendingProjectId)) {
+                        clearPendingCapture();
+                    }
+                    toast("Project deleted.");
+                    showProjects();
                 })
                 .setNegativeButton("Cancel", null)
-                .show();
+                .create()).show();
+    }
+
+    private boolean deleteRecursively(File file) {
+        if (file == null || !file.exists()) return true;
+        if (file.isDirectory()) {
+            File[] children = file.listFiles();
+            if (children != null) {
+                for (File child : children) {
+                    if (!deleteRecursively(child)) return false;
+                }
+            }
+        }
+        return file.delete();
     }
 
     // ---------- one project ----------
@@ -1535,7 +1972,7 @@ public class MainActivity extends Activity {
         if (CrewStore.canWrite(this)) {
             Button changeStatus = secondaryButton("Change status…",
                     v -> projectStatusDialog(id, p));
-            changeStatus.setMinHeight(dp(44));
+            changeStatus.setMinHeight(dp(48));
             changeStatus.setLayoutParams(new LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.WRAP_CONTENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT));
@@ -1607,7 +2044,7 @@ public class MainActivity extends Activity {
             segment.setText(tabLabels[i]);
             segment.setTextSize(15);
             segment.setGravity(Gravity.CENTER);
-            segment.setMinimumHeight(dp(44));
+            segment.setMinimumHeight(dp(48));
             segment.setPadding(dp(4), dp(8), dp(4), dp(8));
             boolean selected = tab == projectTab;
             segment.setTextColor(selected ? ACCENT : MUTED);
@@ -1675,24 +2112,25 @@ public class MainActivity extends Activity {
         } else {
             LinearLayout filterRow = new LinearLayout(this);
             filterRow.setOrientation(LinearLayout.HORIZONTAL);
-            Button filterButton = secondaryButton(captureFilter == null
+            JSONObject activeFilter = captureFilterFor(id);
+            Button filterButton = secondaryButton(activeFilter == null
                     ? "⧩ Filter / sort…"
-                    : "⧩ Filter: " + captureFilterLabel,
+                    : "⧩ Filter: " + captureFilterLabelFor(id),
                     v -> captureFilterDialog(id));
-            filterButton.setMinHeight(dp(44));
+            filterButton.setMinHeight(dp(48));
             LinearLayout.LayoutParams filterLp =
                     new LinearLayout.LayoutParams(
                             0, LinearLayout.LayoutParams.WRAP_CONTENT, 2f);
             filterLp.setMargins(0, dp(4), 0, dp(4));
             filterButton.setLayoutParams(filterLp);
             filterRow.addView(filterButton);
-            if (captureFilter != null) {
+            if (activeFilter != null) {
                 Button clear = secondaryButton("Clear", v -> {
-                    captureFilter = null;
-                    captureFilterLabel = "";
+                    captureFilters.remove(id);
+                    captureFilterLabels.remove(id);
                     showProject(id);
                 });
-                clear.setMinHeight(dp(44));
+                clear.setMinHeight(dp(48));
                 LinearLayout.LayoutParams clearLp =
                         new LinearLayout.LayoutParams(
                                 0, LinearLayout.LayoutParams.WRAP_CONTENT,
@@ -1706,7 +2144,8 @@ public class MainActivity extends Activity {
             try {
                 JSONArray ids = new JSONArray(Native.filterCaptureIdsJson(
                         p.toString(),
-                        captureFilter == null ? "{}" : captureFilter.toString()));
+                        activeFilter == null ? "{}"
+                                : activeFilter.toString()));
                 for (int i = 0; i < ids.length(); i++) {
                     JSONObject c = ProjectStore.findCapture(p, ids.optString(i));
                     if (c != null) ordered.add(c);
@@ -1740,16 +2179,51 @@ public class MainActivity extends Activity {
             }
             // 3-column grid under date section headers (consecutive
             // captures from the same day share a header).
-            int i = 0;
+            // Favourites-first is not chronological, so date headers
+            // would fragment into repeats; use one header instead.
+            boolean favouritesFirst = activeFilter != null
+                    && "favourites_first".equals(
+                            activeFilter.optString("sort"));
+            if (favouritesFirst && !ordered.isEmpty()) {
+                TextView favHeader = boldText("★ Favourites first", 15, TEXT);
+                favHeader.setPadding(0, dp(14), 0, dp(4));
+                root.addView(favHeader);
+                for (int rowStart = 0; rowStart < ordered.size();
+                        rowStart += 3) {
+                    LinearLayout row = new LinearLayout(this);
+                    row.setOrientation(LinearLayout.HORIZONTAL);
+                    for (int col = 0; col < 3; col++) {
+                        int pos = rowStart + col;
+                        if (pos < ordered.size()) {
+                            row.addView(gridCell(id, ordered.get(pos),
+                                    uploadStates, commentCounts));
+                        } else {
+                            View filler = new View(this);
+                            filler.setLayoutParams(
+                                    new LinearLayout.LayoutParams(
+                                            0, LinearLayout.LayoutParams
+                                                    .WRAP_CONTENT, 1f));
+                            row.addView(filler);
+                        }
+                    }
+                    root.addView(row);
+                }
+            }
+            int i = favouritesFirst ? ordered.size() : 0;
             while (i < ordered.size()) {
-                String day = dayLabel(ordered.get(i).optLong("taken_at"));
+                String day = ordered.get(i).optLong("taken_at") > 0
+                        ? dayLabel(ordered.get(i).optLong("taken_at"))
+                        : "Date unknown";
                 TextView dayHeader = boldText(day, 15, TEXT);
                 dayHeader.setPadding(0, dp(14), 0, dp(4));
                 root.addView(dayHeader);
                 int dayEnd = i;
                 while (dayEnd < ordered.size()
-                        && day.equals(dayLabel(
-                                ordered.get(dayEnd).optLong("taken_at")))) {
+                        && day.equals(ordered.get(dayEnd)
+                                        .optLong("taken_at") > 0
+                                ? dayLabel(ordered.get(dayEnd)
+                                        .optLong("taken_at"))
+                                : "Date unknown")) {
                     dayEnd++;
                 }
                 for (int rowStart = i; rowStart < dayEnd; rowStart += 3) {
@@ -1811,68 +2285,52 @@ public class MainActivity extends Activity {
         for (int i = 0; i < checklist.length(); i++) {
             JSONObject item = checklist.optJSONObject(i);
             if (item == null) continue;
-            final int index = i;
+            // Items are addressed by id, never by index: a sync or
+            // another edit reordering the list must not tick the
+            // wrong item.
+            final String itemId = item.optString("id");
+            final String itemLabel = item.optString("label");
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
             CheckBox box = new CheckBox(this);
-            box.setText(item.optString("label"));
+            box.setText(itemLabel);
             box.setTextColor(TEXT);
             box.setTextSize(16);
             box.setMinHeight(dp(48));
             box.setChecked(item.optBoolean("done"));
             box.setEnabled(CrewStore.canWrite(this));
+            box.setLayoutParams(new LinearLayout.LayoutParams(
+                    0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+            final boolean[] reverting = {false};
             box.setOnCheckedChangeListener((btn, checked) -> {
-                JSONObject fresh = loadProject(id);
-                if (fresh == null) return;
-                try {
-                    JSONObject it = fresh.getJSONArray("checklist").getJSONObject(index);
-                    it.put("done", checked);
-                    it.put("done_at", checked ? System.currentTimeMillis() / 1000
-                            : JSONObject.NULL);
-                    it.put("done_by", checked
-                            ? CrewStore.currentName(this) : "");
-                    ActivityLog.append(this, fresh, "checklist",
-                            (checked ? "Ticked off: " : "Unticked: ")
-                                    + it.optString("label"), "");
-                    saveProject(fresh);
-                } catch (Exception e) {
-                    toast("Could not update checklist.");
+                if (reverting[0]) return;
+                if (!setChecklistDone(id, itemId, checked)) {
+                    reverting[0] = true;
+                    box.setChecked(!checked);
+                    reverting[0] = false;
+                    return;
                 }
+                keepScroll = true;
+                showProject(id);
             });
-            checklistCard.addView(box);
+            row.addView(box);
+            if (CrewStore.canWrite(this)) {
+                Button edit = secondaryButton("Edit…",
+                        v -> checklistItemDialog(id, itemId, itemLabel));
+                edit.setMinHeight(dp(48));
+                edit.setLayoutParams(new LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT));
+                row.addView(edit);
+            }
+            checklistCard.addView(row);
         }
         root.addView(checklistCard);
-        if (CrewStore.canWrite(this)) root.addView(
-                secondaryButton("+ Add checklist item", v -> {
-            EditText input = styleInput(new EditText(this));
-            input.setHint("e.g. Isolate water supply");
-            new AlertDialog.Builder(this)
-                    .setTitle("Checklist item")
-                    .setView(input)
-                    .setPositiveButton("Add", (d, w) -> {
-                        String label = input.getText().toString().trim();
-                        if (label.isEmpty()) return;
-                        JSONObject fresh = loadProject(id);
-                        if (fresh == null) return;
-                        try {
-                            JSONArray list = fresh.optJSONArray("checklist");
-                            if (list == null) {
-                                list = new JSONArray();
-                                fresh.put("checklist", list);
-                            }
-                            JSONObject item = new JSONObject();
-                            item.put("id", UUID.randomUUID().toString());
-                            item.put("label", label);
-                            item.put("done", false);
-                            item.put("done_at", JSONObject.NULL);
-                            list.put(item);
-                            saveProject(fresh);
-                            showProject(id);
-                        } catch (Exception e) {
-                            toast("Could not add item.");
-                        }
-                    })
-                    .setNegativeButton("Cancel", null)
-                    .show();
-        }));
+        if (CrewStore.canWrite(this)) {
+            root.addView(secondaryButton("+ Add checklist item",
+                    v -> checklistItemDialog(id, null, "")));
+        }
 
         root.addView(sectionTitle("Forms & sign-off"));
         LinearLayout formsCard = card();
@@ -1880,7 +2338,7 @@ public class MainActivity extends Activity {
                 "Form templates with required photos and fields", v -> {
                     Intent intent = new Intent(this, FormsActivity.class);
                     intent.putExtra(FormsActivity.EXTRA_PROJECT_ID, id);
-                    startActivityForResult(intent, REQ_VIEWER);
+                    launchForResult(intent, REQ_VIEWER);
                 });
         if (CrewStore.canWrite(this)) {
             addRows(formsCard, formsRow,
@@ -1894,7 +2352,7 @@ public class MainActivity extends Activity {
                                 intent.putExtra(
                                         SignatureActivity.EXTRA_CONTEXT,
                                         p.optString("name"));
-                                startActivityForResult(intent, REQ_VIEWER);
+                                launchForResult(intent, REQ_VIEWER);
                             }));
         } else {
             addRows(formsCard, formsRow);
@@ -1902,24 +2360,169 @@ public class MainActivity extends Activity {
         root.addView(formsCard);
     }
 
+    private JSONObject findChecklistItem(JSONObject project, String itemId) {
+        JSONArray list = project == null ? null
+                : project.optJSONArray("checklist");
+        if (list == null || itemId == null) return null;
+        for (int i = 0; i < list.length(); i++) {
+            JSONObject item = list.optJSONObject(i);
+            if (item != null && itemId.equals(item.optString("id"))) {
+                return item;
+            }
+        }
+        return null;
+    }
+
+    private boolean setChecklistDone(String projectId, String itemId,
+                                     boolean checked) {
+        if (!requireWrite("edit checklists")) return false;
+        JSONObject fresh = loadProject(projectId);
+        JSONObject item = findChecklistItem(fresh, itemId);
+        if (fresh == null || item == null) {
+            toast("That checklist item is no longer there.");
+            keepScroll = true;
+            showProject(projectId);
+            return false;
+        }
+        try {
+            item.put("done", checked);
+            item.put("done_at", checked
+                    ? System.currentTimeMillis() / 1000 : JSONObject.NULL);
+            item.put("done_by", checked ? CrewStore.currentName(this) : "");
+            ActivityLog.append(this, fresh, "checklist",
+                    (checked ? "Ticked off: " : "Unticked: ")
+                            + item.optString("label"), "");
+        } catch (Exception e) {
+            toast("Could not update checklist.");
+            return false;
+        }
+        return saveProject(fresh);
+    }
+
+    /** Add (itemId null) or edit/delete one checklist item. */
+    private void checklistItemDialog(String projectId, String itemId,
+                                     String currentLabel) {
+        if (!requireWrite("edit checklists")) return;
+        LinearLayout form = new LinearLayout(this);
+        form.setOrientation(LinearLayout.VERTICAL);
+        form.setPadding(dp(8), dp(8), dp(8), dp(8));
+        EditText input = styleInput(new EditText(this));
+        input.setHint("e.g. Isolate water supply");
+        input.setText(currentLabel == null ? "" : currentLabel);
+        TextView error = text("", 14, Color.rgb(0xB3, 0x26, 0x1E));
+        form.addView(input);
+        form.addView(error);
+        AlertDialog.Builder builder = new AlertDialog.Builder(this)
+                .setTitle(itemId == null ? "Checklist item"
+                        : "Edit checklist item")
+                .setView(form)
+                .setPositiveButton(itemId == null ? "Add" : "Save", null)
+                .setNegativeButton("Cancel", null);
+        if (itemId != null) {
+            builder.setNeutralButton("Delete item", (d, w) -> {
+                JSONObject fresh = loadProject(projectId);
+                JSONArray list = fresh == null ? null
+                        : fresh.optJSONArray("checklist");
+                boolean removed = false;
+                if (list != null) {
+                    for (int i = list.length() - 1; i >= 0; i--) {
+                        JSONObject item = list.optJSONObject(i);
+                        if (item != null && itemId.equals(
+                                item.optString("id"))) {
+                            list.remove(i);
+                            removed = true;
+                        }
+                    }
+                }
+                if (!removed) {
+                    toast("That checklist item is already gone.");
+                } else if (saveProject(fresh)) {
+                    toast("Checklist item deleted.");
+                }
+                keepScroll = true;
+                showProject(projectId);
+            });
+        }
+        AlertDialog dialog = builder.create();
+        trackDialog(dialog);
+        dialog.setOnShowListener(d -> dialog.getButton(
+                AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            String label = input.getText().toString().trim();
+            if (label.isEmpty()) {
+                error.setText("Write the checklist item first.");
+                input.requestFocus();
+                return;
+            }
+            JSONObject fresh = loadProject(projectId);
+            if (fresh == null) {
+                error.setText("Project not found.");
+                return;
+            }
+            try {
+                if (itemId == null) {
+                    JSONArray list = fresh.optJSONArray("checklist");
+                    if (list == null) {
+                        list = new JSONArray();
+                        fresh.put("checklist", list);
+                    }
+                    JSONObject item = new JSONObject();
+                    item.put("id", UUID.randomUUID().toString());
+                    item.put("label", label);
+                    item.put("done", false);
+                    item.put("done_at", JSONObject.NULL);
+                    list.put(item);
+                } else {
+                    JSONObject item = findChecklistItem(fresh, itemId);
+                    if (item == null) {
+                        error.setText("That item is no longer there.");
+                        return;
+                    }
+                    item.put("label", label);
+                }
+            } catch (Exception e) {
+                error.setText("Could not save item: " + e.getMessage());
+                return;
+            }
+            if (!saveProject(fresh)) {
+                error.setText("Could not save. Check storage "
+                        + "and try again.");
+                return;
+            }
+            dialog.dismiss();
+            keepScroll = true;
+            showProject(projectId);
+        }));
+        dialog.show();
+    }
+
     /** Reports tab: report creation, sharing, invoices, branding. */
     private void addReportsTab(String id, JSONObject p) {
         root.addView(sectionTitle("Reports"));
-        root.addView(primaryButton("📋 Create report (PDF / HTML)…",
-                v -> reportOptionsDialog(id)));
+        if (CrewStore.canWrite(this)) {
+            root.addView(primaryButton("📋 Create report (PDF / HTML)…",
+                    v -> reportOptionsDialog(id)));
+        } else {
+            root.addView(text("👁 Read-only — report creation, "
+                    + "sharing and uploading are off for viewers.",
+                    14, MUTED));
+        }
         LinearLayout reportsCard = card();
         addRows(reportsCard,
                 listRow("🔗", "Client update & share links",
                         "Upload a client page or report to your server "
                                 + "and share the link",
-                        v -> shareDialog(id)),
+                        v -> {
+                            if (requireWrite("share reports")) {
+                                shareDialog(id);
+                            }
+                        }),
                 listRow("🧾", "Estimates & invoices",
                         "Quotes and invoices for this project", v -> {
                             Intent intent = new Intent(
                                     this, InvoicesActivity.class);
                             intent.putExtra(
                                     InvoicesActivity.EXTRA_PROJECT_ID, id);
-                            startActivityForResult(intent, REQ_VIEWER);
+                            launchForResult(intent, REQ_VIEWER);
                         }),
                 listRow("🏢", "Company branding",
                         BrandingSettings.load(this).describe(this), v -> {
@@ -1944,7 +2547,7 @@ public class MainActivity extends Activity {
                                     this, FeedActivity.class);
                             intent.putExtra(FeedActivity.EXTRA_PROJECT_ID,
                                     id);
-                            startActivityForResult(intent, REQ_VIEWER);
+                            launchForResult(intent, REQ_VIEWER);
                         }),
                 listRow("📍", "Map", "Capture pins for this project",
                         v -> {
@@ -1952,14 +2555,14 @@ public class MainActivity extends Activity {
                                     this, MapActivity.class);
                             intent.putExtra(MapActivity.EXTRA_PROJECT_ID,
                                     id);
-                            startActivityForResult(intent, REQ_VIEWER);
+                            launchForResult(intent, REQ_VIEWER);
                         }),
                 listRow("🕘", "Timeline", "This project by date", v -> {
                             Intent intent = new Intent(
                                     this, TimelineActivity.class);
                             intent.putExtra(
                                     TimelineActivity.EXTRA_PROJECT_ID, id);
-                            startActivityForResult(intent, REQ_VIEWER);
+                            launchForResult(intent, REQ_VIEWER);
                         }),
                 listRow("⧉", "Duplicates",
                         "Identical captures in this project",
@@ -1976,21 +2579,28 @@ public class MainActivity extends Activity {
         serverCard.addView(text("Uploads: " + counts[2] + " done · "
                 + counts[0] + " pending · " + counts[1] + " uploading · "
                 + counts[3] + " failed", 13, MUTED));
-        View syncRow = listRow("⇅", "Sync with my server now",
-                "Two-way sync of this project", v -> syncNow(id));
-        View uploadRow = listRow("⬆", "Upload now",
-                "Send every capture to your server",
-                v -> uploadNow(id));
-        if (counts[3] > 0) {
-            addRows(serverCard, syncRow, uploadRow,
-                    listRow("↻", "Retry failed uploads",
-                            counts[3] + " failed upload(s)", v -> {
-                                UploadQueue.retryFailed(this, id);
-                                UploadQueue.process(this, true);
-                                toast("Retrying failed uploads…");
-                            }));
+        if (CrewStore.canWrite(this)) {
+            View syncRow = listRow("⇅", "Sync with my server now",
+                    "Two-way sync of this project", v -> syncNow(id));
+            View uploadRow = listRow("⬆", "Upload now",
+                    "Send every capture to your server",
+                    v -> uploadNow(id));
+            if (counts[3] > 0) {
+                addRows(serverCard, syncRow, uploadRow,
+                        listRow("↻", "Retry failed uploads",
+                                counts[3] + " failed upload(s)", v -> {
+                                    if (!requireWrite(
+                                            "retry uploads")) return;
+                                    UploadQueue.retryFailed(this, id);
+                                    UploadQueue.process(this, true);
+                                    toast("Retrying failed uploads…");
+                                }));
+            } else {
+                addRows(serverCard, syncRow, uploadRow);
+            }
         } else {
-            addRows(serverCard, syncRow, uploadRow);
+            serverCard.addView(text("👁 Read-only — sync and "
+                    + "uploads are off for viewers.", 13, MUTED));
         }
         root.addView(serverCard);
 
@@ -2000,10 +2610,28 @@ public class MainActivity extends Activity {
                 "Export this project and check its files", v -> {
                     Intent intent = new Intent(this, DataActivity.class);
                     intent.putExtra(DataActivity.EXTRA_PROJECT_ID, id);
-                    startActivityForResult(intent, REQ_VIEWER);
+                    launchForResult(intent, REQ_VIEWER);
                 });
         String status = ProjectStore.statusOf(p);
-        if (CrewStore.canWrite(this)) {
+        if (CrewStore.isAdmin(this)) {
+            addRows(dataCard, exportRow,
+                    listRow("✎", "Edit project",
+                            "Name, client and site address",
+                            v -> editProjectDialog(id)),
+                    listRow("◐", "Status: "
+                                    + ProjectStore.statusLabel(status),
+                            "archived".equals(status)
+                                    ? "Archived projects are hidden from "
+                                            + "the project list"
+                                    : "Tap to change, including archive",
+                            v -> projectStatusDialog(id, p)),
+                    listRow("🗑", "Delete project",
+                            "Permanently delete this project and "
+                                    + "its files on this phone",
+                            v -> deleteProjectDialog(id)),
+                    listRow("←", "All projects", "",
+                            v -> showProjects()));
+        } else if (CrewStore.canWrite(this)) {
             addRows(dataCard, exportRow,
                     listRow("◐", "Status: "
                                     + ProjectStore.statusLabel(status),
@@ -2026,10 +2654,11 @@ public class MainActivity extends Activity {
 
     /** Change project status, including archive/unarchive (0.6.0). */
     private void projectStatusDialog(String projectId, JSONObject project) {
+        if (!requireWrite("change project status")) return;
         String[] values = {"active", "on_hold", "complete", "archived"};
         String[] labels = {"Active", "On hold", "Complete",
                 "Archived (hidden from the project list)"};
-        new AlertDialog.Builder(this)
+        trackDialog(new AlertDialog.Builder(this)
                 .setTitle("Project status")
                 .setItems(labels, (dialog, which) -> {
                     JSONObject fresh = loadProject(projectId);
@@ -2040,7 +2669,7 @@ public class MainActivity extends Activity {
                                 "Status set to "
                                         + ProjectStore.statusLabel(values[which]),
                                 "");
-                        saveProject(fresh);
+                        if (!saveProject(fresh)) return;
                         toast("Project is now "
                                 + ProjectStore.statusLabel(values[which])
                                 + ("archived".equals(values[which])
@@ -2056,11 +2685,12 @@ public class MainActivity extends Activity {
                     }
                 })
                 .setNegativeButton("Cancel", null)
-                .show();
+                .create()).show();
     }
 
     /** Capture filter/sort dialog; the Rust core applies it (0.6.0). */
     private void captureFilterDialog(String projectId) {
+        JSONObject current = captureFilterFor(projectId);
         LinearLayout form = new LinearLayout(this);
         form.setOrientation(LinearLayout.VERTICAL);
         form.setPadding(dp(8), dp(8), dp(8), dp(8));
@@ -2071,6 +2701,13 @@ public class MainActivity extends Activity {
                 android.R.layout.simple_spinner_dropdown_item,
                 new String[]{"All types", "Photos", "Videos", "Documents"}));
         typeSpinner.setMinimumHeight(dp(48));
+        String[] kindValues = {"", "photo", "video", "document"};
+        for (int i = 0; i < kindValues.length; i++) {
+            if (current != null && kindValues[i].equals(
+                    current.optString("kind"))) {
+                typeSpinner.setSelection(i);
+            }
+        }
         form.addView(typeSpinner);
 
         form.addView(text("Date", 14, MUTED));
@@ -2080,19 +2717,29 @@ public class MainActivity extends Activity {
                 new String[]{"All dates", "Today", "Last 7 days",
                         "Last 30 days"}));
         dateSpinner.setMinimumHeight(dp(48));
+        if (current != null && current.has("from_at")) {
+            long ageSeconds = System.currentTimeMillis() / 1000
+                    - current.optLong("from_at");
+            dateSpinner.setSelection(ageSeconds <= 86_400L ? 1
+                    : ageSeconds <= 7L * 86_400L ? 2 : 3);
+        }
         form.addView(dateSpinner);
 
         EditText tag = styleInput(new EditText(this));
         tag.setHint("Tag (exact, e.g. before)");
+        if (current != null) tag.setText(current.optString("tag"));
         form.addView(tag);
         EditText author = styleInput(new EditText(this));
         author.setHint("Author name contains…");
+        if (current != null) author.setText(current.optString("author"));
         form.addView(author);
 
         CheckBox favourites = new CheckBox(this);
         favourites.setText("Favourites only ★");
         favourites.setTextColor(TEXT);
         favourites.setMinHeight(dp(48));
+        favourites.setChecked(current != null
+                && current.optBoolean("favourites_only"));
         form.addView(favourites);
 
         form.addView(text("Sort", 14, MUTED));
@@ -2102,11 +2749,18 @@ public class MainActivity extends Activity {
                 new String[]{"Newest first", "Oldest first",
                         "Favourites first"}));
         sortSpinner.setMinimumHeight(dp(48));
+        String[] sortValues = {"newest", "oldest", "favourites_first"};
+        for (int i = 0; i < sortValues.length; i++) {
+            if (current != null && sortValues[i].equals(
+                    current.optString("sort"))) {
+                sortSpinner.setSelection(i);
+            }
+        }
         form.addView(sortSpinner);
 
         ScrollView scroll = new ScrollView(this);
         scroll.addView(form);
-        new AlertDialog.Builder(this)
+        trackDialog(new AlertDialog.Builder(this)
                 .setTitle("Filter / sort captures")
                 .setView(scroll)
                 .setPositiveButton("Apply", (dialog, which) -> {
@@ -2142,7 +2796,7 @@ public class MainActivity extends Activity {
                         String[] sorts = {"newest", "oldest", "favourites_first"};
                         filter.put("sort",
                                 sorts[sortSpinner.getSelectedItemPosition()]);
-                        captureFilter = filter;
+                        captureFilters.put(projectId, filter);
                         StringBuilder label = new StringBuilder();
                         if (!kind.isEmpty()) label.append(kind).append(" ");
                         if (favourites.isChecked()) label.append("★ ");
@@ -2160,14 +2814,15 @@ public class MainActivity extends Activity {
                         }
                         label.append(new String[]{"newest", "oldest",
                                 "★ first"}[sortSpinner.getSelectedItemPosition()]);
-                        captureFilterLabel = label.toString().trim();
+                        captureFilterLabels.put(projectId,
+                                label.toString().trim());
                         showProject(projectId);
                     } catch (Exception e) {
                         toast("Could not apply filter: " + e.getMessage());
                     }
                 })
                 .setNegativeButton("Cancel", null)
-                .show();
+                .create()).show();
     }
 
     private View gridCell(String projectId, JSONObject capture,
@@ -2194,6 +2849,15 @@ public class MainActivity extends Activity {
                 hasGps ? capture.optDouble("longitude") : 0,
                 hasGps);
         String uploadState = uploadStates.get(captureId);
+        // "Done" only counts for this exact file version on the
+        // currently configured server.
+        if (UploadQueue.DONE.equals(uploadState)
+                && !UploadQueue.isDoneCurrent(this, projectId,
+                        capture.optString("file_name"),
+                        new File(ProjectStore.projectDir(this, projectId),
+                                capture.optString("file_name")))) {
+            uploadState = UploadQueue.PENDING;
+        }
         String uploadLabel = uploadState == null ? ""
                 : UploadQueue.DONE.equals(uploadState) ? "\n✓ uploaded"
                 : UploadQueue.UPLOADING.equals(uploadState) ? "\n⬆ uploading"
@@ -2212,14 +2876,17 @@ public class MainActivity extends Activity {
                 + (!capture.optString("voice_file").trim().isEmpty() ? " 🎙" : "")
                 + (capture.optJSONArray("codes") != null
                         && capture.optJSONArray("codes").length() > 0 ? " ▦" : "");
-        TextView caption = text((stamp.length() >= 10 ? stamp.substring(0, 10) : stamp)
-                + badges + uploadLabel, 11, MUTED);
+        // Full stamp, never truncated to a date fragment.
+        TextView caption = text(stamp + badges + uploadLabel, 11, MUTED);
         caption.setGravity(android.view.Gravity.CENTER);
+        caption.setMaxLines(4);
         cell.addView(caption);
 
         File file = ProjectStore.displayFile(this, projectId, capture);
         ThumbCache.loadInto(thumb, file, 360, isVideo);
-        cell.setContentDescription((isVideo ? "Video" : "Photo") + " capture "
+        cell.setContentDescription((isVideo ? "Video"
+                : "document".equals(capture.optString("kind"))
+                        ? "Document" : "Photo") + " capture "
                 + capture.optString("file_name") + ", " + stamp
                 + (capture.optString("note").isEmpty() ? ""
                         : ", " + capture.optString("note")));
@@ -2229,7 +2896,7 @@ public class MainActivity extends Activity {
             Intent intent = new Intent(this, PhotoViewerActivity.class);
             intent.putExtra(PhotoViewerActivity.EXTRA_PROJECT_ID, projectId);
             intent.putExtra(PhotoViewerActivity.EXTRA_CAPTURE_ID, captureId);
-            startActivityForResult(intent, REQ_VIEWER);
+            launchForResult(intent, REQ_VIEWER);
         });
         cell.setOnLongClickListener(v -> {
             CaptureActions.longPressMenu(this, projectId, capture,
@@ -2260,6 +2927,13 @@ public class MainActivity extends Activity {
                 if (loc != null && (best == null || loc.getTime() > best.getTime())) {
                     best = loc;
                 }
+            }
+            // A stale fix stamps somewhere the user was ages ago;
+            // no GPS beats wrong GPS (same 10-minute limit as
+            // DocumentActivity).
+            if (best != null && System.currentTimeMillis()
+                    - best.getTime() > GPS_MAX_AGE_MS) {
+                return null;
             }
             return best;
         } catch (Exception e) {
@@ -2326,7 +3000,9 @@ public class MainActivity extends Activity {
     private void awaitFixThenFinish(String projectId, String photoName,
                                     String note, String tagsCsv, long takenAt,
                                     boolean isVideo) {
-        if (pendingLiveLocation != null) {
+        if (pendingLiveLocation != null
+                && System.currentTimeMillis()
+                        - pendingLiveLocation.getTime() <= GPS_MAX_AGE_MS) {
             Location loc = pendingLiveLocation;
             stopLiveFix();
             finishCapture(projectId, photoName, note, tagsCsv, takenAt, loc, isVideo);
@@ -2377,8 +3053,26 @@ public class MainActivity extends Activity {
     }
 
     private void capturePhoto(String projectId, boolean video) {
+        if (!requireWrite("capture")) {
+            pendingIsDocument = false;
+            return;
+        }
+        JSONObject project = loadProject(projectId);
+        if (project == null) {
+            toast("Project not found.");
+            pendingIsDocument = false;
+            return;
+        }
+        if ("archived".equals(ProjectStore.statusOf(project))) {
+            toast("“" + project.optString("name")
+                    + "” is archived — change its status before "
+                    + "capturing into it.");
+            pendingIsDocument = false;
+            return;
+        }
         pendingProjectId = projectId;
         pendingIsVideo = video;
+        pendingTakenAt = System.currentTimeMillis() / 1000;
         if (!pendingIsDocument) {
             pendingPhotoName = (video ? "VID_" : "IMG_")
                     + System.currentTimeMillis() + (video ? ".mp4" : ".jpg");
@@ -2392,7 +3086,13 @@ public class MainActivity extends Activity {
             intent.putExtra(CameraActivity.EXTRA_PROJECT_ID, projectId);
             intent.putExtra(CameraActivity.EXTRA_FILE_NAME, pendingPhotoName);
             intent.putExtra(CameraActivity.EXTRA_VIDEO, video);
-            startActivityForResult(intent, REQ_INAPP_CAMERA);
+            intent.putExtra(CameraActivity.EXTRA_ALLOW_MODE_SWITCH,
+                    !pendingIsDocument);
+            if (!launchForResult(intent, REQ_INAPP_CAMERA)) {
+                toast("SiteCam camera unavailable — using the "
+                        + "system camera.");
+                launchSystemCamera();
+            }
         } else {
             launchSystemCamera();
         }
@@ -2423,13 +3123,28 @@ public class MainActivity extends Activity {
             stopLiveFix();
             return;
         }
-        startActivityForResult(intent, REQ_CAMERA);
+        AppLock.beginExternalActivity();
+        if (!launchForResult(intent, REQ_CAMERA)) {
+            toast("Could not open the camera app.");
+            clearPendingCapture();
+            stopLiveFix();
+        }
     }
 
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
         if (requestCode == REQ_VIEWER) {
+            keepScroll = screen == 1;
+            if (navSelected == 1 || navSelected == 3) navSelected = 0;
+            refreshCurrent();
+            return;
+        }
+        if (requestCode == REQ_DOCUMENT) {
+            // Save and cancel both resolve the pending file in
+            // DocumentActivity (cancel discards the original);
+            // process death mid-document keeps it for recovery.
+            clearPendingCapture();
             keepScroll = screen == 1;
             refreshCurrent();
             return;
@@ -2440,10 +3155,40 @@ public class MainActivity extends Activity {
                 toast(ok ? "Company logo saved."
                         : "That image could not be used as a logo.");
             }
-            refreshCurrent();
+            // Cancelling the picker returns to the branding dialog
+            // (edits were saved before picking), not to a rebuilt
+            // screen with the dialog lost.
+            if (CrewStore.isAdmin(this)) brandingDialog();
+            else refreshCurrent();
             return;
         }
         if (requestCode == REQ_INAPP_CAMERA) {
+            // The camera may have switched Photo/Video in place
+            // (1.1.1): adopt its final pending file before any
+            // fallback or save path uses the old name/kind.
+            if (data != null && !pendingIsDocument) {
+                String switchedName = data.getStringExtra(
+                        CameraActivity.EXTRA_FILE_NAME);
+                boolean switchedVideo = data.getBooleanExtra(
+                        CameraActivity.EXTRA_VIDEO, pendingIsVideo);
+                if (switchedName != null
+                        && switchedName.matches("[A-Za-z0-9_.-]+")
+                        && !switchedName.contains("..")
+                        && switchedName.toLowerCase().endsWith(
+                                switchedVideo ? ".mp4" : ".jpg")) {
+                    pendingPhotoName = switchedName;
+                    pendingIsVideo = switchedVideo;
+                    if (pendingProjectId != null) {
+                        persistPendingCapture();
+                    }
+                } else if (switchedName != null
+                        && !switchedName.equals(pendingPhotoName)) {
+                    // An unusable switched name must not orphan the
+                    // real file: adopt the newest capture file the
+                    // camera actually wrote.
+                    adoptNewestCaptureFile();
+                }
+            }
             String cameraError = data == null ? null
                     : data.getStringExtra(CameraActivity.EXTRA_CAMERA_ERROR);
             if (resultCode != RESULT_OK && cameraError != null
@@ -2465,25 +3210,74 @@ public class MainActivity extends Activity {
         String photoName = pendingPhotoName;
         boolean isVideo = pendingIsVideo;
         boolean isDocument = pendingIsDocument;
-        clearPendingCapture();
-        pendingTakenAt = System.currentTimeMillis() / 1000;
+        if (pendingTakenAt <= 0) {
+            pendingTakenAt = System.currentTimeMillis() / 1000;
+        }
         File photo = new File(ProjectStore.projectDir(this, projectId), photoName);
+        if (resultCode == RESULT_OK
+                && (!photo.exists() || photo.length() == 0)
+                && adoptNewestCaptureFile()) {
+            projectId = pendingProjectId;
+            photoName = pendingPhotoName;
+            isVideo = pendingIsVideo;
+            photo = new File(ProjectStore.projectDir(this, projectId),
+                    photoName);
+        }
         if (resultCode != RESULT_OK || !photo.exists() || photo.length() == 0) {
             if (photo.exists()) photo.delete();
+            clearPendingCapture();
             stopLiveFix();
             toast("Capture cancelled.");
             return;
         }
+        // Pending is NOT cleared here: it stays persisted until
+        // the note/tags prompt (or document screen) completes, so
+        // process death there recovers the file instead of
+        // stranding it.
+        persistPendingCapture();
         if (isDocument) {
             stopLiveFix();
             Intent intent = new Intent(this, DocumentActivity.class);
             intent.putExtra(DocumentActivity.EXTRA_PROJECT_ID, projectId);
             intent.putExtra(DocumentActivity.EXTRA_FILE_NAME, photoName);
             intent.putExtra(DocumentActivity.EXTRA_TAKEN_AT, pendingTakenAt);
-            startActivityForResult(intent, REQ_VIEWER);
+            if (!launchForResult(intent, REQ_DOCUMENT)) {
+                toast("Document screen unavailable — the file is "
+                        + "kept and will be offered for recovery.");
+            }
             return;
         }
         promptNoteTags(projectId, photoName, pendingTakenAt, isVideo);
+    }
+
+    /**
+     * Adopt the newest IMG_/VID_ file in the pending project when
+     * the expected pending file is missing/invalid. True if one
+     * was adopted.
+     */
+    private boolean adoptNewestCaptureFile() {
+        if (pendingProjectId == null) return false;
+        File dir = ProjectStore.projectDir(this, pendingProjectId);
+        File[] files = dir.listFiles();
+        if (files == null) return false;
+        File newest = null;
+        for (File file : files) {
+            String name = file.getName();
+            if (!file.isFile() || file.length() == 0) continue;
+            if (!((name.startsWith("IMG_") && name.endsWith(".jpg"))
+                    || (name.startsWith("VID_") && name.endsWith(".mp4")))) {
+                continue;
+            }
+            if (newest == null
+                    || file.lastModified() > newest.lastModified()) {
+                newest = file;
+            }
+        }
+        if (newest == null) return false;
+        pendingPhotoName = newest.getName();
+        pendingIsVideo = newest.getName().endsWith(".mp4");
+        persistPendingCapture();
+        return true;
     }
 
     /**
@@ -2493,7 +3287,11 @@ public class MainActivity extends Activity {
      */
     private void promptNoteTags(String projectId, String photoName,
                                 long takenAt, boolean isVideo) {
+        pendingProjectId = projectId;
+        pendingPhotoName = photoName;
+        pendingIsVideo = isVideo;
         pendingTakenAt = takenAt;
+        persistPendingCapture();
         LinearLayout form = new LinearLayout(this);
         form.setOrientation(LinearLayout.VERTICAL);
         form.setPadding(dp(8), dp(8), dp(8), dp(8));
@@ -2503,7 +3301,7 @@ public class MainActivity extends Activity {
         tags.setHint("Tags, comma separated (e.g. before, boiler)");
         form.addView(note);
         form.addView(tags);
-        new AlertDialog.Builder(this)
+        trackDialog(new AlertDialog.Builder(this)
                 .setTitle("Capture saved — add detail?")
                 .setView(form)
                 .setPositiveButton("Save", (d, w) -> awaitFixThenFinish(
@@ -2512,7 +3310,7 @@ public class MainActivity extends Activity {
                 .setNegativeButton("Skip", (d, w) -> awaitFixThenFinish(
                         projectId, photoName, "", "", pendingTakenAt, isVideo))
                 .setCancelable(false)
-                .show();
+                .create()).show();
     }
 
     private void finishCapture(String projectId, String photoName, String note,
@@ -2522,7 +3320,13 @@ public class MainActivity extends Activity {
         new Thread(() -> {
             try {
                 JSONObject p = loadProject(projectId);
-                if (p == null) return;
+                if (p == null) {
+                    runOnUiThread(() -> toast(
+                            "Project not found — capture file kept "
+                                    + "and will be offered for "
+                                    + "recovery."));
+                    return;
+                }
                 // Duplicate guard (1.0.0): a recovered capture whose
                 // save actually completed before process death must
                 // not be added twice.
@@ -2532,8 +3336,10 @@ public class MainActivity extends Activity {
                         JSONObject c = existing.optJSONObject(i);
                         if (c != null && photoName.equals(
                                 c.optString("file_name"))) {
-                            runOnUiThread(() -> toast(
-                                    "That capture is already saved."));
+                            runOnUiThread(() -> {
+                                clearPendingCapture();
+                                toast("That capture is already saved.");
+                            });
                             return;
                         }
                     }
@@ -2558,6 +3364,9 @@ public class MainActivity extends Activity {
                 capture.put("taken_at", takenAt);
                 capture.put("latitude", loc == null ? JSONObject.NULL : loc.getLatitude());
                 capture.put("longitude", loc == null ? JSONObject.NULL : loc.getLongitude());
+                capture.put("gps_accuracy_m", loc != null
+                        && loc.hasAccuracy()
+                        ? (double) loc.getAccuracy() : JSONObject.NULL);
                 capture.put("note", note);
                 capture.put("tags", ProjectStore.parseTags(tagsCsv));
                 capture.put("kind", isVideo ? "video" : "photo");
@@ -2594,16 +3403,28 @@ public class MainActivity extends Activity {
                     UploadQueue.enqueueCapture(this, projectId, capture);
                     UploadQueue.process(this, false);
                 }
+                String accuracy = loc != null && loc.hasAccuracy()
+                        ? " · GPS ±" + Math.round(loc.getAccuracy()) + " m"
+                        : loc == null ? " · no GPS fix" : "";
                 runOnUiThread(() -> {
-                    toast("Saved · " + stamp + (isVideo
+                    clearPendingCapture();
+                    if (isFinishing() || isDestroyed()) return;
+                    toast("Saved · " + stamp + accuracy + (isVideo
                             ? " · video"
                             : stampedOk ? " · stamped copy made"
                             : " · could not stamp, original kept"));
                     if (projectId.equals(openProjectId)) showProject(projectId);
                 });
             } catch (Exception e) {
-                runOnUiThread(() ->
-                        toast("Could not save capture metadata: " + e.getMessage()));
+                // Pending stays persisted: the file is offered for
+                // recovery on next launch instead of orphaned.
+                runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    toast("Could not save capture metadata: "
+                            + e.getMessage()
+                            + " — the file is kept and will be "
+                            + "offered for recovery.");
+                });
             }
         }).start();
     }
@@ -2611,10 +3432,17 @@ public class MainActivity extends Activity {
     // ---------- own-server upload ----------
 
     private void uploadNow(String projectId) {
+        if (!requireWrite("upload")) return;
         ServerSettings settings = ServerSettings.load(this);
         if (!settings.isConfigured()) {
-            toast("Configure your server first.");
-            serverSettingsDialog();
+            if (CrewStore.isAdmin(this)) {
+                toast("Configure your server first.");
+                serverSettingsDialog();
+            } else {
+                toast("No server is configured yet. Only an admin "
+                        + "can set one up; captures stay on this "
+                        + "phone until then.");
+            }
             return;
         }
         JSONObject project = loadProject(projectId);
@@ -2634,6 +3462,7 @@ public class MainActivity extends Activity {
     }
 
     private void serverSettingsDialog() {
+        if (!requireAdmin("change server settings")) return;
         ServerSettings current = ServerSettings.load(this);
         LinearLayout form = new LinearLayout(this);
         form.setOrientation(LinearLayout.VERTICAL);
@@ -2646,6 +3475,7 @@ public class MainActivity extends Activity {
                 ServerSettings.TYPE_HTTPS};
         typeSpinner.setAdapter(new ArrayAdapter<>(this,
                 android.R.layout.simple_spinner_dropdown_item, labels));
+        typeSpinner.setMinimumHeight(dp(48));
         for (int i = 0; i < types.length; i++) {
             if (types[i].equals(current.type)) typeSpinner.setSelection(i);
         }
@@ -2654,12 +3484,51 @@ public class MainActivity extends Activity {
 
         EditText endpoint = field(form, "Endpoint URL (https://…)",
                 current.endpoint, false);
-        EditText username = field(form, "Username / S3 access key",
+        TextView usernameLabel = text("Username / S3 access key", 14, MUTED);
+        form.addView(usernameLabel);
+        EditText username = field(form, "Username or access key",
                 current.username, false);
-        EditText secret = field(form, "Password / S3 secret key / bearer token",
+        EditText secret = field(form,
+                current.secretUnreadable
+                        ? "Password / secret (stored one unreadable — "
+                                + "type it again)"
+                        : "Password / S3 secret key / bearer token",
                 current.secret, true);
-        EditText bucket = field(form, "Bucket (S3 only)", current.bucket, false);
-        EditText region = field(form, "Region (S3 only)", current.region, false);
+        TextView bucketLabel = text("Bucket (S3 only)", 14, MUTED);
+        form.addView(bucketLabel);
+        EditText bucket = field(form, "e.g. sitecam-backups", current.bucket, false);
+        TextView regionLabel = text("Region (S3 only)", 14, MUTED);
+        form.addView(regionLabel);
+        EditText region = field(form, "e.g. us-east-1", current.region, false);
+
+        // Bucket/region only exist for S3; username is unused for
+        // HTTPS PUT. Showing them for every type invites nonsense.
+        Runnable updateTypeFields = () -> {
+            String type = types[typeSpinner.getSelectedItemPosition()];
+            boolean s3 = ServerSettings.TYPE_S3.equals(type);
+            boolean https = ServerSettings.TYPE_HTTPS.equals(type);
+            bucketLabel.setVisibility(s3 ? View.VISIBLE : View.GONE);
+            bucket.setVisibility(s3 ? View.VISIBLE : View.GONE);
+            regionLabel.setVisibility(s3 ? View.VISIBLE : View.GONE);
+            region.setVisibility(s3 ? View.VISIBLE : View.GONE);
+            usernameLabel.setVisibility(https ? View.GONE : View.VISIBLE);
+            username.setVisibility(https ? View.GONE : View.VISIBLE);
+            usernameLabel.setText(s3 ? "S3 access key" : "Username");
+        };
+        typeSpinner.setOnItemSelectedListener(
+                new android.widget.AdapterView.OnItemSelectedListener() {
+                    @Override
+                    public void onItemSelected(
+                            android.widget.AdapterView<?> parent,
+                            View view, int position, long id) {
+                        updateTypeFields.run();
+                    }
+
+                    @Override
+                    public void onNothingSelected(
+                            android.widget.AdapterView<?> parent) {}
+                });
+        updateTypeFields.run();
 
         CheckBox autoUpload = new CheckBox(this);
         autoUpload.setText("Auto-upload after capture");
@@ -2687,8 +3556,14 @@ public class MainActivity extends Activity {
                 13, MUTED));
 
         TextView status = text("Credentials are encrypted on this phone "
-                + "(AndroidKeyStore) and sent only to your server.", 13, MUTED);
+                + "(AndroidKeyStore) and sent only to your server."
+                + (current.secretUnreadable
+                        ? " The stored secret could not be decrypted; "
+                                + "type it again to replace it."
+                        : ""), 13, MUTED);
         form.addView(status);
+        TextView error = text("", 14, Color.rgb(0xB3, 0x26, 0x1E));
+        form.addView(error);
         form.addView(button("Test connection", v -> {
             ServerSettings probe = collectSettings(types, typeSpinner, endpoint,
                     username, secret, bucket, region, autoUpload, wifiOnly,
@@ -2696,33 +3571,108 @@ public class MainActivity extends Activity {
             status.setText("Testing…");
             new Thread(() -> {
                 String result = Uploader.testConnection(probe);
-                runOnUiThread(() -> status.setText(result));
+                runOnUiThread(() -> {
+                    if (!isFinishing() && !isDestroyed()) {
+                        status.setText(result);
+                    }
+                });
             }).start();
         }));
 
         ScrollView scroll = new ScrollView(this);
         scroll.addView(form);
-        new AlertDialog.Builder(this)
+        AlertDialog dialog = new AlertDialog.Builder(this)
                 .setTitle("Your server")
                 .setView(scroll)
-                .setPositiveButton("Save", (d, w) -> {
-                    ServerSettings settings = collectSettings(types, typeSpinner,
-                            endpoint, username, secret, bucket, region,
-                            autoUpload, wifiOnly, autoSync);
-                    if (!settings.endpoint.startsWith("https://")
-                            && !settings.endpoint.startsWith("http://")) {
-                        toast("Endpoint must start with https:// (or http:// for a LAN server).");
-                        return;
-                    }
-                    settings.save(this);
-                    toast(settings.endpoint.startsWith("http://")
-                            ? "Saved. Warning: http:// sends credentials unencrypted — prefer https://."
-                            : "Server settings saved.");
-                    if (settings.autoUpload) UploadQueue.process(this, false);
-                    refreshCurrent();
-                })
+                .setPositiveButton("Save", null)
                 .setNegativeButton("Cancel", null)
-                .show();
+                .create();
+        trackDialog(dialog);
+        dialog.setOnShowListener(d -> dialog.getButton(
+                AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            ServerSettings settings = collectSettings(types, typeSpinner,
+                    endpoint, username, secret, bucket, region,
+                    autoUpload, wifiOnly, autoSync);
+            settings.secretUnreadable = current.secretUnreadable;
+            String problem = validateServerSettings(settings);
+            if (problem != null) {
+                error.setText(problem);
+                return;
+            }
+            if (settings.usesPlainHttp()) {
+                // Confirm in place; the form stays filled either way.
+                trackDialog(new AlertDialog.Builder(this)
+                        .setTitle("Plain http:// server?")
+                        .setMessage("http:// sends your credentials "
+                                + "and captures unencrypted. That is "
+                                + "only sensible for a server on your "
+                                + "own LAN. Prefer https:// anywhere "
+                                + "else.")
+                        .setPositiveButton("Save anyway", (dd, ww) ->
+                                saveServerSettings(settings, dialog,
+                                        error))
+                        .setNegativeButton("Keep editing", null)
+                        .create()).show();
+                return;
+            }
+            saveServerSettings(settings, dialog, error);
+        }));
+        dialog.show();
+    }
+
+    private String validateServerSettings(ServerSettings settings) {
+        if (settings.endpoint.isEmpty()) {
+            return "Enter the server endpoint URL.";
+        }
+        if (!settings.endpoint.startsWith("https://")
+                && !settings.endpoint.startsWith("http://")) {
+            return "Endpoint must start with https:// "
+                    + "(or http:// for a LAN server).";
+        }
+        String host = settings.endpoint.substring(
+                settings.endpoint.indexOf("://") + 3);
+        if (host.isEmpty() || host.startsWith("/")) {
+            return "Endpoint needs a host, e.g. https://server.example.com";
+        }
+        if (settings.secret.isEmpty() && !settings.secretUnreadable) {
+            return ServerSettings.TYPE_HTTPS.equals(settings.type)
+                    ? "Enter the bearer token."
+                    : "Enter the password / secret key.";
+        }
+        if (ServerSettings.TYPE_WEBDAV.equals(settings.type)) {
+            if (settings.username.isEmpty()) return "Enter the username.";
+            if (settings.username.contains(":")) {
+                return "WebDAV usernames cannot contain a colon.";
+            }
+        }
+        if (ServerSettings.TYPE_S3.equals(settings.type)) {
+            if (settings.username.isEmpty()) {
+                return "Enter the S3 access key.";
+            }
+            if (settings.bucket.isEmpty()) return "Enter the bucket.";
+            if (!settings.bucket.matches("[A-Za-z0-9][A-Za-z0-9._-]*")) {
+                return "Bucket names use letters, numbers, dots, "
+                        + "dashes and underscores.";
+            }
+        }
+        return null;
+    }
+
+    private void saveServerSettings(ServerSettings settings,
+                                    AlertDialog dialog, TextView error) {
+        if (!settings.save(this)) {
+            error.setText("Could not save server settings — the "
+                    + "secret could not be encrypted or storage "
+                    + "failed. Nothing was changed; try again.");
+            return;
+        }
+        dialog.dismiss();
+        toast(settings.usesPlainHttp()
+                ? "Saved. Warning: http:// sends credentials "
+                        + "unencrypted — prefer https://."
+                : "Server settings saved.");
+        if (settings.autoUpload) UploadQueue.process(this, false);
+        refreshCurrent();
     }
 
     private EditText field(LinearLayout form, String hint, String value,
@@ -2745,11 +3695,8 @@ public class MainActivity extends Activity {
             CheckBox autoUpload, CheckBox wifiOnly, CheckBox autoSync) {
         ServerSettings settings = new ServerSettings();
         settings.type = types[typeSpinner.getSelectedItemPosition()];
-        settings.endpoint = endpoint.getText().toString().trim();
-        while (settings.endpoint.endsWith("/")) {
-            settings.endpoint = settings.endpoint.substring(
-                    0, settings.endpoint.length() - 1);
-        }
+        settings.endpoint = ServerSettings.normaliseEndpoint(
+                endpoint.getText().toString());
         settings.username = username.getText().toString().trim();
         settings.secret = secret.getText().toString();
         settings.bucket = bucket.getText().toString().trim();
@@ -2784,7 +3731,10 @@ public class MainActivity extends Activity {
                         .equals(taggedAfter.optString("id"))
                 && !alreadyPaired(pairs, taggedBefore.optString("id"),
                         taggedAfter.optString("id"));
-        if ((pairs == null || pairs.length() == 0) && !suggestion) return;
+        boolean canPairManually = CrewStore.canWrite(this)
+                && captures != null && captures.length() >= 2;
+        if ((pairs == null || pairs.length() == 0) && !suggestion
+                && !canPairManually) return;
         root.addView(sectionTitle("Before / after"));
         if (pairs != null) {
             for (int i = 0; i < pairs.length(); i++) {
@@ -2803,11 +3753,15 @@ public class MainActivity extends Activity {
                     intent.putExtra(CompareActivity.EXTRA_PROJECT_ID, projectId);
                     intent.putExtra(CompareActivity.EXTRA_BEFORE_ID, beforeId);
                     intent.putExtra(CompareActivity.EXTRA_AFTER_ID, afterId);
-                    startActivity(intent);
+                    launch(intent);
                 }));
             }
         }
-        if (suggestion) {
+        if (canPairManually) {
+            root.addView(button("⇋ Pair two captures manually…",
+                    v -> manualPairDialog(projectId)));
+        }
+        if (suggestion && CrewStore.canWrite(this)) {
             root.addView(button("Pair latest “before” / “after” tagged photos",
                     v -> {
                         JSONObject fresh = loadProject(projectId);
@@ -2838,13 +3792,93 @@ public class MainActivity extends Activity {
                             pair.put("created_at",
                                     System.currentTimeMillis() / 1000);
                             freshPairs.put(pair);
-                            saveProject(fresh);
+                            if (!saveProject(fresh)) return;
                             toast("Before/after pair saved from tags.");
                             showProject(projectId);
                         } catch (Exception e) {
                             toast("Could not save pair.");
                         }
                     }));
+        }
+    }
+
+    /** Manual before/after pairing: pick before, then after. */
+    private void manualPairDialog(String projectId) {
+        if (!requireWrite("pair captures")) return;
+        JSONObject project = loadProject(projectId);
+        JSONArray captures = project == null ? null
+                : project.optJSONArray("captures");
+        if (captures == null || captures.length() < 2) {
+            toast("Take at least two captures first.");
+            return;
+        }
+        List<JSONObject> list = new ArrayList<>();
+        List<String> labels = new ArrayList<>();
+        for (int i = captures.length() - 1; i >= 0; i--) {
+            JSONObject c = captures.optJSONObject(i);
+            if (c == null) continue;
+            list.add(c);
+            labels.add(captureLabel(c) + "\n" + c.optString("file_name"));
+        }
+        trackDialog(new AlertDialog.Builder(this)
+                .setTitle("Before capture")
+                .setItems(labels.toArray(new String[0]), (d, which) -> {
+                    JSONObject before = list.get(which);
+                    List<JSONObject> afterList = new ArrayList<>();
+                    List<String> afterLabels = new ArrayList<>();
+                    for (JSONObject c : list) {
+                        if (c.optString("id").equals(
+                                before.optString("id"))) continue;
+                        afterList.add(c);
+                        afterLabels.add(captureLabel(c) + "\n"
+                                + c.optString("file_name"));
+                    }
+                    trackDialog(new AlertDialog.Builder(this)
+                            .setTitle("After capture")
+                            .setItems(afterLabels.toArray(new String[0]),
+                                    (dd, w2) -> savePair(projectId,
+                                            before.optString("id"),
+                                            afterList.get(w2)
+                                                    .optString("id")))
+                            .setNegativeButton("Cancel", null)
+                            .create()).show();
+                })
+                .setNegativeButton("Cancel", null)
+                .create()).show();
+    }
+
+    private void savePair(String projectId, String beforeId,
+                          String afterId) {
+        if (!requireWrite("pair captures")) return;
+        if (beforeId == null || afterId == null
+                || beforeId.equals(afterId)) {
+            toast("Pick two different captures.");
+            return;
+        }
+        JSONObject fresh = loadProject(projectId);
+        if (fresh == null) return;
+        try {
+            JSONArray pairs = fresh.optJSONArray("pairs");
+            if (pairs == null) {
+                pairs = new JSONArray();
+                fresh.put("pairs", pairs);
+            }
+            if (alreadyPaired(pairs, beforeId, afterId)) {
+                toast("Those captures are already paired.");
+                return;
+            }
+            JSONObject pair = new JSONObject();
+            pair.put("id", UUID.randomUUID().toString());
+            pair.put("label", "");
+            pair.put("before_id", beforeId);
+            pair.put("after_id", afterId);
+            pair.put("created_at", System.currentTimeMillis() / 1000);
+            pairs.put(pair);
+            if (!saveProject(fresh)) return;
+            toast("Before/after pair saved.");
+            showProject(projectId);
+        } catch (Exception e) {
+            toast("Could not save pair.");
         }
     }
 
@@ -2900,23 +3934,29 @@ public class MainActivity extends Activity {
                             projectId);
                     intent.putExtra(WalkthroughActivity.EXTRA_SEQUENCE_ID,
                             sequenceId);
-                    startActivity(intent);
+                    launch(intent);
                 });
                 play.setLayoutParams(new LinearLayout.LayoutParams(
                         0, LinearLayout.LayoutParams.WRAP_CONTENT, 2f));
-                Button order = button("Order…",
-                        v -> sequenceOrderDialog(projectId, sequenceId));
-                order.setLayoutParams(new LinearLayout.LayoutParams(
-                        0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
                 row.addView(play);
-                row.addView(order);
+                if (CrewStore.canWrite(this)) {
+                    Button order = button("Order…",
+                            v -> sequenceOrderDialog(projectId, sequenceId));
+                    order.setLayoutParams(new LinearLayout.LayoutParams(
+                            0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+                    row.addView(order);
+                }
                 root.addView(row);
             }
         }
-        root.addView(button("+ New walkthrough", v -> newWalkthroughDialog(projectId)));
+        if (CrewStore.canWrite(this)) {
+            root.addView(button("+ New walkthrough",
+                    v -> newWalkthroughDialog(projectId)));
+        }
     }
 
     private void newWalkthroughDialog(String projectId) {
+        if (!requireWrite("create walkthroughs")) return;
         JSONObject project = loadProject(projectId);
         JSONArray captures = project == null ? null
                 : project.optJSONArray("captures");
@@ -2924,24 +3964,37 @@ public class MainActivity extends Activity {
             toast("Take some captures first.");
             return;
         }
+        LinearLayout form = new LinearLayout(this);
+        form.setOrientation(LinearLayout.VERTICAL);
+        form.setPadding(dp(8), dp(8), dp(8), dp(8));
         EditText name = styleInput(new EditText(this));
         name.setHint("Walkthrough name (e.g. Arrival to handover)");
-        new AlertDialog.Builder(this)
+        TextView error = text("", 14, Color.rgb(0xB3, 0x26, 0x1E));
+        form.addView(name);
+        form.addView(error);
+        AlertDialog dialog = new AlertDialog.Builder(this)
                 .setTitle("New walkthrough")
-                .setView(name)
-                .setPositiveButton("Pick captures", (d, w) -> {
-                    String sequenceName = name.getText().toString().trim();
-                    if (sequenceName.isEmpty()) {
-                        toast("Give the walkthrough a name first.");
-                        return;
-                    }
-                    pickWalkthroughCaptures(projectId, sequenceName);
-                })
+                .setView(form)
+                .setPositiveButton("Pick captures", null)
                 .setNegativeButton("Cancel", null)
-                .show();
+                .create();
+        trackDialog(dialog);
+        dialog.setOnShowListener(d -> dialog.getButton(
+                AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            String sequenceName = name.getText().toString().trim();
+            if (sequenceName.isEmpty()) {
+                error.setText("Give the walkthrough a name first.");
+                name.requestFocus();
+                return;
+            }
+            dialog.dismiss();
+            pickWalkthroughCaptures(projectId, sequenceName);
+        }));
+        dialog.show();
     }
 
     private void pickWalkthroughCaptures(String projectId, String sequenceName) {
+        if (!requireWrite("create walkthroughs")) return;
         JSONObject project = loadProject(projectId);
         JSONArray captures = project == null ? null
                 : project.optJSONArray("captures");
@@ -2961,11 +4014,16 @@ public class MainActivity extends Activity {
                     + chronological.get(i).optString("file_name");
             checked[i] = true;
         }
-        new AlertDialog.Builder(this)
+        AlertDialog pickDialog = new AlertDialog.Builder(this)
                 .setTitle("Captures in “" + sequenceName + "”")
                 .setMultiChoiceItems(labels, checked,
                         (dialog, which, isChecked) -> checked[which] = isChecked)
-                .setPositiveButton("Create", (d, w) -> {
+                .setPositiveButton("Create", null)
+                .setNegativeButton("Cancel", null)
+                .create();
+        trackDialog(pickDialog);
+        pickDialog.setOnShowListener(d -> pickDialog.getButton(
+                AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
                     JSONObject fresh = loadProject(projectId);
                     if (fresh == null) return;
                     try {
@@ -2991,18 +4049,19 @@ public class MainActivity extends Activity {
                         sequence.put("created_at",
                                 System.currentTimeMillis() / 1000);
                         sequences.put(sequence);
-                        saveProject(fresh);
+                        if (!saveProject(fresh)) return;
+                        pickDialog.dismiss();
                         toast("Walkthrough created.");
                         showProject(projectId);
                     } catch (Exception e) {
                         toast("Could not create walkthrough.");
                     }
-                })
-                .setNegativeButton("Cancel", null)
-                .show();
+                }));
+        pickDialog.show();
     }
 
     private void sequenceOrderDialog(String projectId, String sequenceId) {
+        if (!requireWrite("reorder or delete walkthroughs")) return;
         JSONObject project = loadProject(projectId);
         JSONObject sequence = findSequence(project, sequenceId);
         if (sequence == null) return;
@@ -3017,7 +4076,7 @@ public class MainActivity extends Activity {
                     ids.optString(i));
             labels[i] = (i + 1) + ". " + captureLabel(capture);
         }
-        new AlertDialog.Builder(this)
+        trackDialog(new AlertDialog.Builder(this)
                 .setTitle("Order: " + sequence.optString("name")
                         + "\nTap an item to move it up")
                 .setItems(labels, (d, which) -> {
@@ -3034,7 +4093,7 @@ public class MainActivity extends Activity {
                         String moved = freshIds.optString(which);
                         freshIds.put(which, freshIds.optString(which - 1));
                         freshIds.put(which - 1, moved);
-                        saveProject(fresh);
+                        if (!saveProject(fresh)) return;
                     } catch (Exception e) {
                         toast("Could not reorder.");
                     }
@@ -3054,11 +4113,11 @@ public class MainActivity extends Activity {
                             }
                         }
                     }
-                    saveProject(fresh);
+                    if (!saveProject(fresh)) return;
                     toast("Walkthrough deleted (captures kept).");
                     showProject(projectId);
                 })
-                .show();
+                .create()).show();
     }
 
     private JSONObject findSequence(JSONObject project, String sequenceId) {
@@ -3078,6 +4137,7 @@ public class MainActivity extends Activity {
     // ---------- company branding (0.4.0) ----------
 
     private void brandingDialog() {
+        if (!requireAdmin("change company branding")) return;
         BrandingSettings current = BrandingSettings.load(this);
         LinearLayout form = new LinearLayout(this);
         form.setOrientation(LinearLayout.VERTICAL);
@@ -3105,6 +4165,8 @@ public class MainActivity extends Activity {
         form.addView(text(BrandingSettings.hasLogo(this)
                 ? "Logo: set (pick again to replace)"
                 : "Logo: none picked yet", 13, MUTED));
+        TextView error = text("", 14, Color.rgb(0xB3, 0x26, 0x1E));
+        form.addView(error);
         final AlertDialog[] dialogRef = new AlertDialog[1];
         form.addView(button("Pick logo image…", v -> {
             Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT);
@@ -3114,17 +4176,28 @@ public class MainActivity extends Activity {
                 toast("No file picker found on this device.");
                 return;
             }
-            // Save name/colour first so picking a logo loses nothing.
-            saveBranding(company, colourSpinner, colourValues, customColour);
+            // Save name/colour first so picking a logo loses
+            // nothing; an invalid colour keeps this dialog open.
+            if (!saveBranding(company, colourSpinner, colourValues,
+                    customColour, error)) {
+                return;
+            }
             if (dialogRef[0] != null) dialogRef[0].dismiss();
-            startActivityForResult(pick, REQ_LOGO);
+            AppLock.beginExternalActivity();
+            if (!launchForResult(pick, REQ_LOGO)) {
+                brandingDialog();
+            }
         }));
         if (BrandingSettings.hasLogo(this)) {
             form.addView(button("Remove logo", v -> {
+                if (!saveBranding(company, colourSpinner, colourValues,
+                        customColour, error)) {
+                    return;
+                }
                 BrandingSettings.removeLogo(this);
                 toast("Logo removed.");
                 if (dialogRef[0] != null) dialogRef[0].dismiss();
-                refreshCurrent();
+                brandingDialog();
             }));
         }
         form.addView(text("Branding is stored on this phone and applied "
@@ -3134,19 +4207,27 @@ public class MainActivity extends Activity {
         dialogRef[0] = new AlertDialog.Builder(this)
                 .setTitle("Company branding")
                 .setView(scroll)
-                .setPositiveButton("Save", (d, w) -> {
-                    if (saveBranding(company, colourSpinner, colourValues,
-                            customColour)) {
-                        toast("Branding saved.");
-                    }
-                    refreshCurrent();
-                })
+                .setPositiveButton("Save", null)
                 .setNegativeButton("Cancel", null)
-                .show();
+                .create();
+        trackDialog(dialogRef[0]);
+        dialogRef[0].setOnShowListener(d -> dialogRef[0].getButton(
+                AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            if (!saveBranding(company, colourSpinner, colourValues,
+                    customColour, error)) {
+                return;
+            }
+            dialogRef[0].dismiss();
+            toast("Branding saved.");
+            refreshCurrent();
+        }));
+        dialogRef[0].show();
     }
 
     private boolean saveBranding(EditText company, Spinner colourSpinner,
-                                 String[] colourValues, EditText customColour) {
+                                 String[] colourValues, EditText customColour,
+                                 TextView error) {
+        if (!requireAdmin("change company branding")) return false;
         BrandingSettings branding = BrandingSettings.load(this);
         branding.companyName = company.getText().toString().trim();
         String chosen = colourValues[colourSpinner.getSelectedItemPosition()];
@@ -3154,22 +4235,28 @@ public class MainActivity extends Activity {
             String valid = BrandingSettings.validColour(
                     customColour.getText().toString());
             if (valid == null) {
-                toast("Custom colour must look like #RRGGBB — keeping "
-                        + branding.headerColour + ".");
-                branding.save(this);
+                error.setText("Custom colour must look like #RRGGBB "
+                        + "(for example #E08A3C). Nothing was saved.");
+                customColour.requestFocus();
                 return false;
             }
             branding.headerColour = valid;
         } else {
             branding.headerColour = chosen;
         }
-        branding.save(this);
+        if (!branding.save(this)) {
+            error.setText("Could not save branding. Check storage "
+                    + "and try again.");
+            return false;
+        }
+        error.setText("");
         return true;
     }
 
     // ---------- reports (0.4.0) ----------
 
     private void reportOptionsDialog(String projectId) {
+        if (!requireWrite("create, share or upload reports")) return;
         LinearLayout form = new LinearLayout(this);
         form.setOrientation(LinearLayout.VERTICAL);
         form.setPadding(dp(8), dp(8), dp(8), dp(8));
@@ -3234,7 +4321,9 @@ public class MainActivity extends Activity {
                 .setTitle("Report options")
                 .setView(scroll)
                 .setNegativeButton("Cancel", null)
-                .show();
+                .create();
+        trackDialog(dialogRef[0]);
+        dialogRef[0].show();
     }
 
     private CheckBox checkBox(LinearLayout form, String label, boolean checked) {
@@ -3259,15 +4348,25 @@ public class MainActivity extends Activity {
                     templateValues[templateSpinner.getSelectedItemPosition()]);
             String fromText = from.getText().toString().trim();
             String toText = to.getText().toString().trim();
+            // Dates are the user's local days, not UTC days.
+            java.time.ZoneId zone = java.time.ZoneId.systemDefault();
+            Long fromAt = null;
+            Long toAt = null;
             if (!fromText.isEmpty()) {
-                options.put("from_at", java.time.LocalDate.parse(fromText)
-                        .atStartOfDay(java.time.ZoneOffset.UTC)
-                        .toEpochSecond());
+                fromAt = java.time.LocalDate.parse(fromText)
+                        .atStartOfDay(zone).toEpochSecond();
+                options.put("from_at", fromAt);
             }
             if (!toText.isEmpty()) {
-                options.put("to_at", java.time.LocalDate.parse(toText)
-                        .atTime(23, 59, 59)
-                        .toEpochSecond(java.time.ZoneOffset.UTC));
+                toAt = java.time.LocalDate.parse(toText)
+                        .atTime(23, 59, 59).atZone(zone)
+                        .toEpochSecond();
+                options.put("to_at", toAt);
+            }
+            if (fromAt != null && toAt != null && fromAt > toAt) {
+                toast("From date is after To date — swap them or "
+                        + "clear one.");
+                return null;
             }
             options.put("tag", tag.getText().toString().trim());
             options.put("include_checklist", checklist.isChecked());
@@ -3288,6 +4387,9 @@ public class MainActivity extends Activity {
 
     private void generateReport(String projectId, JSONObject options,
                                 boolean pdf, boolean upload) {
+        if (!requireWrite(upload ? "upload reports" : "share reports")) {
+            return;
+        }
         JSONObject project = loadProject(projectId);
         if (project == null) return;
         toast("Building " + (pdf ? "PDF" : "HTML") + " report…");
@@ -3309,6 +4411,7 @@ public class MainActivity extends Activity {
                                 + (upload ? " and queued for upload"
                                           : " and shared"), "");
                 runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) return;
                     if (upload) {
                         UploadQueue.enqueueFile(this, projectId, fileName);
                         UploadQueue.process(this, true);
@@ -3328,12 +4431,24 @@ public class MainActivity extends Activity {
                         send.putExtra(Intent.EXTRA_SUBJECT,
                                 project.optString("name") + " — SiteCam report");
                         send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-                        startActivity(Intent.createChooser(send, "Share report"));
+                        AppLock.beginExternalActivity();
+                        try {
+                            startActivity(Intent.createChooser(
+                                    send, "Share report"));
+                        } catch (Exception e) {
+                            toast("No app found to share the report "
+                                    + "with. It is saved as "
+                                    + fileName + " in the project.");
+                        }
                     }
                 });
             } catch (Exception e) {
-                runOnUiThread(() ->
-                        toast("Could not build report: " + e.getMessage()));
+                runOnUiThread(() -> {
+                    if (!isFinishing() && !isDestroyed()) {
+                        toast("Could not build report: "
+                                + e.getMessage());
+                    }
+                });
             }
         }).start();
     }
@@ -3341,32 +4456,36 @@ public class MainActivity extends Activity {
     // ---------- crew, sync & share (0.5.0) ----------
 
     private void syncNow(String projectId) {
+        if (!requireWrite("sync")) return;
         toast("Syncing with your server…");
         new Thread(() -> {
             SyncEngine.Result result = SyncEngine.syncProject(this, projectId);
             runOnUiThread(() -> {
-                new AlertDialog.Builder(this)
+                if (isFinishing() || isDestroyed()) return;
+                trackDialog(new AlertDialog.Builder(this)
                         .setTitle(result.conflict
                                 ? "Sync conflict — copy preserved"
                                 : result.ok ? "Sync finished" : "Sync")
                         .setMessage(result.message)
                         .setPositiveButton("OK", null)
-                        .show();
+                        .create()).show();
                 if (projectId.equals(openProjectId)) showProject(projectId);
             });
         }).start();
     }
 
     private void discoverShared() {
+        if (!requireWrite("download shared projects")) return;
         toast("Looking for shared projects on your server…");
         new Thread(() -> {
             SyncEngine.Result result = SyncEngine.discoverAndImport(this);
             runOnUiThread(() -> {
-                new AlertDialog.Builder(this)
+                if (isFinishing() || isDestroyed()) return;
+                trackDialog(new AlertDialog.Builder(this)
                         .setTitle("Shared projects")
                         .setMessage(result.message)
                         .setPositiveButton("OK", null)
-                        .show();
+                        .create()).show();
                 if (screen != 1) refreshCurrent();
             });
         }).start();
@@ -3377,25 +4496,42 @@ public class MainActivity extends Activity {
     }
 
     private void shareLinkAsync(String title, LinkWork work) {
+        if (!requireWrite("share links")) return;
         toast("Uploading to your server…");
         new Thread(() -> {
             try {
                 String link = work.run();
-                runOnUiThread(() -> new AlertDialog.Builder(this)
-                        .setTitle(title)
-                        .setMessage(link + "\n\n" + ShareManager.HONESTY)
-                        .setPositiveButton("Share link", (d, w) ->
-                                startActivity(ShareManager.shareIntent(
-                                        title, link)))
-                        .setNegativeButton("Close", null)
-                        .show());
+                runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    trackDialog(new AlertDialog.Builder(this)
+                            .setTitle(title)
+                            .setMessage(link + "\n\n"
+                                    + ShareManager.HONESTY)
+                            .setPositiveButton("Share link", (d, w) -> {
+                                AppLock.beginExternalActivity();
+                                try {
+                                    startActivity(ShareManager
+                                            .shareIntent(title, link));
+                                } catch (Exception e) {
+                                    toast("No app found to share "
+                                            + "the link with.");
+                                }
+                            })
+                            .setNegativeButton("Close", null)
+                            .create()).show();
+                });
             } catch (Exception e) {
-                runOnUiThread(() -> toast(e.getMessage()));
+                runOnUiThread(() -> {
+                    if (!isFinishing() && !isDestroyed()) {
+                        toast(e.getMessage());
+                    }
+                });
             }
         }).start();
     }
 
     private void shareDialog(String projectId) {
+        if (!requireWrite("share links")) return;
         JSONObject project = loadProject(projectId);
         String name = project == null ? "Project"
                 : project.optString("name");
@@ -3405,7 +4541,7 @@ public class MainActivity extends Activity {
                 "Latest PDF report — upload & share link",
                 "Latest HTML report — upload & share link",
         };
-        new AlertDialog.Builder(this)
+        trackDialog(new AlertDialog.Builder(this)
                 .setTitle("Client update & share links")
                 .setMessage(ShareManager.HONESTY)
                 .setItems(items, (d, which) -> {
@@ -3421,11 +4557,25 @@ public class MainActivity extends Activity {
                                             this, projectId));
                             break;
                         case 2:
+                            if (!reportFileExists(projectId,
+                                    "report.pdf")) {
+                                toast("No PDF report yet — create "
+                                        + "one first (Reports > "
+                                        + "Create report).");
+                                return;
+                            }
                             shareLinkAsync(name + " — PDF report",
                                     () -> ShareManager.reportLink(
                                             this, projectId, "report.pdf"));
                             break;
                         default:
+                            if (!reportFileExists(projectId,
+                                    "report.html")) {
+                                toast("No HTML report yet — create "
+                                        + "one first (Reports > "
+                                        + "Create report).");
+                                return;
+                            }
                             shareLinkAsync(name + " — HTML report",
                                     () -> ShareManager.reportLink(
                                             this, projectId, "report.html"));
@@ -3433,6 +4583,12 @@ public class MainActivity extends Activity {
                     }
                 })
                 .setNegativeButton("Cancel", null)
-                .show();
+                .create()).show();
+    }
+
+    private boolean reportFileExists(String projectId, String fileName) {
+        File file = new File(ProjectStore.projectDir(this, projectId),
+                fileName);
+        return file.isFile() && file.length() > 0;
     }
 }

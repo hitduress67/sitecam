@@ -45,6 +45,54 @@ final class BackupManager {
     private BackupManager() {}
 
     private static final long MAX_EXTRACT_BYTES = 2_000_000_000L;
+    private static final long MAX_JSON_ENTRY_BYTES = 64L * 1024 * 1024;
+    private static final int MAX_ZIP_ENTRIES = 20000;
+
+    /** Temp/corrupt/partial artifacts never belong in an export. */
+    private static boolean exportable(File f) {
+        if (!f.isFile()) return false;
+        String name = f.getName();
+        return !name.endsWith(".bak")
+                && !name.contains(".corrupt-")
+                && !name.contains(".tmp-")
+                && !name.contains(".part")
+                && !name.startsWith(".");
+    }
+
+    /**
+     * Build the zip in cache first, then copy it to the SAF
+     * target: a failed export must not truncate the user's
+     * previous backup at that target.
+     */
+    private interface ZipBuilder {
+        void build(ZipOutputStream zip) throws Exception;
+    }
+
+    private static void writeZipToTarget(Context context, Uri target,
+                                         ZipBuilder builder)
+            throws Exception {
+        File temp = new File(context.getCacheDir(),
+                "export-" + System.nanoTime() + ".zip");
+        try {
+            try (ZipOutputStream zip = new ZipOutputStream(
+                    new FileOutputStream(temp))) {
+                builder.build(zip);
+            }
+            try (InputStream in = new FileInputStream(temp);
+                 OutputStream out = context.getContentResolver()
+                         .openOutputStream(target, "wt")) {
+                if (out == null) {
+                    throw new Exception("Could not open that file.");
+                }
+                byte[] chunk = new byte[65536];
+                int n;
+                while ((n = in.read(chunk)) > 0) out.write(chunk, 0, n);
+                out.flush();
+            }
+        } finally {
+            temp.delete();
+        }
+    }
 
     // ---------- export ----------
 
@@ -60,29 +108,42 @@ final class BackupManager {
         manifest.put("exported_at", System.currentTimeMillis() / 1000);
         manifest.put("project_id", projectId);
         manifest.put("project_name", project.optString("name"));
-        int files = 0;
-        try (OutputStream raw = context.getContentResolver()
-                     .openOutputStream(target, "wt");
-             ZipOutputStream zip = new ZipOutputStream(raw)) {
-            if (raw == null) throw new Exception("Could not open that file.");
+        int[] files = {0};
+        writeZipToTarget(context, target, zip -> {
             writeEntry(zip, "sitecam-manifest.json",
                     manifest.toString(2).getBytes(StandardCharsets.UTF_8));
             File[] entries = dir.listFiles();
             if (entries != null) {
                 for (File f : entries) {
-                    if (!f.isFile()) continue;
+                    if (!exportable(f)) continue;
                     writeFileEntry(zip, f.getName(), f);
-                    files++;
+                    files[0]++;
                 }
             }
-        }
+        });
         ActivityLog.log(context, projectId, "backup",
-                "Project exported to a zip (" + files + " files)", "");
-        return "Exported " + project.optString("name") + " (" + files
+                "Project exported to a zip (" + files[0] + " files)", "");
+        return "Exported " + project.optString("name") + " (" + files[0]
                 + " files) to the zip you chose.";
     }
 
     static String backupAll(Context context, Uri target) throws Exception {
+        // Check there is something to back up BEFORE touching the
+        // target file.
+        java.util.List<File> projectDirs = new ArrayList<>();
+        File[] dirs = ProjectStore.projectsDir(context).listFiles();
+        if (dirs != null) {
+            for (File d : dirs) {
+                if (d.isDirectory() && !d.getName().startsWith(".")
+                        && ProjectStore.load(context, d.getName())
+                                != null) {
+                    projectDirs.add(d);
+                }
+            }
+        }
+        if (projectDirs.isEmpty()) {
+            throw new Exception("No projects to back up yet.");
+        }
         JSONObject manifest = new JSONObject();
         manifest.put("format", "sitecam-backup");
         manifest.put("version", 1);
@@ -91,54 +152,47 @@ final class BackupManager {
         manifest.put("note", "Server credentials are not included "
                 + "(device-bound encryption); re-enter them after "
                 + "restoring on a new phone.");
-        int projects = 0;
-        int files = 0;
-        try (OutputStream raw = context.getContentResolver()
-                     .openOutputStream(target, "wt");
-             ZipOutputStream zip = new ZipOutputStream(raw)) {
-            if (raw == null) throw new Exception("Could not open that file.");
+        int[] files = {0};
+        writeZipToTarget(context, target, zip -> {
             writeEntry(zip, "sitecam-backup.json",
                     manifest.toString(2).getBytes(StandardCharsets.UTF_8));
-            File[] dirs = ProjectStore.projectsDir(context).listFiles();
-            if (dirs != null) {
-                for (File d : dirs) {
-                    if (!d.isDirectory()) continue;
-                    if (ProjectStore.load(context, d.getName()) == null) {
-                        continue;
-                    }
-                    projects++;
-                    File[] entries = d.listFiles();
-                    if (entries == null) continue;
-                    for (File f : entries) {
-                        if (!f.isFile()) continue;
-                        writeFileEntry(zip,
-                                "projects/" + d.getName() + "/" + f.getName(),
-                                f);
-                        files++;
-                    }
+            for (File d : projectDirs) {
+                File[] entries = d.listFiles();
+                if (entries == null) continue;
+                for (File f : entries) {
+                    if (!exportable(f)) continue;
+                    writeFileEntry(zip,
+                            "projects/" + d.getName() + "/" + f.getName(),
+                            f);
+                    files[0]++;
                 }
             }
             for (String name : new String[]{"crew.json",
                     "form_templates.json"}) {
                 File f = new File(context.getFilesDir(), name);
-                if (f.exists()) {
+                if (f.isFile()) {
                     writeFileEntry(zip, name, f);
-                    files++;
+                    files[0]++;
                 }
             }
+            BrandingSettings branding = BrandingSettings.load(context);
+            JSONObject brandingJson = new JSONObject();
+            brandingJson.put("company_name", branding.companyName);
+            brandingJson.put("header_colour", branding.headerColour);
+            writeEntry(zip, "branding/branding.json",
+                    brandingJson.toString(2)
+                            .getBytes(StandardCharsets.UTF_8));
+            files[0]++;
             File logo = BrandingSettings.logoFile(context);
-            if (logo.exists()) {
+            if (logo.isFile()) {
                 writeFileEntry(zip, "branding/company_logo.png", logo);
-                files++;
+                files[0]++;
             }
-        }
-        if (projects == 0) {
-            throw new Exception("No projects to back up yet.");
-        }
-        return "Backed up " + projects + " project(s), " + files
-                + " files. Server credentials are not in the backup "
-                + "(device-bound encryption) — re-enter them after "
-                + "restoring on a new phone.";
+        });
+        return "Backed up " + projectDirs.size() + " project(s), "
+                + files[0] + " files. Server credentials are not in "
+                + "the backup (device-bound encryption) — re-enter "
+                + "them after restoring on a new phone.";
     }
 
     private static void writeEntry(ZipOutputStream zip, String name,
@@ -164,14 +218,29 @@ final class BackupManager {
     private static File stageZip(Context context, Uri source)
             throws Exception {
         File temp = new File(context.getCacheDir(),
-                "import-" + System.currentTimeMillis() + ".zip");
+                "import-" + System.nanoTime() + ".zip");
+        long cap = Math.min(MAX_EXTRACT_BYTES,
+                Math.max(16L * 1024 * 1024,
+                        context.getCacheDir().getUsableSpace() - 1024));
         try (InputStream in = context.getContentResolver()
                      .openInputStream(source);
              FileOutputStream out = new FileOutputStream(temp)) {
             if (in == null) throw new Exception("Could not open that file.");
             byte[] chunk = new byte[65536];
             int n;
-            while ((n = in.read(chunk)) > 0) out.write(chunk, 0, n);
+            long total = 0;
+            while ((n = in.read(chunk)) > 0) {
+                total += n;
+                if (total > cap) {
+                    throw new Exception("That file is too large to "
+                            + "import (over "
+                            + Native.formatBytes(cap) + ").");
+                }
+                out.write(chunk, 0, n);
+            }
+        } catch (Exception e) {
+            temp.delete();
+            throw e;
         }
         return temp;
     }
@@ -183,6 +252,10 @@ final class BackupManager {
         while (entries.hasMoreElements()) {
             ZipEntry entry = entries.nextElement();
             if (!entry.isDirectory()) names.put(entry.getName());
+            if (names.length() > MAX_ZIP_ENTRIES) {
+                throw new Exception("That zip has too many entries "
+                        + "to be a SiteCam export.");
+            }
         }
         JSONObject verdict = new JSONObject(
                 Native.zipValidationJson(names.toString(), kind));
@@ -201,7 +274,15 @@ final class BackupManager {
                      new java.io.ByteArrayOutputStream()) {
             byte[] chunk = new byte[65536];
             int n;
-            while ((n = in.read(chunk)) > 0) buf.write(chunk, 0, n);
+            long total = 0;
+            while ((n = in.read(chunk)) > 0) {
+                total += n;
+                if (total > MAX_JSON_ENTRY_BYTES) {
+                    throw new Exception("That zip's " + name
+                            + " is implausibly large — not importing.");
+                }
+                buf.write(chunk, 0, n);
+            }
             return buf.toByteArray();
         }
     }
@@ -246,9 +327,11 @@ final class BackupManager {
             JSONObject manifest = new JSONObject(new String(
                     readEntry(zip, "sitecam-manifest.json"),
                     StandardCharsets.UTF_8));
-            if (!"sitecam-project".equals(manifest.optString("format"))) {
+            if (!"sitecam-project".equals(manifest.optString("format"))
+                    || manifest.optInt("version", 0) < 1
+                    || manifest.optInt("version", 0) > 1) {
                 throw new Exception("That zip's manifest is not a "
-                        + "SiteCam project export.");
+                        + "SiteCam project export this version can read.");
             }
             JSONObject project = new JSONObject(new String(
                     readEntry(zip, "project.json"), StandardCharsets.UTF_8));
@@ -258,21 +341,52 @@ final class BackupManager {
                 throw new Exception("That export's project.json has no "
                         + "id/name — not importing it.");
             }
-            boolean collision = ProjectStore.load(context, originalId) != null;
-            String id = collision ? UUID.randomUUID().toString() : originalId;
+            String manifestId = manifest.optString("project_id");
+            if (!manifestId.isEmpty()
+                    && !manifestId.equals(originalId)) {
+                throw new Exception("That zip's manifest and "
+                        + "project.json disagree on the project id — "
+                        + "not importing it.");
+            }
+            // Collision includes an orphan folder with files but
+            // no loadable project.json: never overwrite either.
+            File existingDir = ProjectStore.projectDir(context,
+                    originalId);
+            boolean collision = ProjectStore.load(context, originalId)
+                    != null
+                    || (existingDir.isDirectory()
+                            && existingDir.list() != null
+                            && existingDir.list().length > 0);
+            String id = collision ? UUID.randomUUID().toString()
+                    : originalId;
             project.put("id", id);
-            File dir = ProjectStore.projectDir(context, id);
-            long budget = MAX_EXTRACT_BYTES;
-            java.util.Enumeration<? extends ZipEntry> entries = zip.entries();
-            while (entries.hasMoreElements()) {
-                ZipEntry entry = entries.nextElement();
-                if (entry.isDirectory()
-                        || "sitecam-manifest.json".equals(entry.getName())
-                        || entry.getName().contains("/")) {
-                    continue;
+            // Extract to staging, rename into place only when
+            // complete: a failed import leaves nothing half-done.
+            File staging = new File(ProjectStore.projectsDir(context),
+                    ".import-" + System.nanoTime());
+            try {
+                long budget = MAX_EXTRACT_BYTES;
+                java.util.Enumeration<? extends ZipEntry> entries =
+                        zip.entries();
+                while (entries.hasMoreElements()) {
+                    ZipEntry entry = entries.nextElement();
+                    if (entry.isDirectory()
+                            || "sitecam-manifest.json"
+                                    .equals(entry.getName())
+                            || "project.json".equals(entry.getName())) {
+                        continue;
+                    }
+                    budget -= extractEntry(zip, entry, staging,
+                            entry.getName(), budget);
                 }
-                budget -= extractEntry(zip, entry, dir,
-                        entry.getName(), budget);
+                File dir = ProjectStore.projectDir(context, id);
+                if (!staging.renameTo(dir)) {
+                    throw new Exception("Could not finish the import "
+                            + "(storage error).");
+                }
+            } catch (Exception e) {
+                deleteRecursively(staging);
+                throw e;
             }
             CrewStore.mergeWithProject(context, project);
             ActivityLog.append(context, project, "backup",
@@ -299,9 +413,11 @@ final class BackupManager {
             JSONObject manifest = new JSONObject(new String(
                     readEntry(zip, "sitecam-backup.json"),
                     StandardCharsets.UTF_8));
-            if (!"sitecam-backup".equals(manifest.optString("format"))) {
+            if (!"sitecam-backup".equals(manifest.optString("format"))
+                    || manifest.optInt("version", 0) < 1
+                    || manifest.optInt("version", 0) > 1) {
                 throw new Exception("That zip's manifest is not a "
-                        + "SiteCam backup.");
+                        + "SiteCam backup this version can read.");
             }
             // Decide id mapping first: existing ids import as copies.
             java.util.Map<String, String> idMap = new java.util.HashMap<>();
@@ -312,13 +428,27 @@ final class BackupManager {
                 if (parts.length == 3 && "projects".equals(parts[0])
                         && "project.json".equals(parts[2])) {
                     String oldId = parts[1];
-                    idMap.put(oldId,
-                            ProjectStore.load(context, oldId) != null
-                                    ? UUID.randomUUID().toString() : oldId);
+                    File existing = ProjectStore.projectDir(context,
+                            oldId);
+                    boolean collision = ProjectStore.load(context,
+                            oldId) != null
+                            || (existing.isDirectory()
+                                    && existing.list() != null
+                                    && existing.list().length > 0);
+                    idMap.put(oldId, collision
+                            ? UUID.randomUUID().toString() : oldId);
                 }
             }
             long budget = MAX_EXTRACT_BYTES;
             int projects = 0;
+            java.util.Map<String, File> stagingDirs =
+                    new java.util.HashMap<>();
+            for (String newId : idMap.values()) {
+                stagingDirs.put(newId, new File(
+                        ProjectStore.projectsDir(context),
+                        ".restore-" + newId + "-" + System.nanoTime()));
+            }
+            try {
             java.util.Enumeration<? extends ZipEntry> entries = zip.entries();
             while (entries.hasMoreElements()) {
                 ZipEntry entry = entries.nextElement();
@@ -330,8 +460,9 @@ final class BackupManager {
                     if (parts.length < 3) continue;
                     String newId = idMap.get(parts[1]);
                     if (newId == null) continue;
-                    File dir = ProjectStore.projectDir(context, newId);
-                    budget -= extractEntry(zip, entry, dir, parts[2], budget);
+                    if ("project.json".equals(parts[2])) continue;
+                    budget -= extractEntry(zip, entry,
+                            stagingDirs.get(newId), parts[2], budget);
                 } else if ("crew.json".equals(name)
                         || "form_templates.json".equals(name)) {
                     // Only restore these when missing locally (or,
@@ -343,16 +474,57 @@ final class BackupManager {
                             || ("crew.json".equals(name)
                                     && onlyDefaultCrew(context));
                     if (replaceable) {
-                        budget -= extractEntry(zip, entry,
-                                context.getFilesDir(), name, budget);
+                        budget -= extractToFile(zip, entry, target,
+                                budget);
                     }
                 } else if ("branding/company_logo.png".equals(name)) {
                     File logo = BrandingSettings.logoFile(context);
                     if (!logo.exists()) {
-                        budget -= extractEntry(zip, entry,
-                                context.getFilesDir(), name, budget);
+                        budget -= extractToFile(zip, entry, logo,
+                                budget);
+                    }
+                } else if ("branding/branding.json".equals(name)) {
+                    BrandingSettings current =
+                            BrandingSettings.load(context);
+                    if (current.companyName.trim().isEmpty()) {
+                        byte[] bytes = readEntry(zip, name);
+                        if (bytes != null) {
+                            JSONObject restored = new JSONObject(
+                                    new String(bytes,
+                                            StandardCharsets.UTF_8));
+                            current.companyName = restored
+                                    .optString("company_name");
+                            String colour = BrandingSettings
+                                    .validColour(restored
+                                            .optString("header_colour"));
+                            if (colour != null) {
+                                current.headerColour = colour;
+                            }
+                            current.save(context);
+                        }
                     }
                 }
+            }
+            for (java.util.Map.Entry<String, String> mapping
+                    : idMap.entrySet()) {
+                File staging = stagingDirs.get(mapping.getValue());
+                File dir = ProjectStore.projectDir(context,
+                        mapping.getValue());
+                if (staging != null && staging.isDirectory()
+                        && !staging.renameTo(dir)) {
+                    throw new Exception("Could not finish restoring "
+                            + "a project (storage error).");
+                }
+                // project.json comes from the zip entry itself,
+                // written last via the normal atomic save below.
+                byte[] projectBytes = readEntry(zip,
+                        "projects/" + mapping.getKey()
+                                + "/project.json");
+                if (projectBytes == null) continue;
+                JSONObject restoredProject = new JSONObject(new String(
+                        projectBytes, StandardCharsets.UTF_8));
+                restoredProject.put("id", mapping.getValue());
+                ProjectStore.saveRaw(context, restoredProject);
             }
             for (java.util.Map.Entry<String, String> mapping
                     : idMap.entrySet()) {
@@ -368,6 +540,12 @@ final class BackupManager {
                 ProjectStore.saveRaw(context, project);
                 projects++;
             }
+            } catch (Exception e) {
+                for (File staging : stagingDirs.values()) {
+                    deleteRecursively(staging);
+                }
+                throw e;
+            }
             return "Restored " + projects + " project(s) from the "
                     + "backup. Projects already on this phone were "
                     + "kept; restored copies sit beside them. "
@@ -376,6 +554,34 @@ final class BackupManager {
         } finally {
             staged.delete();
         }
+    }
+
+    /** Extract to a temp sibling then rename over target. */
+    private static long extractToFile(ZipFile zip, ZipEntry entry,
+                                      File target, long budget)
+            throws Exception {
+        File parent = target.getParentFile();
+        if (parent != null) parent.mkdirs();
+        File temp = new File(parent, target.getName() + ".tmp-"
+                + System.nanoTime());
+        try {
+            long written = extractEntry(zip, entry, parent,
+                    temp.getName(), budget);
+            ProjectStore.moveReplacing(temp, target);
+            return written;
+        } catch (Exception e) {
+            temp.delete();
+            throw e;
+        }
+    }
+
+    private static void deleteRecursively(File file) {
+        if (file == null || !file.exists()) return;
+        File[] children = file.listFiles();
+        if (children != null) {
+            for (File child : children) deleteRecursively(child);
+        }
+        file.delete();
     }
 
     private static boolean onlyDefaultCrew(Context context) {
@@ -416,10 +622,18 @@ final class BackupManager {
             for (int i = 0; i < captures.length(); i++) {
                 JSONObject c = captures.optJSONObject(i);
                 if (c == null || c.optBoolean("original_removed")) continue;
-                File original = new File(dir, c.optString("file_name"));
-                if (original.exists()) {
-                    hashes.put(c.optString("file_name"),
-                            sha256File(original));
+                String name = c.optString("file_name");
+                if (name.trim().isEmpty() || hashes.has(name)) continue;
+                File original = ProjectStore.childFile(dir, name);
+                if (original.isFile()) {
+                    try {
+                        hashes.put(name, sha256File(original));
+                    } catch (Exception e) {
+                        // Unreadable counts as missing in the
+                        // report rather than aborting the check.
+                        android.util.Log.e("SiteCam",
+                                "integrity hash failed: " + name, e);
+                    }
                 }
             }
         }
@@ -487,9 +701,14 @@ final class BackupManager {
                     if (c == null || c.optBoolean("original_removed")) {
                         continue;
                     }
-                    File original = new File(d, c.optString("file_name"));
-                    if (original.exists() && UploadQueue.isDone(context,
-                            d.getName(), c.optString("file_name"))) {
+                    File original = ProjectStore.childFile(d,
+                            c.optString("file_name"));
+                    if (original.isFile()
+                            && UploadQueue.isDoneCurrent(context,
+                                    d.getName(),
+                                    c.optString("file_name"),
+                                    original)
+                            && hashMatches(c, original)) {
                         info.deletableOriginals++;
                         info.deletableBytes += original.length();
                     }
@@ -520,9 +739,11 @@ final class BackupManager {
                 JSONObject c = captures.optJSONObject(i);
                 if (c == null || c.optBoolean("original_removed")) continue;
                 String name = c.optString("file_name");
-                File original = new File(dir, name);
-                if (!original.exists()
-                        || !UploadQueue.isDone(context, projectId, name)) {
+                File original = ProjectStore.childFile(dir, name);
+                if (!original.isFile()
+                        || !UploadQueue.isDoneCurrent(context, projectId,
+                                name, original)
+                        || !hashMatches(c, original)) {
                     continue;
                 }
                 boolean hasCopy = false;
@@ -530,7 +751,9 @@ final class BackupManager {
                         "stamped_file", "thumbnail_file"}) {
                     String copy = c.optString(key);
                     if (!copy.trim().isEmpty()
-                            && new File(dir, copy).exists()) {
+                            && !copy.equals(name)
+                            && ProjectStore.childFile(dir, copy)
+                                    .isFile()) {
                         hasCopy = true;
                         break;
                     }
@@ -541,11 +764,18 @@ final class BackupManager {
                     boolean isVideo = "video".equals(c.optString("kind"))
                             || name.toLowerCase(java.util.Locale.US)
                                     .endsWith(".mp4");
+                    if (thumbName.equals(name)) continue;
                     Bitmap bitmap = isVideo
                             ? PhotoFiles.videoFrame(original, 720)
                             : PhotoFiles.decodeDownsampled(original, 720);
-                    if (bitmap == null
-                            || !PhotoFiles.writeJpeg(bitmap, thumb, 80)) {
+                    boolean wrote;
+                    try {
+                        wrote = bitmap != null && PhotoFiles.writeJpeg(
+                                bitmap, thumb, 80);
+                    } finally {
+                        if (bitmap != null) bitmap.recycle();
+                    }
+                    if (!wrote) {
                         continue; // Never delete without a visual copy.
                     }
                     c.put("thumbnail_file", thumbName);
@@ -553,7 +783,11 @@ final class BackupManager {
                 long length = original.length();
                 if (original.delete()) {
                     c.put("original_removed", true);
-                    ProjectStore.writeSidecar(context, projectId, c);
+                    try {
+                        ProjectStore.writeSidecar(context, projectId, c);
+                    } catch (Exception ignored) {
+                        // project.json save below is authoritative.
+                    }
                     deleted++;
                     freed += length;
                 }
@@ -572,6 +806,22 @@ final class BackupManager {
                         + ". Metadata and thumbnails stay; originals "
                         + "remain on your server and can be "
                         + "re-downloaded from Data & storage.";
+    }
+
+    /**
+     * When a capture-time hash is recorded, the local file must
+     * still match it before its original may be deleted: the
+     * server copy is of the file as uploaded, and a corrupted or
+     * replaced local file must not be treated as safely backed up.
+     */
+    private static boolean hashMatches(JSONObject capture, File file) {
+        String recorded = capture.optString("sha256").trim();
+        if (recorded.isEmpty()) return true;
+        try {
+            return recorded.equalsIgnoreCase(sha256File(file));
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     private static String thumbName(String fileName) {

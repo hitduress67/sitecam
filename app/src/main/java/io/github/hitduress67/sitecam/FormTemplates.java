@@ -33,18 +33,62 @@ final class FormTemplates {
         }
     }
 
-    /** Append a template (assigning an id if it has none). */
+    private static final Object LOCK = new Object();
+    private static final int MAX_CUSTOM_TEMPLATES = 200;
+    private static final int MAX_ITEMS = 200;
+
+    static String normaliseKind(String kind) {
+        String k = kind == null ? "" : kind.trim()
+                .toLowerCase(java.util.Locale.US);
+        switch (k) {
+            case "check":
+            case "text":
+            case "number":
+            case "yesno":
+            case "date":
+                return k;
+            default:
+                return "check";
+        }
+    }
+
+    /**
+     * Save a template (assigning an id if it has none), replacing
+     * any existing template with the same id instead of appending
+     * duplicates on every save.
+     */
     static boolean saveCustom(Context context, JSONObject template) {
-        try {
-            if (template.optString("id").trim().isEmpty()) {
-                template.put("id", UUID.randomUUID().toString());
+        synchronized (LOCK) {
+            try {
+                if (template == null
+                        || template.optString("name").trim().isEmpty()) {
+                    return false;
+                }
+                JSONArray items = template.optJSONArray("items");
+                if (items == null || items.length() == 0
+                        || items.length() > MAX_ITEMS) {
+                    return false;
+                }
+                if (template.optString("id").trim().isEmpty()) {
+                    template.put("id", UUID.randomUUID().toString());
+                }
+                JSONArray all = loadCustom(context);
+                JSONArray kept = new JSONArray();
+                for (int i = 0; i < all.length(); i++) {
+                    JSONObject existing = all.optJSONObject(i);
+                    if (existing != null && !template.optString("id")
+                            .equals(existing.optString("id"))) {
+                        kept.put(existing);
+                    }
+                }
+                if (kept.length() >= MAX_CUSTOM_TEMPLATES) return false;
+                kept.put(template);
+                ProjectStore.writeText(customFile(context),
+                        kept.toString(2));
+                return true;
+            } catch (Exception e) {
+                return false;
             }
-            JSONArray all = loadCustom(context);
-            all.put(template);
-            ProjectStore.writeText(customFile(context), all.toString(2));
-            return true;
-        } catch (Exception e) {
-            return false;
         }
     }
 
@@ -76,15 +120,25 @@ final class FormTemplates {
         form.put("template_name", template.optString("name"));
         form.put("created_at", System.currentTimeMillis() / 1000);
         JSONArray items = new JSONArray();
+        java.util.Set<String> seenIds = new java.util.HashSet<>();
         JSONArray defs = template.optJSONArray("items");
         if (defs != null) {
             for (int i = 0; i < defs.length(); i++) {
                 JSONObject def = defs.optJSONObject(i);
                 if (def == null) continue;
+                String label = def.optString("label").trim();
+                if (label.isEmpty()) continue;
+                String itemId = def.optString("id").trim();
+                if (itemId.isEmpty() || !seenIds.add(itemId)) {
+                    // Empty/duplicate ids attach photos and answers
+                    // to the wrong item.
+                    itemId = UUID.randomUUID().toString();
+                    seenIds.add(itemId);
+                }
                 JSONObject item = new JSONObject();
-                item.put("id", def.optString("id", UUID.randomUUID().toString()));
-                item.put("label", def.optString("label"));
-                item.put("kind", def.optString("kind", "check"));
+                item.put("id", itemId);
+                item.put("label", label);
+                item.put("kind", normaliseKind(def.optString("kind")));
                 item.put("required", def.optBoolean("required"));
                 item.put("required_photo", def.optBoolean("required_photo"));
                 item.put("done", false);
@@ -102,17 +156,25 @@ final class FormTemplates {
     static JSONObject asTemplate(JSONObject form, String name) throws Exception {
         JSONObject template = new JSONObject();
         template.put("id", UUID.randomUUID().toString());
-        template.put("name", name);
+        template.put("name", name == null ? "" : name.trim());
         JSONArray items = new JSONArray();
+        java.util.Set<String> seenIds = new java.util.HashSet<>();
         JSONArray formItems = form.optJSONArray("items");
         if (formItems != null) {
             for (int i = 0; i < formItems.length(); i++) {
                 JSONObject item = formItems.optJSONObject(i);
                 if (item == null) continue;
+                String label = item.optString("label").trim();
+                if (label.isEmpty()) continue;
+                String itemId = item.optString("id").trim();
+                if (itemId.isEmpty() || !seenIds.add(itemId)) {
+                    itemId = UUID.randomUUID().toString();
+                    seenIds.add(itemId);
+                }
                 JSONObject def = new JSONObject();
-                def.put("id", item.optString("id"));
-                def.put("label", item.optString("label"));
-                def.put("kind", item.optString("kind", "check"));
+                def.put("id", itemId);
+                def.put("label", label);
+                def.put("kind", normaliseKind(item.optString("kind")));
                 def.put("required", item.optBoolean("required"));
                 def.put("required_photo", item.optBoolean("required_photo"));
                 items.put(def);

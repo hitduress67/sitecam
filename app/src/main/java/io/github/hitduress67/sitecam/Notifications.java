@@ -21,7 +21,8 @@ final class Notifications {
     static final String CHANNEL_UPLOADS = "sitecam_uploads";
     static final String CHANNEL_SYNC = "sitecam_sync";
     static final int ID_FOREGROUND = 1001;
-    private static int nextId = 2000;
+    private static final java.util.concurrent.atomic.AtomicInteger NEXT_ID =
+            new java.util.concurrent.atomic.AtomicInteger(2000);
 
     private Notifications() {}
 
@@ -93,7 +94,10 @@ final class Notifications {
                 .setAutoCancel(true)
                 .build();
         try {
-            manager.notify(nextId++, notification);
+            int id = NEXT_ID.getAndIncrement();
+            if (id > 100_000) NEXT_ID.set(2000);
+            if (id == ID_FOREGROUND) id = NEXT_ID.getAndIncrement();
+            manager.notify(id, notification);
         } catch (Exception ignored) {
             // Permission revoked between check and post: skip quietly.
         }

@@ -6,6 +6,89 @@ and versions follow semantic versioning with a codename per minor
 release. Android `versionCode = major*10000 + minor*100 + patch`
 going forward (the initial 0.1.0 build used versionCode 1).
 
+## [1.2.0 "Fixes"] - 2026-12-20
+
+A full fault audit of every feature (camera, projects, viewer,
+markup, checklists/forms, reports/invoices, crew/roles, server
+upload/sync/share, backup/import, search/map/timeline/feed,
+settings/app lock, Rust core) with everything found fixed.
+Includes the unreleased 1.1.1 camera-switch work. Verified by
+58 Rust core tests, Java compile checks and a clean APK build
+with CI. **Not yet verified on a real device.**
+
+### Fixed
+- **Camera**: Photo/Video pill switches in place both ways (was a
+  toast in 1.1.0), obvious selected state, white photo shutter /
+  red record-stop shutter, recording indicator with timer and
+  silent-video labelling, mic permission asked once (silent video
+  if denied, no loop), torch/zoom/focus genuinely apply while
+  recording, gallery thumbnail + close button, document mode
+  shows no dead Video button, camera open/session races and
+  dead-preview paths fixed, capture watchdog, too-short/corrupt
+  video discarded with retry, front/back/zoom/torch survive
+  process death, stamp chip distinguishes photo stamp vs video
+  GPS tag.
+- **Projects & navigation**: edit and delete project added;
+  dialogs no longer dismiss and lose typed input on validation
+  errors; permission requests sequenced and no longer stack with
+  onboarding/recovery/lock; deep links consumed once; screen,
+  tab, search and per-project capture filter survive process
+  death; bottom bar shows Activity/Reports selected; touch
+  targets raised to 48dp; archived projects refuse capture;
+  pending capture survives the note prompt and document flow;
+  stale GPS (>10 min) no longer stamped, accuracy recorded;
+  checklist ticks id-based with edit/delete and save-failure
+  revert; manual before/after pairing reachable; report dates
+  in local time with range validation.
+- **Roles**: viewer role can no longer share/upload reports,
+  sync, retry uploads, manage walkthroughs, pair captures, open
+  server/branding settings, favourite, or edit forms/invoices;
+  unknown crew role defaults to viewer; "act as" cannot
+  escalate privilege; import/backup/restore are admin-only.
+- **Viewer/markup/document/walkthrough**: stale image under new
+  caption fixed, favourite state shown, voice-note re-record no
+  longer destroys the old note on discard, speech/scan results
+  pinned to the starting capture, markup tool/colour selection
+  visible with undo/redo state, document double-save and
+  cancel races fixed, walkthrough video slides playable,
+  zoom preserved on resize, thumbnails never show the previous
+  capture, JPEG writes atomic (temp + rename).
+- **Upload/sync/share**: SigV4 correct for special characters
+  and reverse-proxy prefixes, redirects re-signed and
+  https-to-http refused, test-connection does a real probe and
+  warns on plain http, queue no longer flips live uploads to
+  pending, backoff with jitter and Retry-After, done-state tied
+  to the configured server, sync detects project-ID collisions
+  instead of overwriting, conflict copies atomic, client
+  updates upload only referenced files (not originals/voice
+  notes), credentials never ride in endpoint URLs.
+- **Reports/forms/invoices**: PDF pagination with repeated
+  headers, atomic report writes, form completion counts
+  required items and required photos honestly, invoice money
+  maths validated and saturating, duplicate invoice numbers
+  blocked, stale editors cannot erase sign-offs, signature
+  strokes survive rotation and blank signatures are rejected.
+- **Data**: corrupt/partial JSON tolerated and recovered from
+  backup, imported IDs/filenames cannot escape the project
+  folder, zip import validation hardened (traversal, dupes,
+  caps), storage cleanup only deletes originals whose hash
+  still matches a confirmed upload, branding backed up.
+- **Search/map/timeline/feed**: search race fixed, stale
+  results refreshed, invalid coordinates filtered, map pins
+  numbered to match rows, timeline handles unknown dates and
+  reports its cap, feed comment delete/edit report honestly.
+- **Settings/app lock**: consistent immediate-save settings,
+  permission management section, PIN attempt lockout with
+  backoff, biometric availability correct per Android version,
+  returning from camera/share/picker no longer re-locks over
+  the capture flow, single lock screen, FLAG_SECURE, recovery
+  route if the keystore key is invalidated, lock installed
+  from every activity.
+- **Rust core**: tolerant JSON deserialisers, HTML escaping and
+  URL encoding, strict form/invoice/zip/XML validation,
+  Unicode-safe server paths and search, JNI boolean types
+  corrected; 8 new audit tests (58 total).
+
 ## [1.1.0 "Look"] - 2026-12-20
 
 A redesign release: new logo, new light UI, same features. The

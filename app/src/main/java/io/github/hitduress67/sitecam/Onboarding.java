@@ -9,6 +9,8 @@ import android.graphics.Paint;
 import android.graphics.RectF;
 import android.graphics.Typeface;
 import android.view.Gravity;
+import android.view.KeyEvent;
+import android.widget.Toast;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
@@ -58,7 +60,33 @@ final class Onboarding {
      * skipping either way marks onboarding done.
      */
     static void show(Activity activity, Runnable onSetUpServer) {
-        new Tour(activity, onSetUpServer).show();
+        show(activity, onSetUpServer, false);
+    }
+
+    /** Replay from Settings: always starts at page one. */
+    static void showReplay(Activity activity, Runnable onSetUpServer) {
+        show(activity, onSetUpServer, true);
+    }
+
+    private static void show(Activity activity, Runnable onSetUpServer,
+                             boolean replay) {
+        show(activity, onSetUpServer, replay, null);
+    }
+
+    /** {@code onFinished} runs however the tour ends (skip too). */
+    static void show(Activity activity, Runnable onSetUpServer,
+                     Runnable onFinished) {
+        show(activity, onSetUpServer, false, onFinished);
+    }
+
+    private static void show(Activity activity, Runnable onSetUpServer,
+                             boolean replay, Runnable onFinished) {
+        if (activity == null || activity.isFinishing()
+                || activity.isDestroyed()) {
+            if (onFinished != null) onFinished.run();
+            return;
+        }
+        new Tour(activity, onSetUpServer, replay, onFinished).show();
     }
 
     private static final class Tour {
@@ -72,13 +100,37 @@ final class Onboarding {
         private final Button primary;
         private final Button secondary;
         private int page;
+        private final boolean replay;
+        private final Runnable onFinished;
 
-        Tour(Activity activity, Runnable onSetUpServer) {
+        Tour(Activity activity, Runnable onSetUpServer, boolean replay,
+             Runnable onFinished) {
             this.activity = activity;
             this.onSetUpServer = onSetUpServer;
+            this.replay = replay;
+            this.onFinished = onFinished;
+            // First run resumes where process death interrupted it;
+            // a replay always starts from the beginning.
+            page = replay ? 0 : Math.min(TITLES.length - 1,
+                    AppSettings.onboardingPage(activity));
             dialog = new Dialog(activity);
             dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
             dialog.setCancelable(false);
+            // Back steps to the previous page; on page one it skips
+            // the tour instead of doing nothing.
+            dialog.setOnKeyListener((d, keyCode, event) -> {
+                if (keyCode == KeyEvent.KEYCODE_BACK
+                        && event.getAction() == KeyEvent.ACTION_UP) {
+                    if (page > 0) {
+                        page--;
+                        render();
+                    } else {
+                        finish(false);
+                    }
+                    return true;
+                }
+                return false;
+            });
 
             LinearLayout root = new LinearLayout(activity);
             root.setOrientation(LinearLayout.VERTICAL);
@@ -181,10 +233,11 @@ final class Onboarding {
             primary.setText(last ? "Get started" : "Next");
             primary.setContentDescription(last
                     ? "Get started" : "Next page");
-            // Server setup is offered on the last page only, and
-            // only when the caller can actually open it.
-            secondary.setVisibility(last && onSetUpServer != null
-                    ? View.VISIBLE : View.GONE);
+            // Server setup is offered on the last page. With no
+            // callback (replay without a route) tapping it explains
+            // where setup lives instead of silently doing nothing.
+            secondary.setVisibility(last ? View.VISIBLE : View.GONE);
+            if (!replay) AppSettings.setOnboardingPage(activity, page);
             dots.removeAllViews();
             dots.setContentDescription(
                     "Page " + (page + 1) + " of " + TITLES.length);
@@ -204,7 +257,20 @@ final class Onboarding {
         private void finish(boolean setUpServer) {
             AppSettings.setOnboardingDone(activity);
             dialog.dismiss();
-            if (setUpServer && onSetUpServer != null) onSetUpServer.run();
+            if (!setUpServer) {
+                if (onFinished != null) onFinished.run();
+                return;
+            }
+            if (onSetUpServer != null) {
+                onSetUpServer.run();
+            } else {
+                Toast.makeText(activity,
+                        "Set up your server any time in More > Server "
+                                + "settings (admin only). Captures work "
+                                + "offline until then.",
+                        Toast.LENGTH_LONG).show();
+            }
+            if (onFinished != null) onFinished.run();
         }
     }
 

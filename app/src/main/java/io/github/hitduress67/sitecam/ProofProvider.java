@@ -30,14 +30,35 @@ public class ProofProvider extends ContentProvider {
 
     private File resolve(Uri uri) throws FileNotFoundException {
         List<String> parts = uri.getPathSegments();
-        if (parts.size() != 2) throw new FileNotFoundException("bad uri: " + uri);
+        if (parts.size() != 2) {
+            throw new FileNotFoundException("bad uri");
+        }
         for (String part : parts) {
-            if (part.contains("/") || part.contains("..")) {
+            // One plain segment each: no separators, no "." / ".."
+            // (a name merely containing dots, "my..photo.jpg", is
+            // legitimate and allowed).
+            if (part.isEmpty() || ".".equals(part) || "..".equals(part)
+                    || part.contains("/") || part.contains("\\")
+                    || part.indexOf('\0') >= 0) {
                 throw new FileNotFoundException("bad path segment");
             }
         }
-        File dir = new File(getContext().getFilesDir(), "projects/" + parts.get(0));
-        return new File(dir, parts.get(1));
+        try {
+            File projects = new File(getContext().getFilesDir(),
+                    "projects").getCanonicalFile();
+            File dir = new File(projects, parts.get(0))
+                    .getCanonicalFile();
+            File file = new File(dir, parts.get(1)).getCanonicalFile();
+            // Canonical checks also defeat symlinks planted inside
+            // a project folder pointing outside it.
+            if (!projects.equals(dir.getParentFile())
+                    || !dir.equals(file.getParentFile())) {
+                throw new FileNotFoundException("bad path");
+            }
+            return file;
+        } catch (java.io.IOException e) {
+            throw new FileNotFoundException("bad path");
+        }
     }
 
     @Override
@@ -49,14 +70,38 @@ public class ProofProvider extends ContentProvider {
     public ParcelFileDescriptor openFile(Uri uri, String mode) throws FileNotFoundException {
         File file = resolve(uri);
         int flags;
-        if ("w".equals(mode) || "wt".equals(mode)) {
+        String m = mode == null ? "r" : mode;
+        switch (m) {
+            case "w":
+            case "wt":
+                flags = ParcelFileDescriptor.MODE_WRITE_ONLY
+                        | ParcelFileDescriptor.MODE_CREATE
+                        | ParcelFileDescriptor.MODE_TRUNCATE;
+                break;
+            case "wa":
+                flags = ParcelFileDescriptor.MODE_WRITE_ONLY
+                        | ParcelFileDescriptor.MODE_CREATE
+                        | ParcelFileDescriptor.MODE_APPEND;
+                break;
+            case "rw":
+                flags = ParcelFileDescriptor.MODE_READ_WRITE
+                        | ParcelFileDescriptor.MODE_CREATE;
+                break;
+            case "rwt":
+                flags = ParcelFileDescriptor.MODE_READ_WRITE
+                        | ParcelFileDescriptor.MODE_CREATE
+                        | ParcelFileDescriptor.MODE_TRUNCATE;
+                break;
+            case "r":
+                flags = ParcelFileDescriptor.MODE_READ_ONLY;
+                break;
+            default:
+                throw new FileNotFoundException("bad mode: " + mode);
+        }
+        if ((flags & ParcelFileDescriptor.MODE_WRITE_ONLY) != 0
+                || (flags & ParcelFileDescriptor.MODE_READ_WRITE) != 0) {
             File parent = file.getParentFile();
             if (parent != null) parent.mkdirs();
-            flags = ParcelFileDescriptor.MODE_WRITE_ONLY
-                    | ParcelFileDescriptor.MODE_CREATE
-                    | ParcelFileDescriptor.MODE_TRUNCATE;
-        } else {
-            flags = ParcelFileDescriptor.MODE_READ_ONLY;
         }
         return ParcelFileDescriptor.open(file, flags);
     }
@@ -64,19 +109,39 @@ public class ProofProvider extends ContentProvider {
     @Override
     public String getType(Uri uri) {
         String name = uri.getLastPathSegment();
-        if (name != null && name.endsWith(".html")) return "text/html";
-        if (name != null && name.endsWith(".pdf")) return "application/pdf";
-        if (name != null && name.endsWith(".png")) return "image/png";
-        if (name != null && name.endsWith(".json")) return "application/json";
-        if (name != null && name.endsWith(".mp4")) return "video/mp4";
-        if (name != null && name.endsWith(".m4a")) return "audio/mp4";
-        if (name != null && name.endsWith(".mov")) return "video/quicktime";
+        String lower = name == null ? ""
+                : name.toLowerCase(java.util.Locale.US);
+        if (lower.endsWith(".html")) return "text/html";
+        if (lower.endsWith(".pdf")) return "application/pdf";
+        if (lower.endsWith(".png")) return "image/png";
+        if (lower.endsWith(".json")) return "application/json";
+        if (lower.endsWith(".mp4")) return "video/mp4";
+        if (lower.endsWith(".m4a")) return "audio/mp4";
+        if (lower.endsWith(".mov")) return "video/quicktime";
+        if (lower.endsWith(".webp")) return "image/webp";
+        if (lower.endsWith(".gif")) return "image/gif";
+        if (lower.endsWith(".txt")) return "text/plain";
+        if (lower.endsWith(".zip")) return "application/zip";
         return "image/jpeg";
     }
 
     @Override
-    public Cursor query(Uri uri, String[] p, String s, String[] a, String o) {
-        return null;
+    public Cursor query(Uri uri, String[] p, String s, String[] a,
+                        String o) {
+        // Share targets ask for display name/size; returning null
+        // makes some apps reject the attachment.
+        try {
+            File file = resolve(uri);
+            android.database.MatrixCursor cursor =
+                    new android.database.MatrixCursor(new String[]{
+                            android.provider.OpenableColumns.DISPLAY_NAME,
+                            android.provider.OpenableColumns.SIZE});
+            cursor.addRow(new Object[]{file.getName(),
+                    file.isFile() ? file.length() : 0L});
+            return cursor;
+        } catch (Exception e) {
+            return null;
+        }
     }
 
     @Override

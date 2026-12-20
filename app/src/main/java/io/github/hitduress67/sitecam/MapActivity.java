@@ -45,24 +45,66 @@ public class MapActivity extends Activity {
         long takenAt;
     }
 
+    private static final int REQ_LOCATION = 42;
+
     private final List<Pin> pins = new ArrayList<>();
     private Pin selected;
     private LinearLayout root;
+    private ScrollView scrollView;
     private LinearLayout detail;
     private PlotView plot;
+    private String projectId;
+    private boolean built;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        String projectId = getIntent().getStringExtra(EXTRA_PROJECT_ID);
-        ScrollView scroll = new ScrollView(this);
-        scroll.setBackgroundColor(Ui.BG);
+        projectId = getIntent().getStringExtra(EXTRA_PROJECT_ID);
+        scrollView = new ScrollView(this);
+        scrollView.setBackgroundColor(Ui.BG);
         root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setPadding(48, 48, 48, 48);
-        scroll.addView(root);
-        setContentView(scroll);
+        scrollView.addView(root);
+        setContentView(scrollView);
+        AppLock.install(getApplication());
+        show();
+        built = true;
+    }
 
+    @Override
+    protected void onResume() {
+        super.onResume();
+        // Captures may have been added/deleted while a pin's
+        // capture was open.
+        if (built) show();
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode,
+            String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions,
+                grantResults);
+        if (requestCode == REQ_LOCATION) show();
+    }
+
+    private void show() {
+        root.removeAllViews();
+        selected = null;
+        pins.clear();
+        if (projectId != null && !projectId.isEmpty()
+                && ProjectStore.load(this, projectId) == null) {
+            root.addView(Ui.text(this, "Map", 26, Ui.TEXT));
+            root.addView(Ui.text(this,
+                    "That project is no longer on this phone.",
+                    15, Ui.MUTED));
+            root.addView(Ui.button(this, "Show all projects", v -> {
+                projectId = null;
+                show();
+            }));
+            root.addView(Ui.button(this, "← Back", v -> finish()));
+            return;
+        }
         collectPins(projectId);
         root.addView(Ui.text(this, "Map", 26, Ui.TEXT));
         root.addView(Ui.text(this,
@@ -83,8 +125,17 @@ public class MapActivity extends Activity {
         }
 
         plot = new PlotView(this);
-        plot.setContentDescription("Plotted map of " + pins.size()
-                + " capture locations. The list below has the same pins.");
+        StringBuilder plotDescription = new StringBuilder(
+                "Plotted map of " + pins.size()
+                        + " capture locations, numbered as in the "
+                        + "list below:");
+        for (int i = 0; i < pins.size(); i++) {
+            plotDescription.append(" ").append(i + 1).append(" ")
+                    .append(pins.get(i).label).append(";");
+        }
+        plot.setContentDescription(plotDescription.toString());
+        plot.setImportantForAccessibility(
+                View.IMPORTANT_FOR_ACCESSIBILITY_YES);
         plot.setLayoutParams(new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, Ui.dp(this, 320)));
         root.addView(plot);
@@ -97,24 +148,52 @@ public class MapActivity extends Activity {
         root.addView(Ui.text(this, "Locations", 19, Ui.TEXT));
         Location here = lastKnownLocation();
         boolean imperial = AppSettings.imperial(this);
-        for (Pin pin : pins) {
+        for (int i = 0; i < pins.size(); i++) {
+            Pin pin = pins.get(i);
             String distance = "";
             if (here != null) {
                 String text = Native.distanceBearing(here.getLatitude(),
                         here.getLongitude(), pin.lat, pin.lon, imperial);
                 if (!text.isEmpty()) distance = " · " + text + " from here";
             }
-            String label = "📍 " + pin.label + "\n" + pin.projectName
+            // Same number as the pin on the plot.
+            String label = (i + 1) + ". 📍 " + pin.label + "\n"
+                    + pin.projectName
                     + " · " + String.format(Locale.US, "%.6f, %.6f",
                             pin.lat, pin.lon)
                     + distance;
-            root.addView(Ui.button(this, label, v -> select(pin)));
+            root.addView(Ui.button(this, label, v -> {
+                select(pin);
+                // The detail actions sit above the list; bring
+                // them on screen instead of leaving the tap
+                // apparently doing nothing.
+                if (detail != null && scrollView != null) {
+                    scrollView.post(() -> scrollView.smoothScrollTo(
+                            0, Math.max(0, detail.getTop()
+                                    - Ui.dp(this, 16))));
+                }
+            }));
         }
         if (here == null) {
-            root.addView(Ui.text(this,
-                    "Distance/bearing from here needs location permission "
-                            + "and a known position.",
+            boolean permitted = checkSelfPermission(
+                    Manifest.permission.ACCESS_FINE_LOCATION)
+                            == PackageManager.PERMISSION_GRANTED
+                    || checkSelfPermission(
+                            Manifest.permission.ACCESS_COARSE_LOCATION)
+                            == PackageManager.PERMISSION_GRANTED;
+            root.addView(Ui.text(this, permitted
+                    ? "Distance/bearing from here needs a known "
+                            + "position; none is available yet."
+                    : "Distance/bearing from here needs location "
+                            + "permission.",
                     13, Ui.MUTED));
+            if (!permitted) {
+                root.addView(Ui.button(this,
+                        "Allow location permission",
+                        v -> requestPermissions(new String[]{
+                                Manifest.permission.ACCESS_FINE_LOCATION},
+                                REQ_LOCATION)));
+            }
         }
         root.addView(Ui.button(this, "← Back", v -> finish()));
     }
@@ -139,6 +218,14 @@ public class MapActivity extends Activity {
                 pin.captureId = capture.optString("id");
                 pin.lat = capture.optDouble("latitude");
                 pin.lon = capture.optDouble("longitude");
+                // 0,0 (null island), NaN and out-of-range values
+                // are missing/broken fixes, not places.
+                if (!Double.isFinite(pin.lat) || !Double.isFinite(pin.lon)
+                        || pin.lat < -90 || pin.lat > 90
+                        || pin.lon < -180 || pin.lon > 180
+                        || (pin.lat == 0 && pin.lon == 0)) {
+                    continue;
+                }
                 pin.takenAt = capture.optLong("taken_at");
                 pin.label = capture.optString("note").trim().isEmpty()
                         ? capture.optString("file_name")
@@ -210,6 +297,12 @@ public class MapActivity extends Activity {
                         && (best == null || location.getTime() > best.getTime())) {
                     best = location;
                 }
+            }
+            // A stale position gives wrong distances; 10 minutes
+            // is the same limit capture stamping uses.
+            if (best != null && System.currentTimeMillis()
+                    - best.getTime() > 10 * 60 * 1000L) {
+                return null;
             }
             return best;
         } catch (Exception e) {

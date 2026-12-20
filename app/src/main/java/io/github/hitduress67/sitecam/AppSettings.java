@@ -31,8 +31,14 @@ final class AppSettings {
         return "datetime_gps";
     }
 
-    static void setStampFormat(Context context, String format) {
-        prefs(context).edit().putString("stamp_format", format).apply();
+    static boolean setStampFormat(Context context, String format) {
+        boolean known = false;
+        for (String candidate : STAMP_FORMATS) {
+            if (candidate.equals(format)) known = true;
+        }
+        if (!known) return false;
+        return prefs(context).edit()
+                .putString("stamp_format", format).commit();
     }
 
     /** Stamp text in the user's chosen format (Rust core formats it). */
@@ -45,8 +51,9 @@ final class AppSettings {
         return prefs(context).getBoolean("imperial", false);
     }
 
-    static void setImperial(Context context, boolean imperial) {
-        prefs(context).edit().putBoolean("imperial", imperial).apply();
+    static boolean setImperial(Context context, boolean imperial) {
+        return prefs(context).edit()
+                .putBoolean("imperial", imperial).commit();
     }
 
     /** True = SiteCam's own Camera2 screen; false = system camera app. */
@@ -54,23 +61,37 @@ final class AppSettings {
         return prefs(context).getBoolean("in_app_camera", true);
     }
 
-    static void setInAppCamera(Context context, boolean inApp) {
-        prefs(context).edit().putBoolean("in_app_camera", inApp).apply();
+    static boolean setInAppCamera(Context context, boolean inApp) {
+        return prefs(context).edit()
+                .putBoolean("in_app_camera", inApp).commit();
     }
 
     static boolean cameraGrid(Context context) {
         return prefs(context).getBoolean("camera_grid", true);
     }
 
-    static void setCameraGrid(Context context, boolean grid) {
-        prefs(context).edit().putBoolean("camera_grid", grid).apply();
+    static boolean setCameraGrid(Context context, boolean grid) {
+        return prefs(context).edit()
+                .putBoolean("camera_grid", grid).commit();
     }
 
     static boolean onboardingDone(Context context) {
         return prefs(context).getBoolean("onboarding_done", false);
     }
 
-    static void setOnboardingDone(Context context) {
-        prefs(context).edit().putBoolean("onboarding_done", true).apply();
+    static boolean setOnboardingDone(Context context) {
+        return prefs(context).edit()
+                .putBoolean("onboarding_done", true)
+                .remove("onboarding_page").commit();
+    }
+
+    /** Tour page to resume on after process death (first run only). */
+    static int onboardingPage(Context context) {
+        return prefs(context).getInt("onboarding_page", 0);
+    }
+
+    static void setOnboardingPage(Context context, int page) {
+        prefs(context).edit().putInt("onboarding_page",
+                Math.max(0, page)).commit();
     }
 }

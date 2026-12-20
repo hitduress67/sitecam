@@ -30,10 +30,13 @@ public class DataActivity extends Activity {
 
     private String projectId;
     private LinearLayout root;
+    private boolean busy;
+    private int showGeneration;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        AppLock.install(getApplication());
         projectId = getIntent().getStringExtra(EXTRA_PROJECT_ID);
         ScrollView scroll = new ScrollView(this);
         scroll.setBackgroundColor(Ui.BG);
@@ -49,6 +52,14 @@ public class DataActivity extends Activity {
         root.removeAllViews();
         root.addView(Ui.text(this, "Data & storage", 26, Ui.TEXT));
         boolean admin = CrewStore.isAdmin(this);
+        boolean canWrite = CrewStore.canWrite(this);
+        if (!canWrite) {
+            root.addView(Ui.text(this,
+                    "Viewer profile: storage is read-only. Export, "
+                            + "import, backup and restore need a crew "
+                            + "or admin profile.",
+                    14, Ui.MUTED));
+        }
         if (projectId != null) {
             JSONObject project = ProjectStore.load(this, projectId);
             if (project != null) {
@@ -60,17 +71,18 @@ public class DataActivity extends Activity {
                                 + " on this phone · "
                                 + SyncEngine.statusText(this, projectId),
                         14, Ui.MUTED));
-                root.addView(Ui.button(this, "Export this project (.zip)",
+                if (canWrite) root.addView(Ui.button(this,
+                        "Export this project (.zip)",
                         v -> createDocument(REQ_EXPORT_PROJECT,
                                 "sitecam-" + project.optString("name")
                                         .replaceAll("[^A-Za-z0-9._-]", "-")
                                         + ".zip")));
-                root.addView(Ui.button(this,
+                if (canWrite) root.addView(Ui.button(this,
                         "✓ Integrity check (re-hash captures)",
                         v -> runAsync("Checking…", () ->
                                 BackupManager.integrityCheck(
                                         this, projectId))));
-                root.addView(Ui.button(this,
+                if (canWrite) root.addView(Ui.button(this,
                         "Re-download deleted originals from my server",
                         v -> runAsync("Downloading…", () -> {
                             SyncEngine.Result result =
@@ -87,12 +99,20 @@ public class DataActivity extends Activity {
             }
         }
         root.addView(Ui.text(this, "All projects", 19, Ui.TEXT));
-        root.addView(Ui.button(this, "Import a project (.zip)",
-                v -> openDocument(REQ_IMPORT_PROJECT)));
-        root.addView(Ui.button(this, "Back up everything (.zip)",
-                v -> createDocument(REQ_BACKUP, "sitecam-backup.zip")));
-        root.addView(Ui.button(this, "Restore a backup (.zip)",
-                v -> openDocument(REQ_RESTORE)));
+        if (admin) {
+            root.addView(Ui.button(this, "Import a project (.zip)",
+                    v -> openDocument(REQ_IMPORT_PROJECT)));
+            root.addView(Ui.button(this, "Back up everything (.zip)",
+                    v -> createDocument(REQ_BACKUP,
+                            "sitecam-backup.zip")));
+            root.addView(Ui.button(this, "Restore a backup (.zip)",
+                    v -> openDocument(REQ_RESTORE)));
+        } else if (canWrite) {
+            root.addView(Ui.text(this,
+                    "Import, full backup and restore need an admin "
+                            + "profile.",
+                    14, Ui.MUTED));
+        }
         root.addView(Ui.text(this,
                 "Backups contain projects, captures, crew profiles, "
                         + "form templates and your logo. Server "
@@ -104,10 +124,33 @@ public class DataActivity extends Activity {
                 14, Ui.MUTED));
 
         root.addView(Ui.text(this, "Storage by project", 19, Ui.TEXT));
-        List<BackupManager.StorageInfo> storage =
-                BackupManager.storageByProject(this);
+        final int generation = ++showGeneration;
+        final android.widget.TextView loading =
+                Ui.text(this, "Measuring…", 15, Ui.MUTED);
+        root.addView(loading);
+        new Thread(() -> {
+            List<BackupManager.StorageInfo> storage =
+                    BackupManager.storageByProject(
+                            getApplicationContext());
+            runOnUiThread(() -> {
+                if (generation != showGeneration || isFinishing()
+                        || isDestroyed()) {
+                    return;
+                }
+                root.removeView(loading);
+                showStorage(storage, admin);
+            });
+        }).start();
+        root.addView(Ui.button(this, "← Back", v -> finish()));
+    }
+
+    private void showStorage(List<BackupManager.StorageInfo> storage,
+                             boolean admin) {
+        // Insert before the Back button.
+        int insertAt = Math.max(0, root.getChildCount() - 1);
         if (storage.isEmpty()) {
-            root.addView(Ui.text(this, "No projects yet.", 15, Ui.MUTED));
+            root.addView(Ui.text(this, "No projects yet.", 15,
+                    Ui.MUTED), insertAt++);
         }
         long total = 0;
         for (BackupManager.StorageInfo info : storage) {
@@ -119,20 +162,21 @@ public class DataActivity extends Activity {
                         + " uploaded original(s) could free "
                         + Native.formatBytes(info.deletableBytes);
             }
-            root.addView(Ui.text(this, line, 15, Ui.TEXT));
+            root.addView(Ui.text(this, line, 15, Ui.TEXT), insertAt++);
             if (admin && info.deletableOriginals > 0) {
                 String id = info.projectId;
                 String name = info.name;
                 root.addView(Ui.button(this,
                         "Delete uploaded originals in " + name + "…",
-                        v -> confirmDeleteOriginals(id, name)));
+                        v -> confirmDeleteOriginals(id, name)),
+                        insertAt++);
             }
         }
         if (!storage.isEmpty()) {
             root.addView(Ui.text(this,
-                    "Total: " + Native.formatBytes(total), 15, Ui.ACCENT));
+                    "Total: " + Native.formatBytes(total), 15,
+                    Ui.ACCENT), insertAt);
         }
-        root.addView(Ui.button(this, "← Back", v -> finish()));
     }
 
     private void confirmDeleteOriginals(String id, String name) {
@@ -147,10 +191,18 @@ public class DataActivity extends Activity {
                         + "your server copy "
                         + "is your only copy, make sure it is backed "
                         + "up before doing this.")
-                .setPositiveButton("Delete originals", (d, w) ->
-                        runAsync("Deleting…", () ->
-                                BackupManager.deleteUploadedOriginals(
-                                        this, id)))
+                .setPositiveButton("Delete originals", (d, w) -> {
+                    if (!CrewStore.isAdmin(this)) {
+                        Toast.makeText(this,
+                                "Only an admin can delete originals.",
+                                Toast.LENGTH_LONG).show();
+                        show();
+                        return;
+                    }
+                    runAsync("Deleting…", () ->
+                            BackupManager.deleteUploadedOriginals(
+                                    this, id));
+                })
                 .setNegativeButton("Cancel", null)
                 .show();
     }
@@ -159,17 +211,27 @@ public class DataActivity extends Activity {
         String run() throws Exception;
     }
 
-    private void runAsync(String busy, Work work) {
-        Toast.makeText(this, busy, Toast.LENGTH_SHORT).show();
+    private void runAsync(String busyText, Work work) {
+        if (busy) {
+            Toast.makeText(this, "Another data operation is still "
+                    + "running.", Toast.LENGTH_LONG).show();
+            return;
+        }
+        busy = true;
+        Toast.makeText(this, busyText, Toast.LENGTH_SHORT).show();
         new Thread(() -> {
             String message;
             try {
                 message = work.run();
             } catch (Exception e) {
-                message = "Failed: " + e.getMessage();
+                message = "Failed: " + (e.getMessage() == null
+                        ? e.getClass().getSimpleName()
+                        : e.getMessage());
             }
             String result = message;
             runOnUiThread(() -> {
+                busy = false;
+                if (isFinishing() || isDestroyed()) return;
                 new AlertDialog.Builder(this)
                         .setMessage(result)
                         .setPositiveButton("OK", null)
@@ -185,6 +247,8 @@ public class DataActivity extends Activity {
         intent.setType("application/zip");
         intent.putExtra(Intent.EXTRA_TITLE, fileName);
         try {
+            AppLock.beginExternalActivity();
+
             startActivityForResult(intent, request);
         } catch (Exception e) {
             Toast.makeText(this, "No file picker available.",
@@ -197,6 +261,8 @@ public class DataActivity extends Activity {
         intent.addCategory(Intent.CATEGORY_OPENABLE);
         intent.setType("application/zip");
         try {
+            AppLock.beginExternalActivity();
+
             startActivityForResult(intent, request);
         } catch (Exception e) {
             Toast.makeText(this, "No file picker available.",
@@ -213,6 +279,25 @@ public class DataActivity extends Activity {
             return;
         }
         Uri uri = data.getData();
+        // Re-check the role at action time: the profile may have
+        // changed while the file picker was open.
+        boolean admin = CrewStore.isAdmin(this);
+        boolean canWrite = CrewStore.canWrite(this);
+        if ((requestCode == REQ_IMPORT_PROJECT
+                || requestCode == REQ_BACKUP
+                || requestCode == REQ_RESTORE) && !admin) {
+            Toast.makeText(this, "That needs an admin profile.",
+                    Toast.LENGTH_LONG).show();
+            show();
+            return;
+        }
+        if (requestCode == REQ_EXPORT_PROJECT
+                && (!canWrite || projectId == null)) {
+            Toast.makeText(this, "Export needs a crew or admin "
+                    + "profile.", Toast.LENGTH_LONG).show();
+            show();
+            return;
+        }
         switch (requestCode) {
             case REQ_EXPORT_PROJECT:
                 runAsync("Exporting…", () ->

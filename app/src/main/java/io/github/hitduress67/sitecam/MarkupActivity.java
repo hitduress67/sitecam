@@ -71,15 +71,28 @@ public class MarkupActivity extends Activity {
     private final List<Shape> shapes = new ArrayList<>();
     private final List<Shape> redoStack = new ArrayList<>();
     private TextView status;
+    private final java.util.Map<Tool, Button> toolButtons =
+            new java.util.EnumMap<>(Tool.class);
+    private final List<Button> colourButtons = new ArrayList<>();
+    private final List<Integer> colourValues = new ArrayList<>();
+    private Button widthButton;
+    private Button undoButton;
+    private Button redoButton;
+    private Button clearButton;
+    private Button saveButton;
+    private boolean saving;
+    private Shape pendingShape;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        AppLock.install(getApplication());
         projectId = getIntent().getStringExtra(EXTRA_PROJECT_ID);
         captureId = getIntent().getStringExtra(EXTRA_CAPTURE_ID);
-        setResult(RESULT_OK);
-        JSONObject project = ProjectStore.load(this, projectId);
-        capture = project == null ? null
+        setResult(RESULT_CANCELED);
+        JSONObject project = projectId == null ? null
+                : ProjectStore.load(this, projectId);
+        capture = project == null || captureId == null ? null
                 : ProjectStore.findCapture(project, captureId);
         if (capture == null) {
             toast("Capture not found.");
@@ -118,20 +131,22 @@ public class MarkupActivity extends Activity {
             final int c = palette[i];
             Button b = smallButton("●");
             b.setTextColor(c);
-            b.setContentDescription(names[i]);
+            b.setContentDescription(names[i] + " colour");
             b.setOnClickListener(v -> {
                 color = c;
                 updateStatus();
             });
+            colourButtons.add(b);
+            colourValues.add(c);
             colours.addView(b);
         }
-        Button width = smallButton("Width");
-        width.setOnClickListener(v -> {
+        widthButton = smallButton("Width");
+        widthButton.setOnClickListener(v -> {
             widthFraction = widthFraction < 0.005f ? 0.006f
                     : widthFraction < 0.01f ? 0.012f : 0.003f;
             updateStatus();
         });
-        colours.addView(width);
+        colours.addView(widthButton);
         root.addView(colours);
 
         drawView = new DrawView(this);
@@ -145,24 +160,24 @@ public class MarkupActivity extends Activity {
 
         LinearLayout actions = new LinearLayout(this);
         actions.setOrientation(LinearLayout.HORIZONTAL);
-        Button undo = smallButton("Undo");
-        undo.setOnClickListener(v -> {
+        undoButton = smallButton("Undo");
+        undoButton.setOnClickListener(v -> {
             if (!shapes.isEmpty()) {
                 redoStack.add(shapes.remove(shapes.size() - 1));
                 drawView.invalidate();
                 updateStatus();
             }
         });
-        Button redo = smallButton("Redo");
-        redo.setOnClickListener(v -> {
+        redoButton = smallButton("Redo");
+        redoButton.setOnClickListener(v -> {
             if (!redoStack.isEmpty()) {
                 shapes.add(redoStack.remove(redoStack.size() - 1));
                 drawView.invalidate();
                 updateStatus();
             }
         });
-        Button clear = smallButton("Clear");
-        clear.setOnClickListener(v -> {
+        clearButton = smallButton("Clear");
+        clearButton.setOnClickListener(v -> {
             if (shapes.isEmpty()) return;
             new AlertDialog.Builder(this)
                     .setTitle("Clear all markup?")
@@ -178,17 +193,21 @@ public class MarkupActivity extends Activity {
         });
         Button cancel = smallButton("Cancel");
         cancel.setOnClickListener(v -> {
+            if (saving) {
+                toast("Saving…");
+                return;
+            }
             deleteDraft(); // explicit discard; Back keeps the draft
             finish();
         });
-        Button save = smallButton("Save markup");
-        save.setTextColor(ACCENT);
-        save.setOnClickListener(v -> saveMarkup());
-        actions.addView(undo);
-        actions.addView(redo);
-        actions.addView(clear);
+        saveButton = smallButton("Save markup");
+        saveButton.setTextColor(ACCENT);
+        saveButton.setOnClickListener(v -> saveMarkup());
+        actions.addView(undoButton);
+        actions.addView(redoButton);
+        actions.addView(clearButton);
         actions.addView(cancel);
-        actions.addView(save);
+        actions.addView(saveButton);
         root.addView(actions);
 
         setContentView(root);
@@ -203,13 +222,62 @@ public class MarkupActivity extends Activity {
         }
     }
 
+    @Override
+    protected void onDestroy() {
+        if (base != null && !base.isRecycled()) base.recycle();
+        super.onDestroy();
+    }
+
     private Button toolButton(String label, Tool t) {
         Button b = smallButton(label);
+        toolButtons.put(t, b);
         b.setOnClickListener(v -> {
             tool = t;
             updateStatus();
         });
         return b;
+    }
+
+    /** Selected tool/colour and undo/redo availability are visible,
+     *  not just implied by the status line. */
+    private void refreshToolUi() {
+        for (java.util.Map.Entry<Tool, Button> e : toolButtons.entrySet()) {
+            boolean selected = e.getKey() == tool;
+            e.getValue().setBackgroundColor(selected ? ACCENT : CARD);
+            e.getValue().setTextColor(selected ? Color.BLACK : TEXT);
+        }
+        for (int i = 0; i < colourButtons.size(); i++) {
+            boolean selected = colourValues.get(i) == color;
+            colourButtons.get(i).setBackgroundColor(selected
+                    ? Color.rgb(0x3A, 0x42, 0x4E)
+                    : Color.rgb(0x2A, 0x30, 0x38));
+            colourButtons.get(i).setContentDescription(
+                    colourButtons.get(i).getContentDescription() == null
+                            ? "" : colourButtons.get(i)
+                                    .getContentDescription().toString()
+                                    .replace(", selected", "")
+                            + (selected ? ", selected" : ""));
+        }
+        if (widthButton != null) {
+            widthButton.setText(widthFraction < 0.005f ? "Width: thin"
+                    : widthFraction < 0.01f ? "Width: med" : "Width: thick");
+        }
+        if (undoButton != null) {
+            undoButton.setEnabled(!shapes.isEmpty() && !saving);
+            undoButton.setAlpha(undoButton.isEnabled() ? 1f : 0.45f);
+        }
+        if (redoButton != null) {
+            redoButton.setEnabled(!redoStack.isEmpty() && !saving);
+            redoButton.setAlpha(redoButton.isEnabled() ? 1f : 0.45f);
+        }
+        if (clearButton != null) {
+            clearButton.setEnabled(!shapes.isEmpty() && !saving);
+            clearButton.setAlpha(clearButton.isEnabled() ? 1f : 0.45f);
+        }
+        if (saveButton != null) {
+            saveButton.setEnabled(!saving);
+            saveButton.setText(saving ? "Saving…" : "Save markup");
+        }
     }
 
     private Button smallButton(String label) {
@@ -264,6 +332,8 @@ public class MarkupActivity extends Activity {
             }
             JSONObject root = new JSONObject();
             root.put("capture_id", captureId);
+            root.put("base_width", base.getWidth());
+            root.put("base_height", base.getHeight());
             root.put("shapes", array);
             ProjectStore.writeText(draftFile(), root.toString());
         } catch (Exception ignored) {
@@ -280,6 +350,12 @@ public class MarkupActivity extends Activity {
             }
             JSONArray array = root.optJSONArray("shapes");
             if (array == null || array.length() == 0) return false;
+            // Coordinates are bitmap pixels: rescale if the base
+            // image now decodes at a different size (file replaced).
+            int draftW = root.optInt("base_width", base.getWidth());
+            int draftH = root.optInt("base_height", base.getHeight());
+            float scaleX = draftW > 0 ? (float) base.getWidth() / draftW : 1f;
+            float scaleY = draftH > 0 ? (float) base.getHeight() / draftH : 1f;
             for (int i = 0; i < array.length(); i++) {
                 JSONObject o = array.optJSONObject(i);
                 if (o == null) continue;
@@ -296,8 +372,8 @@ public class MarkupActivity extends Activity {
                 if (points != null) {
                     for (int j = 0; j + 1 < points.length(); j += 2) {
                         shape.points.add(new PointF(
-                                (float) points.optDouble(j),
-                                (float) points.optDouble(j + 1)));
+                                (float) points.optDouble(j) * scaleX,
+                                (float) points.optDouble(j + 1) * scaleY));
                     }
                 }
                 shape.measurement = o.optJSONObject("measurement");
@@ -322,6 +398,7 @@ public class MarkupActivity extends Activity {
     }
 
     private void updateStatus() {
+        refreshToolUi();
         saveDraft();
         String widthName = widthFraction < 0.005f ? "thin"
                 : widthFraction < 0.01f ? "medium" : "thick";
@@ -385,11 +462,13 @@ public class MarkupActivity extends Activity {
                     try {
                         parsed = Double.parseDouble(value.getText().toString().trim());
                     } catch (Exception e) {
+                        pendingShape = null;
                         toast("Enter a numeric value; measurement discarded.");
                         drawView.invalidate();
                         return;
                     }
                     if (!(parsed > 0) || Double.isInfinite(parsed)) {
+                        pendingShape = null;
                         toast("Value must be positive; measurement discarded.");
                         drawView.invalidate();
                         return;
@@ -413,12 +492,16 @@ public class MarkupActivity extends Activity {
                         shape.measurement = m;
                     } catch (Exception ignored) {
                     }
+                    pendingShape = null;
                     shapes.add(shape);
                     redoStack.clear();
                     drawView.invalidate();
                     updateStatus();
                 })
-                .setNegativeButton("Discard", (d, w) -> drawView.invalidate())
+                .setNegativeButton("Discard", (d, w) -> {
+                    pendingShape = null;
+                    drawView.invalidate();
+                })
                 .setCancelable(false)
                 .show();
     }
@@ -443,23 +526,39 @@ public class MarkupActivity extends Activity {
     }
 
     private void saveMarkup() {
+        if (saving) return;
         if (shapes.isEmpty()) {
             toast("Draw something first, or Cancel.");
             return;
         }
+        saving = true;
+        refreshToolUi();
+        // Snapshot: drawing/undo during the write must not change
+        // what is rendered or recorded.
+        List<Shape> snapshot = new ArrayList<>(shapes);
         String markupName = PhotoFiles.markupName(capture.optString("file_name"));
         File out = new File(ProjectStore.projectDir(this, projectId), markupName);
         new Thread(() -> {
-            Bitmap rendered = base.copy(Bitmap.Config.ARGB_8888, true);
             boolean ok = false;
-            if (rendered != null) {
-                Canvas canvas = new Canvas(rendered);
-                for (Shape shape : shapes) drawShape(canvas, shape, 1f, 0f, 0f);
-                ok = PhotoFiles.writeJpeg(rendered, out, 92);
-                rendered.recycle();
+            try {
+                Bitmap rendered = base.copy(Bitmap.Config.ARGB_8888, true);
+                if (rendered != null) {
+                    Canvas canvas = new Canvas(rendered);
+                    for (Shape shape : snapshot) {
+                        drawShape(canvas, shape, 1f, 0f, 0f);
+                    }
+                    ok = PhotoFiles.writeJpeg(rendered, out, 92);
+                    rendered.recycle();
+                }
+            } catch (Throwable e) {
+                ok = false;
             }
             if (!ok) {
-                runOnUiThread(() -> toast("Could not write markup copy."));
+                runOnUiThread(() -> {
+                    saving = false;
+                    refreshToolUi();
+                    toast("Could not write markup copy — check storage.");
+                });
                 return;
             }
             try {
@@ -468,7 +567,7 @@ public class MarkupActivity extends Activity {
                 // Measurements drawn now replace the stored set, matching
                 // the replaced markup image.
                 JSONArray measurements = new JSONArray();
-                for (Shape shape : shapes) {
+                for (Shape shape : snapshot) {
                     if (shape.tool == Tool.MEASURE && shape.measurement != null) {
                         measurements.put(shape.measurement);
                     }
@@ -476,16 +575,25 @@ public class MarkupActivity extends Activity {
                 patch.put("measurements", measurements);
                 JSONObject updated = ProjectStore.updateCapture(
                         this, projectId, captureId, patch);
+                if (updated == null) {
+                    throw new IllegalStateException("capture not found");
+                }
                 ProjectStore.maybeAutoUpload(this, projectId, updated);
                 deleteDraft();
                 runOnUiThread(() -> {
+                    setResult(RESULT_OK);
                     toast("Markup saved as " + markupName
                             + " (original untouched).");
                     finish();
                 });
             } catch (Exception e) {
-                runOnUiThread(() -> toast("Markup written but metadata failed: "
-                        + e.getMessage()));
+                runOnUiThread(() -> {
+                    saving = false;
+                    refreshToolUi();
+                    toast("Markup written but metadata failed"
+                            + (e.getMessage() == null ? "."
+                                    : ": " + e.getMessage()));
+                });
             }
         }).start();
     }
@@ -572,6 +680,10 @@ public class MarkupActivity extends Activity {
         text.setTextSize(size);
         text.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
         float w = text.measureText(shape.text);
+        // Keep the label on the canvas instead of running off the
+        // edge when placed near the right/top border.
+        x = Math.max(0, Math.min(x, Math.max(0, canvas.getWidth() - w)));
+        y = Math.max(size, Math.min(y, canvas.getHeight()));
         Paint bg = new Paint();
         bg.setColor(Color.argb(190, 0, 0, 0));
         float pad = size * 0.3f;
@@ -624,13 +736,23 @@ public class MarkupActivity extends Activity {
             canvas.drawBitmap(base, 0, 0, paint);
             canvas.restore();
             for (Shape shape : shapes) drawShape(canvas, shape, scale, offsetX, offsetY);
+            if (pendingShape != null) {
+                drawShape(canvas, pendingShape, scale, offsetX, offsetY);
+            }
             if (current != null) drawShape(canvas, current, scale, offsetX, offsetY);
         }
 
         @Override
         public boolean onTouchEvent(MotionEvent event) {
+            if (saving) return true;
             PointF at = toBitmap(event.getX(), event.getY());
             switch (event.getActionMasked()) {
+                case MotionEvent.ACTION_POINTER_DOWN:
+                    // Second finger: abandon the stroke rather than
+                    // drawing a jump line.
+                    current = null;
+                    invalidate();
+                    return true;
                 case MotionEvent.ACTION_DOWN:
                     if (tool == Tool.TEXT) {
                         promptText(at);
@@ -654,8 +776,13 @@ public class MarkupActivity extends Activity {
                     }
                     invalidate();
                     return true;
-                case MotionEvent.ACTION_UP:
                 case MotionEvent.ACTION_CANCEL:
+                    // System cancelled the gesture: discard, don't
+                    // commit a shape (or open the measure prompt).
+                    current = null;
+                    invalidate();
+                    return true;
+                case MotionEvent.ACTION_UP:
                     if (current == null) return true;
                     Shape done = current;
                     current = null;
@@ -668,11 +795,11 @@ public class MarkupActivity extends Activity {
                         return true;
                     }
                     if (done.tool == Tool.MEASURE) {
-                        // Held out of `shapes` until a value is entered;
-                        // drawn meanwhile via a redraw after the prompt.
-                        shapes.add(done);
+                        // Held out of `shapes` until a value is
+                        // entered, but drawn meanwhile so the user
+                        // can see the line they are labelling.
+                        pendingShape = done;
                         invalidate();
-                        shapes.remove(done);
                         promptMeasurement(done);
                     } else {
                         shapes.add(done);

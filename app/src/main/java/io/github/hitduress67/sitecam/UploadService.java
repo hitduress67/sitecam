@@ -20,7 +20,10 @@ import android.os.IBinder;
  */
 public class UploadService extends Service {
     static final String EXTRA_FORCE = "force";
-    private boolean running;
+    private volatile boolean running;
+    private volatile boolean pendingForce;
+    private volatile boolean rerunRequested;
+    private volatile int latestStartId;
 
     /** Start the service; false when Android refuses (caller falls back). */
     static boolean start(Context context, boolean force) {
@@ -42,6 +45,7 @@ public class UploadService extends Service {
     public int onStartCommand(Intent intent, int flags, int startId) {
         boolean force = intent != null
                 && intent.getBooleanExtra(EXTRA_FORCE, false);
+        latestStartId = startId;
         int[] counts = UploadQueue.counts(this, null);
         String text = counts[0] + counts[3] > 0
                 ? (counts[0] + counts[3]) + " file(s) to upload"
@@ -62,19 +66,46 @@ public class UploadService extends Service {
             stopSelf(startId);
             return START_NOT_STICKY;
         }
-        if (!running) {
-            running = true;
-            new Thread(() -> {
-                try {
-                    UploadQueue.drainBlocking(this, force);
-                } finally {
-                    running = false;
-                    stopForeground(true);
-                    stopSelf();
-                }
-            }).start();
+        if (running) {
+            // A manual "upload now" (force) arriving mid-drain must
+            // not be dropped just because a Wi-Fi-only drain is
+            // already running: run once more with the new flag.
+            pendingForce = pendingForce || force;
+            rerunRequested = true;
+            return START_NOT_STICKY;
         }
+        running = true;
+        pendingForce = force;
+        new Thread(() -> {
+            try {
+                boolean runForce;
+                do {
+                    rerunRequested = false;
+                    runForce = pendingForce;
+                    pendingForce = false;
+                    UploadQueue.drainBlocking(this, runForce);
+                } while (rerunRequested);
+            } finally {
+                running = false;
+                stopForeground(STOP_FOREGROUND_REMOVE);
+                // Only stop for the newest start request; a start
+                // that arrived after this drain began keeps the
+                // service alive via rerunRequested above.
+                stopSelf(latestStartId);
+            }
+        }).start();
         return START_NOT_STICKY;
+    }
+
+    /**
+     * Android 15 dataSync foreground-service time limit. No
+     * @Override: Service.onTimeout arrived in API 35, and the
+     * annotation would break compilation against older SDKs; the
+     * framework still dispatches it on API 35+.
+     */
+    public void onTimeout(int startId) {
+        stopForeground(STOP_FOREGROUND_REMOVE);
+        stopSelf(startId);
     }
 
     @Override

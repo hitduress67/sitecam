@@ -49,6 +49,14 @@ final class AppLock {
     private static int startedActivities;
     private static long backgroundedAtElapsed = -1;
     private static boolean unlockedThisProcess;
+    private static boolean lockShowing;
+    private static boolean externalActivityExpected;
+    private static boolean externalReturnPending;
+    private static long externalLaunchedAtElapsed;
+
+    /** Wrong PINs allowed before the first lockout kicks in. */
+    private static final int FREE_ATTEMPTS = 5;
+    private static final long MAX_LOCKOUT_MS = 5 * 60_000L;
 
     private AppLock() {}
 
@@ -65,16 +73,83 @@ final class AppLock {
         return prefs(context).getBoolean("biometric", false);
     }
 
-    static void setBiometricEnabled(Context context, boolean enabled) {
-        prefs(context).edit().putBoolean("biometric", enabled).apply();
+    static boolean setBiometricEnabled(Context context, boolean enabled) {
+        return prefs(context).edit()
+                .putBoolean("biometric", enabled).commit();
     }
 
     static int timeoutMinutes(Context context) {
-        return prefs(context).getInt("timeout_minutes", 5);
+        int stored = prefs(context).getInt("timeout_minutes", 5);
+        for (int allowed : TIMEOUT_MINUTES) {
+            if (allowed == stored) return stored;
+        }
+        return 5;
     }
 
-    static void setTimeoutMinutes(Context context, int minutes) {
-        prefs(context).edit().putInt("timeout_minutes", minutes).apply();
+    /** False (and nothing stored) for a value not on the menu. */
+    static boolean setTimeoutMinutes(Context context, int minutes) {
+        boolean allowed = false;
+        for (int candidate : TIMEOUT_MINUTES) {
+            if (candidate == minutes) allowed = true;
+        }
+        if (!allowed) return false;
+        return prefs(context).edit()
+                .putInt("timeout_minutes", minutes).commit();
+    }
+
+    // ---------- attempt limiting ----------
+
+    /** Milliseconds until another PIN attempt is allowed (0 = now). */
+    static long lockoutRemainingMs(Context context) {
+        long until = prefs(context).getLong("locked_until_wall", 0);
+        return Math.max(0, until - System.currentTimeMillis());
+    }
+
+    static int failedAttempts(Context context) {
+        return prefs(context).getInt("failed_attempts", 0);
+    }
+
+    private static void recordFailure(Context context) {
+        int failures = failedAttempts(context) + 1;
+        long lockout = 0;
+        if (failures >= FREE_ATTEMPTS) {
+            // 30s, doubling per further failure, capped at 5 minutes.
+            int over = Math.min(failures - FREE_ATTEMPTS, 4);
+            lockout = Math.min(MAX_LOCKOUT_MS, 30_000L << over);
+        }
+        prefs(context).edit()
+                .putInt("failed_attempts", failures)
+                .putLong("locked_until_wall",
+                        lockout == 0 ? 0
+                                : System.currentTimeMillis() + lockout)
+                .commit();
+    }
+
+    private static void recordSuccess(Context context) {
+        prefs(context).edit()
+                .putInt("failed_attempts", 0)
+                .putLong("locked_until_wall", 0)
+                .commit();
+    }
+
+    /**
+     * True when a PIN is set but its stored hash can no longer be
+     * decrypted (AndroidKeyStore key invalidated, e.g. after a
+     * lock-screen change). The PIN can then never verify; the lock
+     * screen offers a reset instead of locking the user out forever.
+     */
+    static boolean hashUnreadable(Context context) {
+        if (!prefs(context).getBoolean("enabled", false)) return false;
+        String stored = prefs(context).getString("hash_enc", "");
+        return !stored.isEmpty() && decrypt(stored).isEmpty();
+    }
+
+    /** Clear a lock whose key is gone. Projects/data are untouched. */
+    static boolean resetAfterKeyLoss(Context context) {
+        if (!hashUnreadable(context)) return false;
+        disable(context);
+        recordSuccess(context);
+        return true;
     }
 
     /** Set or replace the PIN. False if the PIN is not 4-8 digits. */
@@ -89,31 +164,59 @@ final class AppLock {
         String hash = Native.hashPin(pin, saltHex);
         String encrypted = encrypt(hash);
         if (encrypted.isEmpty()) return false;
-        prefs(context).edit()
+        boolean saved = prefs(context).edit()
                 .putBoolean("enabled", true)
                 .putString("salt", saltHex)
                 .putString("hash_enc", encrypted)
-                .apply();
+                .commit();
+        if (!saved) return false;
+        recordSuccess(context);
         markUnlocked();
         return true;
     }
 
-    static boolean verify(Context context, String pin) {
+    /**
+     * Verify a PIN. Serialised so parallel taps/threads cannot race
+     * the attempt counter, and refused outright during a lockout.
+     * Every failure (lock screen and settings alike) counts.
+     */
+    static synchronized boolean verify(Context context, String pin) {
         if (!isEnabled(context) || pin == null) return false;
+        if (lockoutRemainingMs(context) > 0) return false;
         String salt = prefs(context).getString("salt", "");
         String hash = decrypt(prefs(context).getString("hash_enc", ""));
         if (salt.isEmpty() || hash.isEmpty()) return false;
-        return Native.verifyPin(pin, salt, hash);
+        boolean ok = Native.verifyPin(pin, salt, hash);
+        if (ok) recordSuccess(context);
+        else recordFailure(context);
+        return ok;
     }
 
-    static void disable(Context context) {
-        prefs(context).edit()
+    static boolean disable(Context context) {
+        boolean saved = prefs(context).edit()
                 .putBoolean("enabled", false)
                 .putBoolean("biometric", false)
                 .remove("salt")
                 .remove("hash_enc")
-                .apply();
-        unlockedThisProcess = true;
+                .commit();
+        if (saved) unlockedThisProcess = true;
+        return saved;
+    }
+
+    /**
+     * Call before launching an external activity (system camera,
+     * share chooser, file picker): returning from it must not
+     * re-lock over the capture/share flow it belongs to, however
+     * long the user spent there. The grace is spent on return;
+     * backgrounding the app normally afterwards locks as usual.
+     */
+    static void beginExternalActivity() {
+        externalActivityExpected = true;
+        externalLaunchedAtElapsed = SystemClock.elapsedRealtime();
+    }
+
+    static void setLockShowing(boolean showing) {
+        lockShowing = showing;
     }
 
     static void markUnlocked() {
@@ -145,10 +248,19 @@ final class AppLock {
                     public void onActivityStarted(Activity activity) {
                         startedActivities++;
                         if (activity instanceof LockActivity) return;
-                        if (shouldLock(activity)) {
+                        if (externalReturnPending) {
+                            externalReturnPending = false;
+                            externalActivityExpected = false;
+                            backgroundedAtElapsed = -1;
+                            return;
+                        }
+                        if (!lockShowing && shouldLock(activity)) {
                             unlockedThisProcess = false;
-                            activity.startActivity(new Intent(
-                                    activity, LockActivity.class));
+                            lockShowing = true;
+                            Intent lock = new Intent(
+                                    activity, LockActivity.class);
+                            lock.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
+                            activity.startActivity(lock);
                         }
                     }
 
@@ -157,8 +269,21 @@ final class AppLock {
                         startedActivities = Math.max(0, startedActivities - 1);
                         if (startedActivities == 0
                                 && !(activity instanceof LockActivity)) {
-                            backgroundedAtElapsed =
-                                    SystemClock.elapsedRealtime();
+                            // Grace only when the app actually
+                            // backgrounded for the external screen
+                            // just launched; a stale flag (chooser
+                            // that never stopped us) must not grant
+                            // a free pass on a later backgrounding.
+                            if (externalActivityExpected
+                                    && SystemClock.elapsedRealtime()
+                                            - externalLaunchedAtElapsed
+                                            < 10_000L) {
+                                externalReturnPending = true;
+                            } else {
+                                externalActivityExpected = false;
+                                backgroundedAtElapsed =
+                                        SystemClock.elapsedRealtime();
+                            }
                         }
                     }
 

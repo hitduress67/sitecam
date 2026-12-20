@@ -27,6 +27,7 @@ public class CrewActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        AppLock.install(getApplication());
         ScrollView scroll = new ScrollView(this);
         scroll.setBackgroundColor(Ui.BG);
         root = new LinearLayout(this);
@@ -73,9 +74,19 @@ public class CrewActivity extends Activity {
             row.addView(label);
             root.addView(row);
             if (!isCurrent) {
-                root.addView(Ui.button(this,
-                        "Act as " + member.optString("name"),
-                        v -> setCurrent(member.optString("id"))));
+                // Switching profiles must not escalate privilege:
+                // a client viewer handed this phone cannot become
+                // crew/admin by tapping "Act as". Switching to an
+                // equal/lower role is fine (shared crew phone).
+                boolean mayAct = CrewStore.roleRank(
+                        member.optString("role"))
+                        <= CrewStore.roleRank(
+                                CrewStore.currentRole(this));
+                if (mayAct) {
+                    root.addView(Ui.button(this,
+                            "Act as " + member.optString("name"),
+                            v -> setCurrent(member.optString("id"))));
+                }
             }
             if (admin) {
                 root.addView(Ui.button(this,
@@ -89,7 +100,7 @@ public class CrewActivity extends Activity {
         } else {
             root.addView(Ui.text(this,
                     "Only an admin profile can add or edit crew. "
-                            + "Switch to an admin above if that is you.",
+                            + "Profiles cannot switch to a higher role than the current one.",
                     14, Ui.MUTED));
         }
         root.addView(Ui.button(this, "← Back", v -> finish()));
@@ -97,10 +108,26 @@ public class CrewActivity extends Activity {
 
     private void setCurrent(String id) {
         JSONObject store = CrewStore.load(this);
+        JSONObject target = CrewStore.find(
+                store.optJSONArray("members"), id);
+        if (target == null || CrewStore.roleRank(
+                target.optString("role"))
+                > CrewStore.roleRank(CrewStore.currentRole(this))) {
+            Toast.makeText(this,
+                    "Profiles cannot switch to a higher role.",
+                    Toast.LENGTH_LONG).show();
+            show();
+            return;
+        }
         try {
             store.put("current_id", id);
-            CrewStore.save(this, store);
+            if (!CrewStore.save(this, store)) {
+                Toast.makeText(this, "Could not save the switch.",
+                        Toast.LENGTH_LONG).show();
+                return;
+            }
         } catch (Exception ignored) {
+            return;
         }
         Toast.makeText(this, "You are now "
                 + CrewStore.describeCurrent(this), Toast.LENGTH_LONG).show();
@@ -179,6 +206,12 @@ public class CrewActivity extends Activity {
 
     private void saveMember(JSONObject existing, String name, String role,
                             String colour) {
+        if (!CrewStore.isAdmin(this)) {
+            Toast.makeText(this, "Only an admin can edit crew.",
+                    Toast.LENGTH_LONG).show();
+            show();
+            return;
+        }
         JSONObject store = CrewStore.load(this);
         JSONArray members = store.optJSONArray("members");
         if (members == null) members = new JSONArray();
@@ -204,7 +237,11 @@ public class CrewActivity extends Activity {
                 stored.put("role", role);
                 stored.put("colour", colour);
             }
-            CrewStore.save(this, store);
+            if (!CrewStore.save(this, store)) {
+                Toast.makeText(this, "Could not save crew profile.",
+                        Toast.LENGTH_LONG).show();
+                return;
+            }
         } catch (Exception e) {
             Toast.makeText(this, "Could not save: " + e.getMessage(),
                     Toast.LENGTH_LONG).show();
@@ -231,6 +268,13 @@ public class CrewActivity extends Activity {
                 .setMessage("Their past captures and comments keep "
                         + "their name; only the profile goes.")
                 .setPositiveButton("Delete", (d, w) -> {
+                    if (!CrewStore.isAdmin(this)) {
+                        Toast.makeText(this,
+                                "Only an admin can delete crew.",
+                                Toast.LENGTH_LONG).show();
+                        show();
+                        return;
+                    }
                     JSONObject store = CrewStore.load(this);
                     JSONArray members = store.optJSONArray("members");
                     if (members == null) return;
@@ -261,7 +305,12 @@ public class CrewActivity extends Activity {
                         } catch (Exception ignored) {
                         }
                     }
-                    CrewStore.save(this, store);
+                    if (!CrewStore.save(this, store)) {
+                        Toast.makeText(this,
+                                "Could not delete that profile.",
+                                Toast.LENGTH_LONG).show();
+                        return;
+                    }
                     CrewStore.tombstone(this, member.optString("id"));
                     show();
                 })

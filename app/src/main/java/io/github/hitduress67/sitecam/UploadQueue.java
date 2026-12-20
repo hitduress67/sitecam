@@ -35,7 +35,10 @@ final class UploadQueue {
 
     private static final Object LOCK = new Object();
     private static boolean workerRunning;
-    private static Runnable changeListener;
+    private static volatile Runnable changeListener;
+    private static final android.os.Handler RETRY_HANDLER =
+            new android.os.Handler(android.os.Looper.getMainLooper());
+    private static Runnable scheduledRetry;
 
     private UploadQueue() {}
 
@@ -54,10 +57,16 @@ final class UploadQueue {
             if (!f.exists()) return new JSONArray();
             JSONArray entries = ProjectStore.readJsonArray(f);
             if (entries == null) return new JSONArray();
+            // Reset a dead process's "uploading" entries — but
+            // never while this process's worker is mid-upload, or
+            // every UI poll would flip the live entry back to
+            // pending and it could be sent twice / marked done
+            // over a newer version.
             boolean reset = false;
             for (int i = 0; i < entries.length(); i++) {
                 JSONObject e = entries.optJSONObject(i);
-                if (e != null && UPLOADING.equals(e.optString("state"))) {
+                if (e != null && !workerRunning
+                        && UPLOADING.equals(e.optString("state"))) {
                     e.put("state", PENDING);
                     reset = true;
                 }
@@ -72,8 +81,8 @@ final class UploadQueue {
     private static void save(Context context, JSONArray entries) {
         try {
             ProjectStore.writeText(queueFile(context), entries.toString(2));
-        } catch (Exception ignored) {
-            // Queue will be rebuilt from captures on manual upload.
+        } catch (Exception e) {
+            android.util.Log.e("SiteCam", "upload queue save failed", e);
         }
     }
 
@@ -84,31 +93,50 @@ final class UploadQueue {
      * uploaded are reset to pending so the new version reaches the
      * server; the immutable original/stamped copy are not re-sent.
      */
-    static void enqueueCapture(Context context, String projectId, JSONObject capture) {
+    static void enqueueCapture(Context context, String projectId,
+                               JSONObject capture) {
+        if (capture == null || projectId == null) return;
         synchronized (LOCK) {
             JSONArray entries = load(context);
             List<String> files = new ArrayList<>();
-            files.add(capture.optString("file_name"));
+            if (!capture.optString("file_name").trim().isEmpty()) {
+                files.add(capture.optString("file_name"));
+            }
             for (String key : new String[]{"stamped_file", "markup_file",
                     "scan_file", "voice_file"}) {
                 String name = capture.optString(key);
                 if (!name.trim().isEmpty()) files.add(name);
             }
-            files.add(capture.optString("file_name") + ".json");
+            if (!capture.optString("file_name").trim().isEmpty()) {
+                files.add(capture.optString("file_name") + ".json");
+            }
+            java.util.Set<String> seen = new java.util.HashSet<>();
             for (String fileName : files) {
+                if (!seen.add(fileName)) continue;
                 JSONObject existing = find(entries, projectId, fileName);
                 if (existing != null) {
                     boolean mutable = fileName.endsWith(".json")
                             || fileName.contains("_markup.")
                             || fileName.contains("_scan.")
                             || fileName.contains("_voice.");
-                    if (mutable && DONE.equals(existing.optString("state"))) {
-                        try {
+                    try {
+                        if (mutable && DONE.equals(
+                                existing.optString("state"))) {
                             existing.put("state", PENDING);
                             existing.put("attempts", 0);
                             existing.put("next_retry_at", 0);
-                        } catch (Exception ignored) {
+                        } else if (mutable && UPLOADING.equals(
+                                existing.optString("state"))) {
+                            // New version arrived mid-upload: the
+                            // in-flight copy is already stale, so
+                            // queue another pass instead of letting
+                            // completion mark it done.
+                            existing.put("requeue", true);
+                        } else if (mutable && FAILED.equals(
+                                existing.optString("state"))) {
+                            existing.put("next_retry_at", 0);
                         }
+                    } catch (Exception ignored) {
                     }
                     continue;
                 }
@@ -137,13 +165,23 @@ final class UploadQueue {
      * upload to the user's server. Re-queueing resets a done entry to
      * pending so regenerated documents are sent again.
      */
-    static void enqueueFile(Context context, String projectId, String fileName) {
+    static void enqueueFile(Context context, String projectId,
+                            String fileName) {
+        if (projectId == null || fileName == null
+                || fileName.trim().isEmpty()
+                || fileName.contains("/") || fileName.contains("\\")) {
+            return;
+        }
         synchronized (LOCK) {
             JSONArray entries = load(context);
             JSONObject existing = find(entries, projectId, fileName);
             try {
                 if (existing != null) {
-                    existing.put("state", PENDING);
+                    if (UPLOADING.equals(existing.optString("state"))) {
+                        existing.put("requeue", true);
+                    } else {
+                        existing.put("state", PENDING);
+                    }
                     existing.put("attempts", 0);
                     existing.put("next_retry_at", 0);
                     existing.put("taken_at", System.currentTimeMillis() / 1000);
@@ -167,7 +205,9 @@ final class UploadQueue {
         notifyChanged();
     }
 
-    private static JSONObject find(JSONArray entries, String projectId, String fileName) {
+    private static JSONObject find(JSONArray entries, String projectId,
+                                   String fileName) {
+        if (projectId == null || fileName == null) return null;
         for (int i = 0; i < entries.length(); i++) {
             JSONObject e = entries.optJSONObject(i);
             if (e != null && projectId.equals(e.optString("project_id"))
@@ -189,6 +229,7 @@ final class UploadQueue {
             JSONObject e = entries.optJSONObject(i);
             if (e == null) continue;
             String captureId = e.optString("capture_id");
+            if (captureId.isEmpty()) continue;
             String state = e.optString("state");
             String current = out.get(captureId);
             out.put(captureId, worse(current, state));
@@ -255,6 +296,32 @@ final class UploadQueue {
         }
     }
 
+    /**
+     * True only when this exact file version is confirmed uploaded
+     * to the currently configured server. A bare "done" from an
+     * older version of the file, or from a previous server, must
+     * not let share links point at a stale/missing copy or let
+     * storage cleanup delete the only local original.
+     */
+    static boolean isDoneCurrent(Context context, String projectId,
+                                 String fileName, File file) {
+        synchronized (LOCK) {
+            JSONObject e = find(load(context), projectId, fileName);
+            if (e == null || !DONE.equals(e.optString("state"))) {
+                return false;
+            }
+            ServerSettings settings = ServerSettings.load(context);
+            if (!settings.fingerprint().equals(
+                    e.optString("server_fingerprint"))) {
+                return false;
+            }
+            return file != null && file.isFile()
+                    && e.optLong("uploaded_size", -1) == file.length()
+                    && e.optLong("uploaded_mtime", -1)
+                            == file.lastModified();
+        }
+    }
+
     /** True when any entry is waiting or failed (service worth running). */
     static boolean hasOutstanding(Context context) {
         synchronized (LOCK) {
@@ -277,10 +344,67 @@ final class UploadQueue {
             Network network = cm.getActiveNetwork();
             if (network == null) return false;
             NetworkCapabilities caps = cm.getNetworkCapabilities(network);
-            return caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI);
+            // Wi-Fi or wired ethernet both satisfy "Wi-Fi only"
+            // (the point is avoiding metered mobile data).
+            return caps != null
+                    && caps.hasCapability(
+                            NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    && (caps.hasTransport(
+                                NetworkCapabilities.TRANSPORT_WIFI)
+                            || caps.hasTransport(
+                                NetworkCapabilities.TRANSPORT_ETHERNET));
         } catch (Exception e) {
             return false;
         }
+    }
+
+    private static boolean hasDue(Context context) {
+        synchronized (LOCK) {
+            JSONArray entries = load(context);
+            long now = System.currentTimeMillis();
+            for (int i = 0; i < entries.length(); i++) {
+                JSONObject e = entries.optJSONObject(i);
+                if (e == null) continue;
+                String state = e.optString("state");
+                if ((PENDING.equals(state) || FAILED.equals(state))
+                        && e.optLong("next_retry_at") <= now) {
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+
+    /**
+     * In-process retry timer for backoff/Wi-Fi waits. The queue is
+     * persistent, so process death only delays the retry to the
+     * next app start / capture / manual upload; while the process
+     * lives, failed entries retry when due without user action.
+     */
+    private static void scheduleRetry(Context context, boolean force) {
+        Context app = context.getApplicationContext();
+        long delayMs;
+        synchronized (LOCK) {
+            JSONArray entries = load(app);
+            long now = System.currentTimeMillis();
+            long earliest = Long.MAX_VALUE;
+            for (int i = 0; i < entries.length(); i++) {
+                JSONObject e = entries.optJSONObject(i);
+                if (e == null || DONE.equals(e.optString("state"))) {
+                    continue;
+                }
+                earliest = Math.min(earliest,
+                        e.optLong("next_retry_at"));
+            }
+            if (earliest == Long.MAX_VALUE) return;
+            delayMs = Math.max(5_000L,
+                    Math.min(earliest - now, 30L * 60 * 1000));
+            if (scheduledRetry != null) {
+                RETRY_HANDLER.removeCallbacks(scheduledRetry);
+            }
+            scheduledRetry = () -> process(app, force);
+        }
+        RETRY_HANDLER.postDelayed(scheduledRetry, delayMs);
     }
 
     /**
@@ -294,8 +418,18 @@ final class UploadQueue {
     static void process(Context context, boolean force) {
         Context app = context.getApplicationContext();
         ServerSettings settings = ServerSettings.load(app);
-        if (!settings.isConfigured() || !hasOutstanding(app)
-                || (!force && settings.wifiOnly && !onWifi(app))) {
+        if (!settings.isConfigured() || !hasOutstanding(app)) {
+            return;
+        }
+        if (!force && settings.wifiOnly && !onWifi(app)) {
+            scheduleRetry(app, force);
+            return;
+        }
+        if (!hasDue(app)) {
+            // Everything is in backoff: wake up when the first
+            // entry is due instead of starting the service now
+            // and then never retrying.
+            scheduleRetry(app, force);
             return;
         }
         if (UploadService.start(app, force)) return;
@@ -319,6 +453,8 @@ final class UploadQueue {
         int[] result = new int[]{0, 0};
         try {
             result = drain(app, force);
+        } catch (Exception e) {
+            android.util.Log.e("SiteCam", "upload drain failed", e);
         } finally {
             synchronized (LOCK) {
                 workerRunning = false;
@@ -328,16 +464,20 @@ final class UploadQueue {
         if (result[0] > 0 || result[1] > 0) {
             Notifications.uploadComplete(app, result[0], result[1]);
         }
+        if (hasOutstanding(app)) scheduleRetry(app, force);
         return result;
     }
 
     private static int[] drain(Context context, boolean force) {
         int[] result = new int[]{0, 0};
         java.util.Map<String, Integer> doneByProject = new HashMap<>();
-        ServerSettings settings = ServerSettings.load(context);
-        if (!settings.isConfigured()) return result;
-        if (!force && settings.wifiOnly && !onWifi(context)) return result;
         while (true) {
+            // Reload per file: a server/credential change mid-drain
+            // must apply to the remaining files, not keep sending
+            // them to the old server with the old secret.
+            ServerSettings settings = ServerSettings.load(context);
+            if (!settings.isConfigured()) break;
+            if (!force && settings.wifiOnly && !onWifi(context)) break;
             JSONObject next = null;
             synchronized (LOCK) {
                 JSONArray entries = load(context);
@@ -372,8 +512,6 @@ final class UploadQueue {
                 result[1]++;
             }
             notifyChanged();
-            // Re-check Wi-Fi between files for long queues.
-            if (!force && settings.wifiOnly && !onWifi(context)) break;
         }
         for (java.util.Map.Entry<String, Integer> e
                 : doneByProject.entrySet()) {
@@ -384,40 +522,89 @@ final class UploadQueue {
         return result;
     }
 
-    private static boolean uploadOne(Context context, ServerSettings settings,
-                                  JSONObject entry) {
+    private static boolean uploadOne(Context context,
+                                     ServerSettings settings,
+                                     JSONObject entry) {
         String projectId = entry.optString("project_id");
         String fileName = entry.optString("file_name");
         String error = null;
+        long retryAfterMs = 0;
+        boolean missing = false;
+        File file = ProjectStore.childFile(
+                ProjectStore.projectDir(context, projectId), fileName);
+        long sizeBefore = file.isFile() ? file.length() : -1;
+        long mtimeBefore = file.isFile() ? file.lastModified() : -1;
         try {
             JSONObject project = ProjectStore.load(context, projectId);
             String projectName = project == null ? projectId
                     : project.optString("name", projectId);
-            File file = new File(ProjectStore.projectDir(context, projectId), fileName);
-            if (!file.exists()) {
+            if (!file.isFile()) {
+                missing = true;
                 error = "file missing on phone";
             } else {
                 Uploader.upload(settings, projectName,
                         entry.optLong("taken_at"), file);
             }
+        } catch (Uploader.HttpException e) {
+            error = Uploader.friendly(e);
+            retryAfterMs = e.retryAfterMs;
         } catch (Exception e) {
             error = Uploader.friendly(e);
         }
+        boolean changedDuring = error == null && file.isFile()
+                && (file.length() != sizeBefore
+                        || file.lastModified() != mtimeBefore);
         synchronized (LOCK) {
             JSONArray entries = load(context);
             JSONObject stored = find(entries, projectId, fileName);
             if (stored == null) return error == null;
             try {
-                if (error == null) {
-                    stored.put("state", DONE);
+                if (missing) {
+                    // The local file is gone (capture deleted):
+                    // keeping the entry would fail forever and
+                    // block "outstanding" state. Prune it.
+                    JSONArray kept = new JSONArray();
+                    for (int i = 0; i < entries.length(); i++) {
+                        JSONObject e = entries.optJSONObject(i);
+                        if (e != null && e != stored) kept.put(e);
+                    }
+                    save(context, kept);
+                    return false;
+                }
+                if (error == null
+                        && (changedDuring
+                                || stored.optBoolean("requeue"))) {
+                    stored.put("state", PENDING);
+                    stored.put("requeue", false);
+                    stored.put("attempts", 0);
+                    stored.put("next_retry_at", 0);
                     stored.put("last_error", "");
+                } else if (error == null) {
+                    stored.put("state", DONE);
+                    stored.put("requeue", false);
+                    stored.put("last_error", "");
+                    stored.put("server_fingerprint",
+                            settings.fingerprint());
+                    stored.put("uploaded_size", sizeBefore);
+                    stored.put("uploaded_mtime", mtimeBefore);
+                    stored.put("uploaded_at",
+                            System.currentTimeMillis() / 1000);
                 } else {
                     int attempts = stored.optInt("attempts") + 1;
+                    // 30s, 60s, 120s ... capped at 30 minutes, with
+                    // jitter so many queued files do not all retry
+                    // in the same second; honour Retry-After.
                     long backoffMs = Math.min(30 * 60 * 1000L,
-                            30_000L << Math.min(attempts, 6));
+                            30_000L << Math.min(attempts - 1, 6));
+                    backoffMs += (long) (Math.random() * 10_000L);
+                    if (retryAfterMs > backoffMs) {
+                        backoffMs = Math.min(retryAfterMs,
+                                24L * 60 * 60 * 1000);
+                    }
                     stored.put("state", FAILED);
                     stored.put("attempts", attempts);
-                    stored.put("next_retry_at", System.currentTimeMillis() + backoffMs);
+                    stored.put("next_retry_at",
+                            System.currentTimeMillis() + backoffMs);
                     stored.put("last_error", error);
                 }
             } catch (Exception ignored) {
@@ -429,6 +616,12 @@ final class UploadQueue {
 
     private static void notifyChanged() {
         Runnable listener = changeListener;
-        if (listener != null) listener.run();
+        if (listener != null) {
+            try {
+                listener.run();
+            } catch (Exception ignored) {
+                // A UI listener must never break the queue.
+            }
+        }
     }
 }

@@ -31,16 +31,37 @@ final class BrandingSettings {
         BrandingSettings b = new BrandingSettings();
         SharedPreferences prefs = context.getSharedPreferences(
                 "branding", Context.MODE_PRIVATE);
-        b.companyName = prefs.getString("company_name", "");
-        b.headerColour = prefs.getString("header_colour", "#E08A3C");
+        try {
+            b.companyName = prefs.getString("company_name", "");
+        } catch (ClassCastException e) {
+            b.companyName = "";
+        }
+        try {
+            b.headerColour = prefs.getString("header_colour",
+                    "#E08A3C");
+        } catch (ClassCastException e) {
+            b.headerColour = "#E08A3C";
+        }
+        if (b.companyName == null) b.companyName = "";
+        if (validColour(b.headerColour) == null) {
+            b.headerColour = "#E08A3C";
+        }
         return b;
     }
 
-    void save(Context context) {
-        context.getSharedPreferences("branding", Context.MODE_PRIVATE).edit()
+    boolean save(Context context) {
+        companyName = companyName == null ? ""
+                : companyName.trim();
+        if (companyName.length() > 200) {
+            companyName = companyName.substring(0, 200);
+        }
+        String valid = validColour(headerColour);
+        headerColour = valid == null ? "#E08A3C" : valid;
+        return context.getSharedPreferences("branding",
+                Context.MODE_PRIVATE).edit()
                 .putString("company_name", companyName)
                 .putString("header_colour", headerColour)
-                .apply();
+                .commit();
     }
 
     static File logoFile(Context context) {
@@ -103,10 +124,59 @@ final class BrandingSettings {
             Bitmap bitmap = BitmapFactory.decodeByteArray(
                     bytes, 0, bytes.length, opts);
             if (bitmap == null) return false;
-            try (FileOutputStream out = new FileOutputStream(logoFile(context))) {
-                boolean ok = bitmap.compress(Bitmap.CompressFormat.PNG, 100, out);
+            // EXIF orientation: a rotated logo must not be stored
+            // sideways.
+            try {
+                android.media.ExifInterface exif =
+                        new android.media.ExifInterface(
+                                new java.io.ByteArrayInputStream(bytes));
+                int orientation = exif.getAttributeInt(
+                        android.media.ExifInterface.TAG_ORIENTATION,
+                        android.media.ExifInterface.ORIENTATION_NORMAL);
+                int degrees = orientation
+                        == android.media.ExifInterface.ORIENTATION_ROTATE_90
+                        ? 90 : orientation
+                        == android.media.ExifInterface.ORIENTATION_ROTATE_180
+                        ? 180 : orientation
+                        == android.media.ExifInterface.ORIENTATION_ROTATE_270
+                        ? 270 : 0;
+                if (degrees != 0) {
+                    android.graphics.Matrix matrix =
+                            new android.graphics.Matrix();
+                    matrix.postRotate(degrees);
+                    Bitmap rotated = Bitmap.createBitmap(bitmap, 0, 0,
+                            bitmap.getWidth(), bitmap.getHeight(),
+                            matrix, true);
+                    if (rotated != bitmap) {
+                        bitmap.recycle();
+                        bitmap = rotated;
+                    }
+                }
+            } catch (Exception ignored) {
+            }
+            // Write to a temp file and rename: a failed compress
+            // must not destroy the existing logo.
+            File target = logoFile(context);
+            File temp = new File(target.getParentFile(),
+                    "company_logo.png.tmp-" + System.nanoTime());
+            try {
+                boolean ok;
+                try (FileOutputStream out = new FileOutputStream(temp)) {
+                    ok = bitmap.compress(Bitmap.CompressFormat.PNG,
+                            100, out);
+                    out.flush();
+                }
+                if (!ok || temp.length() == 0) {
+                    temp.delete();
+                    return false;
+                }
+                ProjectStore.moveReplacing(temp, target);
+                return hasLogo(context);
+            } catch (Exception e) {
+                temp.delete();
+                return false;
+            } finally {
                 bitmap.recycle();
-                return ok && hasLogo(context);
             }
         } catch (Exception e) {
             return false;
@@ -131,7 +201,8 @@ final class BrandingSettings {
                 Bitmap bitmap = PhotoFiles.decodeDownsampled(logoFile(context), 512);
                 if (bitmap != null) {
                     ByteArrayOutputStream out = new ByteArrayOutputStream();
-                    if (bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)) {
+                    if (bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
+                            && out.size() <= 2 * 1024 * 1024) {
                         json.put("logo_data_uri", "data:image/png;base64,"
                                 + Base64.encodeToString(
                                         out.toByteArray(), Base64.NO_WRAP));

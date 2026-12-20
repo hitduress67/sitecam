@@ -43,11 +43,97 @@ final class ServerSettings {
     /** Two-way sync a project when it is opened (0.5.0). */
     boolean autoSync;
 
+    /** True when the stored secret could not be decrypted (e.g.
+     *  the KeyStore key was invalidated). Saving must then not
+     *  silently overwrite the ciphertext with an empty secret. */
+    boolean secretUnreadable;
+    private String storedSecretEnc = "";
+
     boolean isConfigured() {
         if (endpoint.isEmpty() || secret.isEmpty()) return false;
-        if (TYPE_S3.equals(type)) return !username.isEmpty() && !bucket.isEmpty();
-        if (TYPE_WEBDAV.equals(type)) return !username.isEmpty();
-        return true; // https: endpoint + token is enough
+        if (!endpoint.startsWith("https://")
+                && !endpoint.startsWith("http://")) {
+            return false;
+        }
+        if (TYPE_S3.equals(type)) {
+            return !username.isEmpty() && !bucket.isEmpty()
+                    && bucket.matches("[A-Za-z0-9][A-Za-z0-9._-]*");
+        }
+        if (TYPE_WEBDAV.equals(type)) {
+            // A colon in a Basic-auth username cannot be encoded.
+            return !username.isEmpty() && !username.contains(":");
+        }
+        if (TYPE_HTTPS.equals(type)) return true;
+        return false;
+    }
+
+    /** Plain-http endpoints send credentials/data unencrypted;
+     *  the UI should warn (LAN servers are the legitimate case). */
+    boolean usesPlainHttp() {
+        return endpoint.startsWith("http://");
+    }
+
+    /** Stable identity of the configured server, for queue/sync
+     *  state that must not carry over to a different server. The
+     *  secret is never part of it. */
+    String fingerprint() {
+        String material = type + "|" + endpoint + "|" + bucket
+                + "|" + username + "|" + region;
+        try {
+            java.security.MessageDigest digest =
+                    java.security.MessageDigest.getInstance("SHA-256");
+            byte[] hash = digest.digest(
+                    material.getBytes(StandardCharsets.UTF_8));
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < 12; i++) {
+                sb.append(String.format(java.util.Locale.US, "%02x",
+                        hash[i] & 0xFF));
+            }
+            return sb.toString();
+        } catch (Exception e) {
+            return String.valueOf(material.hashCode());
+        }
+    }
+
+    static String normaliseType(String type) {
+        if (TYPE_S3.equals(type) || TYPE_HTTPS.equals(type)) return type;
+        return TYPE_WEBDAV;
+    }
+
+    /**
+     * Clean an endpoint as typed: trim, drop trailing slashes,
+     * strip any userinfo/query/fragment (credentials must never
+     * ride in the URL, where they would leak into logs, share
+     * links and error messages), and assume https when no scheme
+     * was typed.
+     */
+    static String normaliseEndpoint(String raw) {
+        String endpoint = raw == null ? "" : raw.trim();
+        if (endpoint.isEmpty()) return "";
+        int schemeAt = endpoint.indexOf("://");
+        if (schemeAt < 0) {
+            endpoint = "https://" + endpoint;
+            schemeAt = 5;
+        }
+        String scheme = endpoint.substring(0, schemeAt)
+                .toLowerCase(java.util.Locale.US);
+        String rest = endpoint.substring(schemeAt + 3);
+        int cut = rest.length();
+        for (char c : new char[]{'?', '#'}) {
+            int at = rest.indexOf(c);
+            if (at >= 0) cut = Math.min(cut, at);
+        }
+        rest = rest.substring(0, cut);
+        int slash = rest.indexOf('/');
+        String authority = slash >= 0 ? rest.substring(0, slash) : rest;
+        String path = slash >= 0 ? rest.substring(slash) : "";
+        int atSign = authority.lastIndexOf('@');
+        if (atSign >= 0) authority = authority.substring(atSign + 1);
+        while (path.endsWith("/")) {
+            path = path.substring(0, path.length() - 1);
+        }
+        if (authority.isEmpty()) return "";
+        return scheme + "://" + authority + path;
     }
 
     String describe() {
@@ -63,27 +149,46 @@ final class ServerSettings {
     static ServerSettings load(Context context) {
         SharedPreferences prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
         ServerSettings s = new ServerSettings();
-        s.type = prefs.getString("type", TYPE_WEBDAV);
-        s.endpoint = prefs.getString("endpoint", "");
-        s.username = prefs.getString("username", "");
-        s.bucket = prefs.getString("bucket", "");
-        s.region = prefs.getString("region", "us-east-1");
+        s.type = normaliseType(prefs.getString("type", TYPE_WEBDAV));
+        s.endpoint = normaliseEndpoint(prefs.getString("endpoint", ""));
+        s.username = prefs.getString("username", "").trim();
+        s.bucket = prefs.getString("bucket", "").trim();
+        String region = prefs.getString("region", "us-east-1").trim();
+        s.region = region.isEmpty() ? "us-east-1" : region;
         s.autoUpload = prefs.getBoolean("auto_upload", false);
         s.wifiOnly = prefs.getBoolean("wifi_only", true);
         s.autoSync = prefs.getBoolean("auto_sync", false);
-        s.secret = decrypt(prefs.getString("secret_enc", ""));
+        s.storedSecretEnc = prefs.getString("secret_enc", "");
+        s.secret = decrypt(s.storedSecretEnc);
+        s.secretUnreadable = !s.storedSecretEnc.isEmpty()
+                && s.secret.isEmpty();
         return s;
     }
 
-    void save(Context context) {
-        endpoint = endpoint.trim();
-        while (endpoint.endsWith("/")) {
-            endpoint = endpoint.substring(0, endpoint.length() - 1);
+    /**
+     * Persist. Returns false when the secret could not be
+     * encrypted or the preferences write failed — in that case the
+     * previously stored secret is left untouched instead of being
+     * silently wiped. Callers that ignore the result still get the
+     * safe behaviour.
+     */
+    boolean save(Context context) {
+        type = normaliseType(type);
+        endpoint = normaliseEndpoint(endpoint);
+        username = username == null ? "" : username.trim();
+        bucket = bucket == null ? "" : bucket.trim();
+        region = region == null || region.trim().isEmpty()
+                ? "us-east-1" : region.trim();
+        String secretEnc;
+        if (secret == null || secret.isEmpty()) {
+            // Empty field after a decrypt failure means "unchanged",
+            // not "clear it": keep the stored ciphertext.
+            secretEnc = secretUnreadable ? storedSecretEnc : "";
+        } else {
+            secretEnc = encrypt(secret);
+            if (secretEnc.isEmpty()) return false;
         }
-        username = username.trim();
-        bucket = bucket.trim();
-        region = region.trim().isEmpty() ? "us-east-1" : region.trim();
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+        boolean ok = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
                 .putString("type", type)
                 .putString("endpoint", endpoint)
                 .putString("username", username)
@@ -92,17 +197,26 @@ final class ServerSettings {
                 .putBoolean("auto_upload", autoUpload)
                 .putBoolean("wifi_only", wifiOnly)
                 .putBoolean("auto_sync", autoSync)
-                .putString("secret_enc", encrypt(secret))
-                .apply();
+                .putString("secret_enc", secretEnc)
+                .commit();
+        if (ok) {
+            storedSecretEnc = secretEnc;
+            secretUnreadable = false;
+        }
+        return ok;
     }
 
     // ---------- AndroidKeyStore AES-GCM ----------
 
-    private static SecretKey key() throws Exception {
+    private static synchronized SecretKey key() throws Exception {
         KeyStore store = KeyStore.getInstance("AndroidKeyStore");
         store.load(null);
         if (store.containsAlias(KEY_ALIAS)) {
-            return ((KeyStore.SecretKeyEntry) store.getEntry(KEY_ALIAS, null)).getSecretKey();
+            KeyStore.Entry entry = store.getEntry(KEY_ALIAS, null);
+            if (entry instanceof KeyStore.SecretKeyEntry) {
+                return ((KeyStore.SecretKeyEntry) entry).getSecretKey();
+            }
+            store.deleteEntry(KEY_ALIAS);
         }
         KeyGenerator generator = KeyGenerator.getInstance(
                 KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore");
@@ -134,7 +248,9 @@ final class ServerSettings {
         if (stored == null || stored.isEmpty()) return "";
         try {
             String[] parts = stored.split(":", 2);
+            if (parts.length != 2) return "";
             byte[] iv = Base64.decode(parts[0], Base64.NO_WRAP);
+            if (iv.length < 12 || iv.length > 16) return "";
             byte[] cipherText = Base64.decode(parts[1], Base64.NO_WRAP);
             Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
             cipher.init(Cipher.DECRYPT_MODE, key(), new GCMParameterSpec(128, iv));

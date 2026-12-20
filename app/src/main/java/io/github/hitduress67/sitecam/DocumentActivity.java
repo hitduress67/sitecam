@@ -60,15 +60,26 @@ public class DocumentActivity extends Activity {
     private EditText tagsInput;
     private EditText documentTextInput;
     private boolean saved;
+    private boolean saving;
+    private int rotations;
+    private Button saveButton;
+    private Button cancelButton;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        AppLock.install(getApplication());
         projectId = getIntent().getStringExtra(EXTRA_PROJECT_ID);
         fileName = getIntent().getStringExtra(EXTRA_FILE_NAME);
         takenAt = getIntent().getLongExtra(EXTRA_TAKEN_AT,
                 System.currentTimeMillis() / 1000);
-        setResult(RESULT_OK);
+        setResult(RESULT_CANCELED);
+        if (projectId == null || fileName == null) {
+            Toast.makeText(this, "No document photo to scan.",
+                    Toast.LENGTH_LONG).show();
+            finish();
+            return;
+        }
         File file = new File(ProjectStore.projectDir(this, projectId), fileName);
         bitmap = PhotoFiles.decodeDownsampled(file, 2560);
         if (bitmap == null) {
@@ -115,26 +126,37 @@ public class DocumentActivity extends Activity {
         root.addView(enhanceBox);
 
         noteInput = field("Note (e.g. Delivery note for boiler)");
+        noteInput.setId(android.view.View.generateViewId());
         tagsInput = field("Tags, comma separated (e.g. document, invoice)");
+        tagsInput.setId(android.view.View.generateViewId());
         documentTextInput = field("Document text — type/paste it here "
                 + "(no on-device OCR is bundled; SiteCam does not fake it)");
+        documentTextInput.setId(android.view.View.generateViewId());
+        documentTextInput.setInputType(
+                android.text.InputType.TYPE_CLASS_TEXT
+                        | android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE);
         documentTextInput.setMinLines(2);
+        enhanceBox.setId(android.view.View.generateViewId());
         root.addView(noteInput);
         root.addView(tagsInput);
         root.addView(documentTextInput);
 
         LinearLayout actions = new LinearLayout(this);
         actions.setOrientation(LinearLayout.HORIZONTAL);
-        Button cancel = button("Cancel");
-        cancel.setOnClickListener(v -> {
+        cancelButton = button("Cancel");
+        cancelButton.setOnClickListener(v -> {
+            if (saving) {
+                Toast.makeText(this, "Saving…", Toast.LENGTH_SHORT).show();
+                return;
+            }
             discardOriginal();
             finish();
         });
-        Button save = button("Save document");
-        save.setTextColor(ACCENT);
-        save.setOnClickListener(v -> saveDocument());
-        actions.addView(cancel);
-        actions.addView(save);
+        saveButton = button("Save document");
+        saveButton.setTextColor(ACCENT);
+        saveButton.setOnClickListener(v -> saveDocument());
+        actions.addView(cancelButton);
+        actions.addView(saveButton);
         root.addView(actions);
 
         ScrollView scroll = new ScrollView(this);
@@ -145,6 +167,41 @@ public class DocumentActivity extends Activity {
                 Math.round(420 * getResources().getDisplayMetrics().density)));
         scroll.addView(root);
         setContentView(scroll);
+        if (savedInstanceState != null) {
+            // Process-death restore: typed text, enhance choice,
+            // rotation and crop survive explicitly.
+            enhanceBox.setChecked(
+                    savedInstanceState.getBoolean("enhance", true));
+            noteInput.setText(savedInstanceState.getString("note", ""));
+            tagsInput.setText(savedInstanceState.getString("tags", ""));
+            documentTextInput.setText(
+                    savedInstanceState.getString("document_text", ""));
+            int wantedRotations = savedInstanceState.getInt("rotations", 0);
+            for (int i = 0; i < wantedRotations % 4; i++) rotateBitmap();
+            float[] crop = savedInstanceState.getFloatArray("crop");
+            if (crop != null && crop.length == 4) cropView.setCrop(crop);
+        }
+    }
+
+    @Override
+    protected void onSaveInstanceState(Bundle outState) {
+        super.onSaveInstanceState(outState);
+        if (noteInput == null) return;
+        outState.putBoolean("enhance", enhanceBox.isChecked());
+        outState.putString("note", noteInput.getText().toString());
+        outState.putString("tags", tagsInput.getText().toString());
+        outState.putString("document_text",
+                documentTextInput.getText().toString());
+        outState.putInt("rotations", rotations);
+        RectF crop = cropView.cropInBitmap();
+        outState.putFloatArray("crop",
+                new float[]{crop.left, crop.top, crop.right, crop.bottom});
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (bitmap != null && !bitmap.isRecycled()) bitmap.recycle();
+        super.onDestroy();
     }
 
     private Button button(String label) {
@@ -168,14 +225,21 @@ public class DocumentActivity extends Activity {
     }
 
     private void rotateBitmap() {
-        android.graphics.Matrix matrix = new android.graphics.Matrix();
-        matrix.postRotate(90);
-        Bitmap rotated = Bitmap.createBitmap(bitmap, 0, 0,
-                bitmap.getWidth(), bitmap.getHeight(), matrix, true);
-        if (rotated != bitmap) bitmap.recycle();
-        bitmap = rotated;
-        cropView.resetCrop();
-        cropView.invalidate();
+        if (saving || bitmap == null) return;
+        try {
+            android.graphics.Matrix matrix = new android.graphics.Matrix();
+            matrix.postRotate(90);
+            Bitmap rotated = Bitmap.createBitmap(bitmap, 0, 0,
+                    bitmap.getWidth(), bitmap.getHeight(), matrix, true);
+            if (rotated != bitmap) bitmap.recycle();
+            bitmap = rotated;
+            rotations = (rotations + 1) % 4;
+            cropView.resetCrop();
+            cropView.invalidate();
+        } catch (OutOfMemoryError e) {
+            Toast.makeText(this, "Not enough memory to rotate.",
+                    Toast.LENGTH_LONG).show();
+        }
     }
 
     private void discardOriginal() {
@@ -186,6 +250,10 @@ public class DocumentActivity extends Activity {
 
     @Override
     public void onBackPressed() {
+        if (saving) {
+            Toast.makeText(this, "Saving…", Toast.LENGTH_SHORT).show();
+            return;
+        }
         discardOriginal();
         super.onBackPressed();
     }
@@ -208,6 +276,12 @@ public class DocumentActivity extends Activity {
                     best = loc;
                 }
             }
+            // A stale fix would stamp the document with somewhere
+            // the user was hours ago; no location beats a wrong one.
+            if (best != null && System.currentTimeMillis() - best.getTime()
+                    > 10 * 60 * 1000L) {
+                return null;
+            }
             return best;
         } catch (Exception e) {
             return null;
@@ -215,6 +289,7 @@ public class DocumentActivity extends Activity {
     }
 
     private void saveDocument() {
+        if (saving || saved) return;
         RectF crop = cropView.cropInBitmap();
         int x = Math.max(0, Math.round(crop.left));
         int y = Math.max(0, Math.round(crop.top));
@@ -224,6 +299,9 @@ public class DocumentActivity extends Activity {
             Toast.makeText(this, "Crop area is too small.", Toast.LENGTH_LONG).show();
             return;
         }
+        saving = true;
+        saveButton.setEnabled(false);
+        saveButton.setText("Saving…");
         boolean enhance = enhanceBox.isChecked();
         String note = noteInput.getText().toString().trim();
         String tags = tagsInput.getText().toString();
@@ -236,15 +314,22 @@ public class DocumentActivity extends Activity {
                         : cropped;
                 String scanName = PhotoFiles.scanName(fileName);
                 File dir = ProjectStore.projectDir(this, projectId);
-                boolean ok = PhotoFiles.writeJpeg(output, new File(dir, scanName), 92);
-                if (output != cropped) output.recycle();
+                boolean ok = output != null && PhotoFiles.writeJpeg(
+                        output, new File(dir, scanName), 92);
+                if (output != null && output != cropped) output.recycle();
+                if (cropped != bitmap) cropped.recycle();
                 if (!ok) {
-                    runOnUiThread(() -> Toast.makeText(this,
-                            "Could not write scan copy.", Toast.LENGTH_LONG).show());
+                    runOnUiThread(() -> saveFailed(
+                            "Could not write scan copy — check storage."));
                     return;
                 }
                 JSONObject project = ProjectStore.load(this, projectId);
-                if (project == null) return;
+                if (project == null) {
+                    runOnUiThread(() -> saveFailed(
+                            "Project could not be loaded; scan copy kept "
+                                    + "but document not saved."));
+                    return;
+                }
                 JSONObject capture = new JSONObject();
                 capture.put("id", UUID.randomUUID().toString());
                 capture.put("file_name", fileName);
@@ -281,6 +366,7 @@ public class DocumentActivity extends Activity {
                 }
                 capture.put("thumbnail_file", "");
                 capture.put("original_removed", false);
+                capture.put("favourite", false);
                 CrewStore.stampAuthor(this, capture);
                 captures.put(capture);
                 ActivityLog.append(this, project, "capture",
@@ -292,16 +378,26 @@ public class DocumentActivity extends Activity {
                 ProjectStore.maybeAutoUpload(this, projectId, capture);
                 saved = true;
                 runOnUiThread(() -> {
+                    setResult(RESULT_OK);
                     Toast.makeText(this, "Document saved as " + scanName
                             + " (original kept).", Toast.LENGTH_LONG).show();
                     finish();
                 });
-            } catch (Exception e) {
-                runOnUiThread(() -> Toast.makeText(this,
-                        "Could not save document: " + e.getMessage(),
-                        Toast.LENGTH_LONG).show());
+            } catch (Throwable e) {
+                runOnUiThread(() -> saveFailed("Could not save document"
+                        + (e.getMessage() == null ? "."
+                                : ": " + e.getMessage())));
             }
         }).start();
+    }
+
+    private void saveFailed(String message) {
+        saving = false;
+        if (saveButton != null) {
+            saveButton.setEnabled(true);
+            saveButton.setText("Save document");
+        }
+        Toast.makeText(this, message, Toast.LENGTH_LONG).show();
     }
 
     /** Photo with a draggable rectangular crop (corners + move). */
@@ -315,6 +411,8 @@ public class DocumentActivity extends Activity {
         CropView(Context context) {
             super(context);
             setBackgroundColor(BG);
+            setContentDescription("Document photo with crop rectangle. "
+                    + "Drag the corners to the page edges.");
             resetCrop();
         }
 
@@ -327,6 +425,15 @@ public class DocumentActivity extends Activity {
 
         RectF cropInBitmap() {
             return new RectF(crop);
+        }
+
+        void setCrop(float[] values) {
+            crop.set(values[0], values[1], values[2], values[3]);
+            crop.left = clamp(crop.left, 0, bitmap.getWidth());
+            crop.top = clamp(crop.top, 0, bitmap.getHeight());
+            crop.right = clamp(crop.right, crop.left, bitmap.getWidth());
+            crop.bottom = clamp(crop.bottom, crop.top, bitmap.getHeight());
+            invalidate();
         }
 
         private float scale() {

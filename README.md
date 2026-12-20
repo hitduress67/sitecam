@@ -18,7 +18,7 @@ only network traffic SiteCam ever makes is to the endpoint you
 configure in Server settings. Until you configure one, everything
 stays on the phone and the app works fully offline.
 
-## What it does (1.1.0 "Look")
+## What it does (1.2.0)
 
 - **Projects** — one per job, with client and site address, shown as
   cover-photo cards. Bottom navigation: Projects, Activity, a centre

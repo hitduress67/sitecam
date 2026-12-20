@@ -31,13 +31,15 @@ public class CompareActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        AppLock.install(getApplication());
         String projectId = getIntent().getStringExtra(EXTRA_PROJECT_ID);
         String beforeId = getIntent().getStringExtra(EXTRA_BEFORE_ID);
         String afterId = getIntent().getStringExtra(EXTRA_AFTER_ID);
-        JSONObject project = ProjectStore.load(this, projectId);
-        JSONObject before = project == null ? null
+        JSONObject project = projectId == null ? null
+                : ProjectStore.load(this, projectId);
+        JSONObject before = project == null || beforeId == null ? null
                 : ProjectStore.findCapture(project, beforeId);
-        JSONObject after = project == null ? null
+        JSONObject after = project == null || afterId == null ? null
                 : ProjectStore.findCapture(project, afterId);
         if (before == null || after == null) {
             Toast.makeText(this, "Pair captures not found.",
@@ -79,7 +81,11 @@ public class CompareActivity extends Activity {
         TextView head = new TextView(this);
         boolean hasGps = !capture.isNull("latitude")
                 && !capture.isNull("longitude");
-        head.setText(label + "\n" + AppSettings.stamp(this, capture.optLong("taken_at"),
+        boolean isVideo = "video".equals(capture.optString("kind"))
+                || capture.optString("file_name")
+                        .toLowerCase(java.util.Locale.US).endsWith(".mp4");
+        head.setText(label + (isVideo ? " 🎥 (video frame)" : "")
+                + "\n" + AppSettings.stamp(this, capture.optLong("taken_at"),
                 hasGps ? capture.optDouble("latitude") : 0,
                 hasGps ? capture.optDouble("longitude") : 0, hasGps)
                 + (capture.optString("note").isEmpty() ? ""
@@ -87,6 +93,8 @@ public class CompareActivity extends Activity {
         head.setTextColor(ACCENT);
         head.setTextSize(13);
         head.setGravity(Gravity.CENTER);
+        head.setMaxLines(4);
+        head.setEllipsize(android.text.TextUtils.TruncateAt.END);
         head.setPadding(8, 8, 8, 8);
         column.addView(head);
         ZoomImageView view = new ZoomImageView(this);
@@ -100,15 +108,19 @@ public class CompareActivity extends Activity {
     private void loadInto(String projectId, JSONObject capture,
                           ZoomImageView view) {
         File file = ProjectStore.displayFile(this, projectId, capture);
-        boolean isVideo = capture.optString("file_name")
-                .toLowerCase(java.util.Locale.US).endsWith(".mp4");
+        boolean isVideo = "video".equals(capture.optString("kind"))
+                || capture.optString("file_name")
+                        .toLowerCase(java.util.Locale.US).endsWith(".mp4");
         new Thread(() -> {
             Bitmap bitmap = isVideo ? PhotoFiles.videoFrame(file, 1280)
                     : PhotoFiles.decodeDownsampled(file, 1600);
             runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
                 if (bitmap != null) view.setImageBitmap(bitmap);
                 else Toast.makeText(this, "Could not decode "
-                        + capture.optString("file_name"), Toast.LENGTH_LONG).show();
+                        + capture.optString("file_name")
+                        + " — that pane stays blank.",
+                        Toast.LENGTH_LONG).show();
             });
         }).start();
     }
