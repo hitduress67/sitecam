@@ -71,8 +71,18 @@ final class ShareManager {
         // unreferenced private files in a folder the user may
         // have made public for the client.
         File dir = ProjectStore.projectDir(context, projectId);
+        int missingFiles = 0;
         java.util.Map<String, String> uploaded =
                 new java.util.HashMap<>();
+        // src value (raw and percent-encoded forms) -> rewritten
+        // src, applied in ONE pass over the page below. Replacing
+        // per capture rescanned the whole HTML per capture —
+        // O(captures x page) — and isDoneCurrent per capture
+        // re-parsed the whole upload queue per capture.
+        java.util.Map<String, String> rewrites =
+                new java.util.HashMap<>();
+        java.util.Set<String> verifiedDone =
+                UploadQueue.verifiedDoneFiles(context, projectId, dir);
         JSONArray captures = project.optJSONArray("captures");
         if (captures != null) {
             for (int i = 0; i < captures.length(); i++) {
@@ -87,11 +97,14 @@ final class ShareManager {
                         c.optLong("taken_at"), displayName);
                 String relative = key.substring(
                         key.indexOf('/') + 1);
-                html = rewriteSrc(html, displayName, relative);
+                String encodedRelative = encodePath(relative);
+                rewrites.put(encodePath(displayName), encodedRelative);
+                rewrites.put(displayName, encodedRelative);
                 uploaded.put(displayName, relative);
                 File local = ProjectStore.childFile(dir, displayName);
-                if (local.isFile() && !UploadQueue.isDoneCurrent(
-                        context, projectId, displayName, local)) {
+                if (!local.isFile()) {
+                    missingFiles++;
+                } else if (!verifiedDone.contains(displayName)) {
                     Uploader.putKey(settings, key, local);
                 }
             }
@@ -101,21 +114,32 @@ final class ShareManager {
             for (int i = 0; i < signoffs.length(); i++) {
                 JSONObject s = signoffs.optJSONObject(i);
                 if (s == null) continue;
-                String name = s.optString("signature_file");
+                String name = baseName(s.optString("signature_file"));
                 if (name.isEmpty() || uploaded.containsKey(name)) {
                     continue;
                 }
                 String key = Native.uploadKey(projectName,
                         s.optLong("signed_at"), name);
-                html = rewriteSrc(html, name,
+                String encodedRelative = encodePath(
                         key.substring(key.indexOf('/') + 1));
+                rewrites.put(encodePath(name), encodedRelative);
+                rewrites.put(name, encodedRelative);
                 uploaded.put(name, key);
                 File local = ProjectStore.childFile(dir, name);
-                if (local.isFile()) {
+                if (!local.isFile()) {
+                    missingFiles++;
+                } else {
                     Uploader.putKey(settings, key, local);
                 }
             }
         }
+        if (missingFiles > 0) {
+            throw new Exception(missingFiles + " file(s) this page "
+                    + "references are not on this phone, so the "
+                    + "client update was not uploaded. Sync or "
+                    + "restore the project first.");
+        }
+        html = rewriteSrcs(html, rewrites);
         File page = new File(dir, "client-update.html");
         ProjectStore.writeText(page, html);
         String key = SyncEngine.projectSegment(projectName)
@@ -126,33 +150,49 @@ final class ShareManager {
         return url(settings, key);
     }
 
+    /** Basename of a stored name, matching the Rust report refs. */
+    private static String baseName(String name) {
+        String base = ProjectStore.childFile(new File("."), name)
+                .getName();
+        return "__invalid__".equals(base) ? "" : base;
+    }
+
     /** Display-file choice mirroring the Rust core. */
     private static String displayName(JSONObject capture) {
         for (String field : new String[]{"markup_file", "scan_file",
                 "stamped_file"}) {
             String name = capture.optString(field);
-            if (!name.trim().isEmpty()) return name;
+            if (!name.trim().isEmpty()) return baseName(name);
         }
         if (!capture.optBoolean("original_removed")
                 && !capture.optString("file_name").trim().isEmpty()) {
-            return capture.optString("file_name");
+            return baseName(capture.optString("file_name"));
         }
-        return capture.optString("thumbnail_file");
+        return baseName(capture.optString("thumbnail_file"));
     }
 
     /**
-     * Rewrite src="name" to the date-folder path. Rust percent-
-     * encodes src values, so match the encoded form too; the
-     * replacement path is encoded segment by segment.
+     * Rewrite every src="name" to its date-folder path in one
+     * pass. Rust percent-encodes src values, so the map carries
+     * both the encoded and raw forms of each name; replacement
+     * paths are encoded segment by segment. Unknown srcs (logo
+     * data URI, external links) pass through untouched.
      */
-    private static String rewriteSrc(String html, String name,
-                                     String relative) {
-        String encodedRelative = encodePath(relative);
-        String out = html.replace("src=\"" + encodePath(name) + "\"",
-                "src=\"" + encodedRelative + "\"");
-        out = out.replace("src=\"" + name + "\"",
-                "src=\"" + encodedRelative + "\"");
-        return out;
+    private static String rewriteSrcs(
+            String html, java.util.Map<String, String> rewrites) {
+        if (rewrites.isEmpty()) return html;
+        java.util.regex.Matcher matcher = java.util.regex.Pattern
+                .compile("src=\"([^\"]*)\"").matcher(html);
+        StringBuffer out = new StringBuffer(html.length());
+        while (matcher.find()) {
+            String replacement = rewrites.get(matcher.group(1));
+            matcher.appendReplacement(out,
+                    java.util.regex.Matcher.quoteReplacement(
+                            replacement == null ? matcher.group(0)
+                                    : "src=\"" + replacement + "\""));
+        }
+        matcher.appendTail(out);
+        return out.toString();
     }
 
     private static String encodePath(String path) {
@@ -244,8 +284,13 @@ final class ShareManager {
         Intent send = new Intent(Intent.ACTION_SEND);
         send.setType("text/plain");
         send.putExtra(Intent.EXTRA_SUBJECT, title);
+        send.putExtra(Intent.EXTRA_TITLE, title);
         send.putExtra(Intent.EXTRA_TEXT,
                 title + "\n" + link + "\n\n" + HONESTY);
+        // Some targets read the shared text from ClipData when
+        // EXTRA_TEXT is present but empty-looking; provide both.
+        send.setClipData(android.content.ClipData.newPlainText(
+                title, title + "\n" + link));
         return Intent.createChooser(send, title);
     }
 

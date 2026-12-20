@@ -1,6 +1,7 @@
 package io.github.hitduress67.sitecam;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.res.ColorStateList;
 import android.graphics.Color;
 import android.graphics.Typeface;
@@ -12,6 +13,7 @@ import android.view.View;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.LinearLayout;
+import android.widget.ProgressBar;
 import android.widget.TextView;
 
 /**
@@ -29,6 +31,9 @@ final class Ui {
     static final int MUTED = Color.rgb(0x66, 0x70, 0x7A);
     static final int ACCENT = Color.rgb(0x09, 0x67, 0xD2);
     static final int AMBER = Color.rgb(0xF5, 0x9E, 0x0B);
+    /** Dark amber for text/icons on pale backgrounds (AMBER itself
+     *  is only ~2.2:1 on white — decoration, never wording). */
+    static final int AMBER_TEXT = Color.rgb(0x92, 0x40, 0x0E);
     static final int DIVIDER = Color.rgb(0xE6, 0xE8, 0xEB);
     static final int NAVY = Color.rgb(0x0F, 0x2A, 0x43);
     /** Pale blue wash behind icons, chips and selected states. */
@@ -219,7 +224,7 @@ final class Ui {
         t.setBackground(selected
                 ? ripple(a, ACCENT, 20, Color.TRANSPARENT, 0)
                 : ripple(a, ACCENT_SOFT, 20, Color.TRANSPARENT, 0));
-        t.setContentDescription(label);
+        t.setContentDescription(label + (selected ? " (selected)" : ""));
         if (onClick != null) {
             t.setClickable(true);
             t.setFocusable(true);
@@ -326,7 +331,9 @@ final class Ui {
         // A visible label above the field: a hint alone disappears
         // as soon as the user types, leaving the field unlabelled.
         if (hint != null && !hint.isEmpty()) {
-            TextView label = text(a, hint, 14, MUTED);
+            TextView label = text(a, hint, 14, NAVY);
+            label.setTypeface(
+                    Typeface.create("sans-serif-medium", Typeface.BOLD));
             label.setPadding(0, dp(a, 8), 0, 0);
             label.setImportantForAccessibility(
                     View.IMPORTANT_FOR_ACCESSIBILITY_NO);
@@ -349,5 +356,117 @@ final class Ui {
         input.setLayoutParams(lp);
         form.addView(input);
         return input;
+    }
+
+    // ---------- page scaffolding ----------
+
+    /** Standard page padding in dp (never raw pixels, which shrink
+     *  to almost nothing on dense screens and balloon on sparse
+     *  ones): 16dp sides/top like the project list, extra at the
+     *  bottom so the last control clears the system bar. */
+    static void pagePadding(Activity a, LinearLayout root) {
+        root.setPadding(dp(a, 16), dp(a, 16), dp(a, 16), dp(a, 32));
+    }
+
+    /**
+     * Screen header: a 48dp "← Back" affordance at the TOP (where
+     * people look for it — a Back button only at the end of a long
+     * scrolling list is effectively hidden) beside the title.
+     */
+    static void screenHeader(Activity a, LinearLayout root, String title,
+                             View.OnClickListener onBack) {
+        LinearLayout row = new LinearLayout(a);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        TextView back = text(a, "←", 24, ACCENT);
+        back.setGravity(Gravity.CENTER);
+        back.setMinWidth(dp(a, 48));
+        back.setMinHeight(dp(a, 48));
+        back.setContentDescription("Back");
+        back.setClickable(true);
+        back.setFocusable(true);
+        back.setBackground(ripple(a, ACCENT_SOFT, 24,
+                Color.TRANSPARENT, 0));
+        back.setOnClickListener(onBack);
+        LinearLayout.LayoutParams backLp = new LinearLayout.LayoutParams(
+                dp(a, 48), dp(a, 48));
+        backLp.setMargins(0, 0, dp(a, 12), 0);
+        row.addView(back, backLp);
+        TextView heading = text(a, title, 26, NAVY);
+        heading.setTypeface(
+                Typeface.create("sans-serif-medium", Typeface.BOLD));
+        row.addView(heading, new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        root.addView(row);
+    }
+
+    /** Muted explainer line under a heading or control. */
+    static TextView hint(Activity a, String s) {
+        return text(a, s, 14, MUTED);
+    }
+
+    /**
+     * Empty state with one clear next action: glyph, heading,
+     * plain-English body and (when actionLabel is non-null) the
+     * primary button that fixes the emptiness. An empty screen
+     * must never be a dead end.
+     */
+    static LinearLayout emptyState(Activity a, String glyph,
+                                   String heading, String body,
+                                   String actionLabel,
+                                   View.OnClickListener onAction) {
+        LinearLayout empty = card(a);
+        empty.setGravity(Gravity.CENTER_HORIZONTAL);
+        empty.setPadding(dp(a, 24), dp(a, 32), dp(a, 24), dp(a, 32));
+        if (glyph != null && !glyph.isEmpty()) {
+            TextView g = text(a, glyph, 40, MUTED);
+            g.setGravity(Gravity.CENTER);
+            g.setImportantForAccessibility(
+                    View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+            empty.addView(g);
+        }
+        TextView h = text(a, heading, 18, TEXT);
+        h.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        h.setGravity(Gravity.CENTER);
+        empty.addView(h);
+        TextView b = text(a, body, 14, MUTED);
+        b.setGravity(Gravity.CENTER);
+        empty.addView(b);
+        if (actionLabel != null && onAction != null) {
+            empty.addView(primaryButton(a, actionLabel, onAction));
+        }
+        return empty;
+    }
+
+    /**
+     * Indeterminate progress for work that takes seconds (sync,
+     * share-link upload, report building, backup): a toast that
+     * vanishes leaves the user guessing and tapping again. The
+     * dialog can be dismissed with Back — the work carries on and
+     * its result dialog still appears — so it never traps anyone.
+     * Caller dismisses it when the work finishes.
+     */
+    static AlertDialog progressDialog(Activity a, String title,
+                                      String message) {
+        LinearLayout form = new LinearLayout(a);
+        form.setOrientation(LinearLayout.HORIZONTAL);
+        form.setGravity(Gravity.CENTER_VERTICAL);
+        form.setPadding(dp(a, 24), dp(a, 20), dp(a, 24), dp(a, 20));
+        ProgressBar spinner = new ProgressBar(a);
+        spinner.setIndeterminate(true);
+        spinner.setContentDescription(title);
+        LinearLayout.LayoutParams spinLp = new LinearLayout.LayoutParams(
+                dp(a, 40), dp(a, 40));
+        spinLp.setMargins(0, 0, dp(a, 16), 0);
+        form.addView(spinner, spinLp);
+        TextView label = text(a, message, 15, TEXT);
+        form.addView(label, new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        AlertDialog dialog = new AlertDialog.Builder(a)
+                .setTitle(title)
+                .setView(form)
+                .create();
+        dialog.show();
+        return dialog;
     }
 }

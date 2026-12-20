@@ -52,9 +52,7 @@ final class BrandingSettings {
     boolean save(Context context) {
         companyName = companyName == null ? ""
                 : companyName.trim();
-        if (companyName.length() > 200) {
-            companyName = companyName.substring(0, 200);
-        }
+        companyName = CrewStore.truncate(companyName, 200);
         String valid = validColour(headerColour);
         headerColour = valid == null ? "#E08A3C" : valid;
         return context.getSharedPreferences("branding",

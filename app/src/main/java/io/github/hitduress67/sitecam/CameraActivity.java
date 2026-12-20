@@ -311,7 +311,8 @@ public class CameraActivity extends Activity {
     /** Back to the project gallery without capturing. */
     private void exitToGallery() {
         if (recording) {
-            Toast.makeText(this, "Stop recording first.",
+            Toast.makeText(this, "Stop recording first, then tap ✕ to "
+                    + "go back.",
                     Toast.LENGTH_SHORT).show();
         } else if (capturing) {
             Toast.makeText(this, "Capturing…", Toast.LENGTH_SHORT).show();
@@ -406,10 +407,12 @@ public class CameraActivity extends Activity {
         closeButton.setText("✕");
         closeButton.setTextSize(18);
         closeButton.setTextColor(Color.WHITE);
-        closeButton.setMinWidth(0);
-        closeButton.setMinimumWidth(0);
-        closeButton.setPadding(Ui.dp(this, 10), Ui.dp(this, 4),
-                Ui.dp(this, 10), Ui.dp(this, 4));
+        // Full 48dp target: gloved hands on site.
+        closeButton.setMinWidth(Ui.dp(this, 48));
+        closeButton.setMinimumWidth(Ui.dp(this, 48));
+        closeButton.setMinHeight(Ui.dp(this, 48));
+        closeButton.setMinimumHeight(Ui.dp(this, 48));
+        closeButton.setPadding(0, 0, 0, 0);
         closeButton.setBackground(Ui.oval(
                 Color.argb(70, 0xFF, 0xFF, 0xFF), Color.TRANSPARENT, 0));
         closeButton.setContentDescription("Close camera, back to project");
@@ -447,7 +450,8 @@ public class CameraActivity extends Activity {
 
         statusView = Ui.text(this, "", 15, Color.WHITE);
         statusView.setGravity(Gravity.CENTER);
-        statusView.setSingleLine(true);
+        // Two lines: "no sound (mic off)" must never be cut off.
+        statusView.setMaxLines(2);
         statusView.setEllipsize(android.text.TextUtils.TruncateAt.END);
         controls.addView(statusView);
 
@@ -522,7 +526,7 @@ public class CameraActivity extends Activity {
         shutterLp.gravity = Gravity.CENTER_HORIZONTAL;
         shutterButton.setLayoutParams(shutterLp);
         shutterColumn.addView(shutterButton);
-        shutterLabel = Ui.text(this, "Capture", 12, Color.WHITE);
+        shutterLabel = Ui.text(this, "Capture", 13, Color.WHITE);
         shutterLabel.setGravity(Gravity.CENTER);
         shutterColumn.addView(shutterLabel);
         row.addView(shutterColumn, columnParams());
@@ -769,8 +773,8 @@ public class CameraActivity extends Activity {
         }
         closeCamera();
         videoMode = toVideo;
-        fileName = (toVideo ? "VID_" : "IMG_")
-                + System.currentTimeMillis() + (toVideo ? ".mp4" : ".jpg");
+        fileName = uniqueCaptureName(toVideo ? "VID_" : "IMG_",
+                toVideo ? ".mp4" : ".jpg");
         getSharedPreferences("pending_capture", MODE_PRIVATE).edit()
                 .putString("project_id", projectId)
                 .putString("file_name", fileName)
@@ -793,6 +797,28 @@ public class CameraActivity extends Activity {
                 == PackageManager.PERMISSION_GRANTED) {
             openWhenReady();
         }
+    }
+
+    /** Timestamp name that cannot overwrite an existing capture. */
+    private String uniqueCaptureName(String prefix, String ext) {
+        java.util.Set<String> used = new java.util.HashSet<>();
+        JSONObject project = ProjectStore.load(this, projectId);
+        org.json.JSONArray captures = project == null ? null
+                : project.optJSONArray("captures");
+        if (captures != null) {
+            for (int i = 0; i < captures.length(); i++) {
+                JSONObject c = captures.optJSONObject(i);
+                if (c != null) used.add(c.optString("file_name"));
+            }
+        }
+        File dir = ProjectStore.projectDir(this, projectId);
+        String stem = prefix + System.currentTimeMillis();
+        String name = stem + ext;
+        for (int n = 1; used.contains(name)
+                || new File(dir, name).exists(); n++) {
+            name = stem + "_" + n + ext;
+        }
+        return name;
     }
 
     /** Keep the activity intent in step for process-death restore. */
@@ -911,12 +937,21 @@ public class CameraActivity extends Activity {
                 Integer facing = chars.get(CameraCharacteristics.LENS_FACING);
                 boolean isFront = facing != null
                         && facing == CameraCharacteristics.LENS_FACING_FRONT;
-                if (isFront) hasFrontCamera = true; else hasBackCamera = true;
-                if (fallback == null) {
-                    fallback = id;
-                    fallbackFront = isFront;
+                boolean isBack = facing != null
+                        && facing == CameraCharacteristics.LENS_FACING_BACK;
+                // External/auxiliary/depth cameras are neither:
+                // never present one as the back camera.
+                if (isFront) hasFrontCamera = true;
+                if (isBack) hasBackCamera = true;
+                if (fallback == null || (isBack && !fallbackFront
+                        && !frontFacing)) {
+                    if (fallback == null || isBack || isFront) {
+                        fallback = id;
+                        fallbackFront = isFront;
+                    }
                 }
-                if (isFront == frontFacing && chosen == null) {
+                if (chosen == null && ((frontFacing && isFront)
+                        || (!frontFacing && isBack))) {
                     chosen = id;
                 }
             }
@@ -1064,10 +1099,12 @@ public class CameraActivity extends Activity {
         if (sizes == null || sizes.length == 0) return new Size(1280, 720);
         Size best = null;
         long bestArea = -1;
+        int maxLong = Math.max(maxWidth, maxHeight);
+        int maxShort = Math.min(maxWidth, maxHeight);
         for (Size size : sizes) {
-            if (size.getWidth() > maxWidth || size.getHeight() > maxHeight) {
-                continue;
-            }
+            int longest = Math.max(size.getWidth(), size.getHeight());
+            int shortest = Math.min(size.getWidth(), size.getHeight());
+            if (longest > maxLong || shortest > maxShort) continue;
             long area = (long) size.getWidth() * size.getHeight();
             if (area > bestArea) {
                 bestArea = area;
@@ -1096,7 +1133,10 @@ public class CameraActivity extends Activity {
         Size best = null;
         long bestArea = -1;
         for (Size size : sizes) {
-            if (size.getWidth() > 1920 || size.getHeight() > 1080) continue;
+            if (Math.max(size.getWidth(), size.getHeight()) > 1920
+                    || Math.min(size.getWidth(), size.getHeight()) > 1080) {
+                continue;
+            }
             double aspect = (double) size.getWidth() / size.getHeight();
             if (Math.abs(aspect - captureAspect) > 0.02) continue;
             long area = (long) size.getWidth() * size.getHeight();
@@ -1234,6 +1274,13 @@ public class CameraActivity extends Activity {
     private void closeCamera() {
         generation++; // invalidate in-flight open/session callbacks
         opening = false;
+        // A capture interrupted by backgrounding/flip/mode-switch
+        // must not leave a dead shutter on return: the in-flight
+        // image is discarded by the generation check in savePhoto.
+        capturing = false;
+        capturingGeneration = -1;
+        capturingFileName = null;
+        setModeSwitchEnabled(true);
         mainHandler.removeCallbacks(recordingTick);
         mainHandler.removeCallbacks(captureWatchdog);
         try {
@@ -1274,7 +1321,8 @@ public class CameraActivity extends Activity {
 
     private void toggleTorch() {
         if (!hasFlash) {
-            Toast.makeText(this, "This camera has no torch.",
+            Toast.makeText(this, "This camera has no torch — flip to the "
+                    + "back camera for flash.",
                     Toast.LENGTH_SHORT).show();
             return;
         }
@@ -1304,8 +1352,13 @@ public class CameraActivity extends Activity {
         }
         frontFacing = !frontFacing;
         torchOn = false;
+        if (torchLabel != null) torchLabel.setText("Torch off");
+        if (torchButton != null) {
+            torchButton.setContentDescription("Torch off");
+        }
         zoom = 1f;
         zoomBar.setProgress(0);
+        if (zoomLabel != null) zoomLabel.setText("Zoom 1.0×");
         updateIntentExtras();
         closeCamera();
         statusView.setText(frontFacing
@@ -1658,7 +1711,7 @@ public class CameraActivity extends Activity {
     // ---------- results ----------
 
     private File outputFile() {
-        return new File(ProjectStore.projectDir(this, projectId), fileName);
+        return ProjectStore.childFile(ProjectStore.projectDir(this, projectId), fileName);
     }
 
     private void succeed() {

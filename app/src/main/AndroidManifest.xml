@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="io.github.hitduress67.sitecam"
-    android:versionCode="10200"
-    android:versionName="1.2.0">
+    android:versionCode="10300"
+    android:versionName="1.3.0">
 
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34" />
 
@@ -56,6 +56,12 @@
         <intent>
             <action android:name="android.intent.action.VIEW" />
             <data android:scheme="geo" />
+        </intent>
+        <!-- Project deadline -> user's calendar app (insert intent;
+             SiteCam holds no calendar permission). -->
+        <intent>
+            <action android:name="android.intent.action.INSERT" />
+            <data android:mimeType="vnd.android.cursor.dir/event" />
         </intent>
     </queries>
     <uses-feature android:name="android.hardware.location.gps" android:required="false" />

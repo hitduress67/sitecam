@@ -42,7 +42,8 @@ public class CompareActivity extends Activity {
         JSONObject after = project == null || afterId == null ? null
                 : ProjectStore.findCapture(project, afterId);
         if (before == null || after == null) {
-            Toast.makeText(this, "Pair captures not found.",
+            Toast.makeText(this, "Those before/after photos are no longer "
+                    + "on this phone.",
                     Toast.LENGTH_LONG).show();
             finish();
             return;
@@ -52,10 +53,12 @@ public class CompareActivity extends Activity {
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(BG);
         TextView title = new TextView(this);
-        title.setText("Before / after — pinch zoom is synced");
+        title.setText("Before / after\nPinch either photo to zoom — "
+                + "both move together.");
         title.setTextColor(TEXT);
         title.setTextSize(16);
-        title.setPadding(24, 16, 24, 8);
+        title.setPadding(Ui.dp(this, 16), Ui.dp(this, 16),
+                Ui.dp(this, 16), Ui.dp(this, 8));
         root.addView(title);
 
         LinearLayout panes = new LinearLayout(this);
@@ -95,7 +98,8 @@ public class CompareActivity extends Activity {
         head.setGravity(Gravity.CENTER);
         head.setMaxLines(4);
         head.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        head.setPadding(8, 8, 8, 8);
+        head.setPadding(Ui.dp(this, 8), Ui.dp(this, 8),
+                Ui.dp(this, 8), Ui.dp(this, 8));
         column.addView(head);
         ZoomImageView view = new ZoomImageView(this);
         view.setLayoutParams(new LinearLayout.LayoutParams(
@@ -117,9 +121,10 @@ public class CompareActivity extends Activity {
             runOnUiThread(() -> {
                 if (isFinishing() || isDestroyed()) return;
                 if (bitmap != null) view.setImageBitmap(bitmap);
-                else Toast.makeText(this, "Could not decode "
+                else Toast.makeText(this, "Could not open "
                         + capture.optString("file_name")
-                        + " — that pane stays blank.",
+                        + " — that side stays blank. The other "
+                        + "photo is unaffected.",
                         Toast.LENGTH_LONG).show();
             });
         }).start();

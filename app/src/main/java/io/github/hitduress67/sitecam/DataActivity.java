@@ -27,6 +27,7 @@ public class DataActivity extends Activity {
     private static final int REQ_IMPORT_PROJECT = 2;
     private static final int REQ_BACKUP = 3;
     private static final int REQ_RESTORE = 4;
+    private static final int REQ_EXPORT_ALL_CSV = 5;
 
     private String projectId;
     private LinearLayout root;
@@ -42,7 +43,7 @@ public class DataActivity extends Activity {
         scroll.setBackgroundColor(Ui.BG);
         root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(48, 48, 48, 48);
+        Ui.pagePadding(this, root);
         scroll.addView(root);
         setContentView(scroll);
         show();
@@ -50,7 +51,7 @@ public class DataActivity extends Activity {
 
     private void show() {
         root.removeAllViews();
-        root.addView(Ui.text(this, "Data & storage", 26, Ui.TEXT));
+        Ui.screenHeader(this, root, "Data & storage", v -> finish());
         boolean admin = CrewStore.isAdmin(this);
         boolean canWrite = CrewStore.canWrite(this);
         if (!canWrite) {
@@ -78,7 +79,42 @@ public class DataActivity extends Activity {
                                         .replaceAll("[^A-Za-z0-9._-]", "-")
                                         + ".zip")));
                 if (canWrite) root.addView(Ui.button(this,
-                        "✓ Integrity check (re-hash captures)",
+                        "🧮 Share captures CSV (spreadsheet)",
+                        v -> Integrations.shareCapturesCsv(
+                                this, projectId)));
+                if (canWrite) root.addView(Ui.button(this,
+                        "🗂 Share project JSON (other tools)",
+                        v -> Integrations.shareProjectJson(
+                                this, projectId)));
+                root.addView(Ui.button(this,
+                        "✨ Project summary",
+                        v -> {
+                            String text = Integrations.summaryText(
+                                    this, project);
+                            new AlertDialog.Builder(this)
+                                    .setTitle("Project summary")
+                                    .setMessage(text.isEmpty()
+                                            ? "Could not generate "
+                                                    + "the summary."
+                                            : text)
+                                    .setPositiveButton("Share summary",
+                                            (d, w) -> Integrations
+                                                    .shareSummaryText(
+                                                            this,
+                                                            projectId))
+                                    .setNegativeButton("Close", null)
+                                    .show();
+                        }));
+                root.addView(Ui.button(this,
+                        "📅 Add deadline to my calendar",
+                        v -> Integrations.addDeadlineToCalendar(
+                                this, projectId)));
+                if (canWrite) root.addView(Ui.button(this,
+                        "📅 Share deadline (.ics calendar file)",
+                        v -> Integrations.shareDeadlineIcs(
+                                this, projectId)));
+                if (canWrite) root.addView(Ui.button(this,
+                        "✓ Check captures are undamaged",
                         v -> runAsync("Checking…", () ->
                                 BackupManager.integrityCheck(
                                         this, projectId))));
@@ -91,14 +127,14 @@ public class DataActivity extends Activity {
                             return result.message;
                         })));
                 if (admin) {
-                    root.addView(Ui.button(this,
+                    root.addView(Ui.destructiveButton(this,
                             "Delete local originals already uploaded…",
                             v -> confirmDeleteOriginals(projectId,
                                     project.optString("name"))));
                 }
             }
         }
-        root.addView(Ui.text(this, "All projects", 19, Ui.TEXT));
+        root.addView(Ui.sectionTitle(this, "All projects"));
         if (admin) {
             root.addView(Ui.button(this, "Import a project (.zip)",
                     v -> openDocument(REQ_IMPORT_PROJECT)));
@@ -107,6 +143,10 @@ public class DataActivity extends Activity {
                             "sitecam-backup.zip")));
             root.addView(Ui.button(this, "Restore a backup (.zip)",
                     v -> openDocument(REQ_RESTORE)));
+            root.addView(Ui.button(this,
+                    "🧮 Export all projects CSV (spreadsheet)",
+                    v -> createDocument(REQ_EXPORT_ALL_CSV,
+                            "sitecam-projects.csv", "text/csv")));
         } else if (canWrite) {
             root.addView(Ui.text(this,
                     "Import, full backup and restore need an admin "
@@ -123,7 +163,7 @@ public class DataActivity extends Activity {
                         + "is already here imports as a copy.",
                 14, Ui.MUTED));
 
-        root.addView(Ui.text(this, "Storage by project", 19, Ui.TEXT));
+        root.addView(Ui.sectionTitle(this, "Storage by project"));
         final int generation = ++showGeneration;
         final android.widget.TextView loading =
                 Ui.text(this, "Measuring…", 15, Ui.MUTED);
@@ -218,7 +258,10 @@ public class DataActivity extends Activity {
             return;
         }
         busy = true;
-        Toast.makeText(this, busyText, Toast.LENGTH_SHORT).show();
+        // A spinner that stays until the result dialog, not a
+        // toast that vanishes mid-backup.
+        android.app.AlertDialog progress = Ui.progressDialog(this,
+                busyText, "Working… please keep SiteCam open.");
         new Thread(() -> {
             String message;
             try {
@@ -231,6 +274,7 @@ public class DataActivity extends Activity {
             String result = message;
             runOnUiThread(() -> {
                 busy = false;
+                progress.dismiss();
                 if (isFinishing() || isDestroyed()) return;
                 new AlertDialog.Builder(this)
                         .setMessage(result)
@@ -242,16 +286,22 @@ public class DataActivity extends Activity {
     }
 
     private void createDocument(int request, String fileName) {
+        createDocument(request, fileName, "application/zip");
+    }
+
+    private void createDocument(int request, String fileName,
+                                String mimeType) {
         Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
         intent.addCategory(Intent.CATEGORY_OPENABLE);
-        intent.setType("application/zip");
+        intent.setType(mimeType);
         intent.putExtra(Intent.EXTRA_TITLE, fileName);
         try {
             AppLock.beginExternalActivity();
 
             startActivityForResult(intent, request);
         } catch (Exception e) {
-            Toast.makeText(this, "No file picker available.",
+            Toast.makeText(this, "No file picker app found. Install a "
+                    + "files app, then try again.",
                     Toast.LENGTH_LONG).show();
         }
     }
@@ -265,7 +315,8 @@ public class DataActivity extends Activity {
 
             startActivityForResult(intent, request);
         } catch (Exception e) {
-            Toast.makeText(this, "No file picker available.",
+            Toast.makeText(this, "No file picker app found. Install a "
+                    + "files app, then try again.",
                     Toast.LENGTH_LONG).show();
         }
     }
@@ -285,7 +336,8 @@ public class DataActivity extends Activity {
         boolean canWrite = CrewStore.canWrite(this);
         if ((requestCode == REQ_IMPORT_PROJECT
                 || requestCode == REQ_BACKUP
-                || requestCode == REQ_RESTORE) && !admin) {
+                || requestCode == REQ_RESTORE
+                || requestCode == REQ_EXPORT_ALL_CSV) && !admin) {
             Toast.makeText(this, "That needs an admin profile.",
                     Toast.LENGTH_LONG).show();
             show();
@@ -314,6 +366,23 @@ public class DataActivity extends Activity {
             case REQ_RESTORE:
                 runAsync("Restoring…", () ->
                         BackupManager.restoreBackup(this, uri));
+                break;
+            case REQ_EXPORT_ALL_CSV:
+                runAsync("Exporting…", () -> {
+                    String csv = Native.projectsCsv(
+                            ProjectStore.allProjectsJson(this),
+                            System.currentTimeMillis() / 1000);
+                    try (java.io.OutputStream out = getContentResolver()
+                            .openOutputStream(uri, "wt")) {
+                        if (out == null) {
+                            throw new Exception(
+                                    "Could not open that file.");
+                        }
+                        out.write(csv.getBytes(
+                                java.nio.charset.StandardCharsets.UTF_8));
+                    }
+                    return "All-projects CSV exported.";
+                });
                 break;
             default:
                 break;

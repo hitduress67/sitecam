@@ -24,6 +24,7 @@ public class UploadService extends Service {
     private volatile boolean pendingForce;
     private volatile boolean rerunRequested;
     private volatile int latestStartId;
+    private volatile boolean timedOut;
 
     /** Start the service; false when Android refuses (caller falls back). */
     static boolean start(Context context, boolean force) {
@@ -66,6 +67,7 @@ public class UploadService extends Service {
             stopSelf(startId);
             return START_NOT_STICKY;
         }
+        if (!running) timedOut = false;
         if (running) {
             // A manual "upload now" (force) arriving mid-drain must
             // not be dropped just because a Wi-Fi-only drain is
@@ -84,7 +86,7 @@ public class UploadService extends Service {
                     runForce = pendingForce;
                     pendingForce = false;
                     UploadQueue.drainBlocking(this, runForce);
-                } while (rerunRequested);
+                } while (rerunRequested && !timedOut);
             } finally {
                 running = false;
                 stopForeground(STOP_FOREGROUND_REMOVE);
@@ -104,6 +106,10 @@ public class UploadService extends Service {
      * framework still dispatches it on API 35+.
      */
     public void onTimeout(int startId) {
+        timedOut = true;
+        // Actually stop the drain (after its in-flight file), not
+        // just the foreground shell around it.
+        UploadQueue.requestCancel();
         stopForeground(STOP_FOREGROUND_REMOVE);
         stopSelf(startId);
     }

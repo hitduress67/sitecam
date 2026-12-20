@@ -28,6 +28,24 @@ import java.util.TimeZone;
 final class Uploader {
     private Uploader() {}
 
+    /**
+     * WebDAV parent folders already MKCOL'd this process, keyed by
+     * endpoint + path. Every upload used to re-MKCOL its project
+     * and date folders — two extra round trips per file, so a
+     * 1,000-capture backlog paid ~6,000 requests that changed
+     * nothing. Bounded; a failed PUT evicts its parents so a
+     * folder deleted server-side is recreated on the retry.
+     */
+    private static final java.util.Set<String> MKCOL_DONE =
+            java.util.Collections.synchronizedSet(
+                    new java.util.LinkedHashSet<String>() {
+                        @Override
+                        public boolean add(String key) {
+                            if (size() >= 512) clear();
+                            return super.add(key);
+                        }
+                    });
+
     private static final long MAX_DOWNLOAD_BYTES = 64L * 1024 * 1024;
     private static final long MAX_LISTING_BYTES = 32L * 1024 * 1024;
     private static final int MAX_REDIRECTS = 5;
@@ -145,6 +163,7 @@ final class Uploader {
         String currentMethod = method;
         String currentUrl = url;
         File currentBody = bodyFile;
+        URL origin = new URL(url);
         for (int hop = 0; ; hop++) {
             HttpURLConnection conn = open(currentUrl, currentMethod);
             if (headers != null) {
@@ -153,8 +172,16 @@ final class Uploader {
                     conn.setRequestProperty(h.getKey(), h.getValue());
                 }
             }
-            applyAuth(settings, conn, currentMethod, payloadHash,
-                    canonicalQuery);
+            // Basic/Bearer secrets only go to the configured
+            // origin (or its http->https upgrade): a redirect to
+            // another host must not harvest them. SigV4 signatures
+            // do not reveal the secret and S3 region redirects are
+            // legitimate, so S3 re-signs per hop.
+            if (ServerSettings.TYPE_S3.equals(settings.type)
+                    || sameOrigin(origin, conn.getURL())) {
+                applyAuth(settings, conn, currentMethod, payloadHash,
+                        canonicalQuery);
+            }
             if (currentBody != null) {
                 streamFile(conn, currentBody);
             }
@@ -184,6 +211,19 @@ final class Uploader {
             }
             currentUrl = next.toString();
         }
+    }
+
+    private static boolean sameOrigin(URL a, URL b) {
+        if (!a.getHost().equalsIgnoreCase(b.getHost())) return false;
+        int portA = a.getPort() >= 0 ? a.getPort() : a.getDefaultPort();
+        int portB = b.getPort() >= 0 ? b.getPort() : b.getDefaultPort();
+        if (a.getProtocol().equalsIgnoreCase(b.getProtocol())) {
+            return portA == portB;
+        }
+        // http -> https upgrade on the same host (default ports).
+        return "http".equalsIgnoreCase(a.getProtocol())
+                && "https".equalsIgnoreCase(b.getProtocol())
+                && portA == 80 && portB == 443;
     }
 
     private static void applyAuth(ServerSettings settings,
@@ -244,9 +284,16 @@ final class Uploader {
                         + " for upload: " + friendly(e));
             }
         }
-        Response response = request(settings, "PUT",
-                urlForKey(settings, key), file, payloadHash, "");
-        expectSuccess(response, what(settings) + " PUT", settings);
+        try {
+            Response response = request(settings, "PUT",
+                    urlForKey(settings, key), file, payloadHash, "");
+            expectSuccess(response, what(settings) + " PUT", settings);
+        } catch (IOException e) {
+            if (ServerSettings.TYPE_WEBDAV.equals(settings.type)) {
+                forgetMkcolParents(settings, key);
+            }
+            throw e;
+        }
     }
 
     private static String what(ServerSettings settings) {
@@ -267,14 +314,36 @@ final class Uploader {
         for (int i = 0; i < segments.length - 1; i++) {
             if (segments[i].isEmpty()) continue;
             path.append('/').append(encodeSegment(segments[i]));
+            String cacheKey = settings.endpoint + path;
+            if (MKCOL_DONE.contains(cacheKey)) continue;
             try {
                 Response response = request(settings, "MKCOL",
                         settings.endpoint + path, null, null, "");
                 response.conn.disconnect();
+                // Only remember a folder the server accepted (2xx)
+                // or already had (405 on most WebDAV servers, 301
+                // on some). A refusal is retried next upload, as
+                // before — the PUT below surfaces the real error.
+                if ((response.code >= 200 && response.code < 300)
+                        || response.code == 405
+                        || response.code == 301) {
+                    MKCOL_DONE.add(cacheKey);
+                }
             } catch (Exception ignored) {
                 // The PUT below surfaces the real error.
                 return;
             }
+        }
+    }
+
+    private static void forgetMkcolParents(ServerSettings settings,
+                                           String key) {
+        String[] segments = key.split("/");
+        StringBuilder path = new StringBuilder();
+        for (int i = 0; i < segments.length - 1; i++) {
+            if (segments[i].isEmpty()) continue;
+            path.append('/').append(encodeSegment(segments[i]));
+            MKCOL_DONE.remove(settings.endpoint + path);
         }
     }
 
@@ -668,6 +737,18 @@ final class Uploader {
         if (settings != null && settings.secret != null
                 && !settings.secret.isEmpty()) {
             text = text.replace(settings.secret, "***");
+            // Also scrub encoded forms a server might echo back.
+            String basic = Base64.encodeToString(
+                    (settings.username + ":" + settings.secret)
+                            .getBytes(StandardCharsets.UTF_8),
+                    Base64.NO_WRAP);
+            text = text.replace(basic, "***");
+            try {
+                text = text.replace(java.net.URLEncoder.encode(
+                        settings.secret, StandardCharsets.UTF_8.name()),
+                        "***");
+            } catch (Exception ignored) {
+            }
         }
         if (text.length() > 400) text = text.substring(0, 400) + "…";
         return new HttpException(text, response.code, retryAfterMs);

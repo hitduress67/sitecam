@@ -99,10 +99,34 @@ final class AppLock {
 
     // ---------- attempt limiting ----------
 
-    /** Milliseconds until another PIN attempt is allowed (0 = now). */
+    private static int bootCount(Context context) {
+        try {
+            return android.provider.Settings.Global.getInt(
+                    context.getContentResolver(),
+                    android.provider.Settings.Global.BOOT_COUNT);
+        } catch (Exception e) {
+            return -1;
+        }
+    }
+
+    /**
+     * Milliseconds until another PIN attempt is allowed (0 = now).
+     * Within one boot this uses elapsed realtime, so moving the
+     * wall clock forward cannot bypass the lockout; the wall
+     * deadline is only the across-reboot fallback.
+     */
     static long lockoutRemainingMs(Context context) {
-        long until = prefs(context).getLong("locked_until_wall", 0);
-        return Math.max(0, until - System.currentTimeMillis());
+        SharedPreferences prefs = prefs(context);
+        long elapsedUntil = prefs.getLong("locked_until_elapsed", 0);
+        int boot = bootCount(context);
+        if (elapsedUntil > 0 && boot >= 0
+                && prefs.getInt("locked_boot", -1) == boot) {
+            return Math.min(MAX_LOCKOUT_MS, Math.max(0,
+                    elapsedUntil - SystemClock.elapsedRealtime()));
+        }
+        long until = prefs.getLong("locked_until_wall", 0);
+        return Math.min(MAX_LOCKOUT_MS,
+                Math.max(0, until - System.currentTimeMillis()));
     }
 
     static int failedAttempts(Context context) {
@@ -122,6 +146,10 @@ final class AppLock {
                 .putLong("locked_until_wall",
                         lockout == 0 ? 0
                                 : System.currentTimeMillis() + lockout)
+                .putLong("locked_until_elapsed",
+                        lockout == 0 ? 0
+                                : SystemClock.elapsedRealtime() + lockout)
+                .putInt("locked_boot", bootCount(context))
                 .commit();
     }
 
@@ -129,6 +157,8 @@ final class AppLock {
         prefs(context).edit()
                 .putInt("failed_attempts", 0)
                 .putLong("locked_until_wall", 0)
+                .putLong("locked_until_elapsed", 0)
+                .remove("locked_boot")
                 .commit();
     }
 
@@ -156,7 +186,8 @@ final class AppLock {
     static boolean setPin(Context context, String pin) {
         if (pin == null || pin.length() < 4 || pin.length() > 8) return false;
         for (int i = 0; i < pin.length(); i++) {
-            if (!Character.isDigit(pin.charAt(i))) return false;
+            char c = pin.charAt(i);
+            if (c < '0' || c > '9') return false;
         }
         byte[] salt = new byte[16];
         new SecureRandom().nextBytes(salt);

@@ -49,6 +49,14 @@ final class ServerSettings {
     boolean secretUnreadable;
     private String storedSecretEnc = "";
 
+    /** Carry the preserved (unreadable) ciphertext over from the
+     *  loaded settings, so saving an edited copy cannot wipe it. */
+    void inheritStoredSecret(ServerSettings other) {
+        if (other == null) return;
+        secretUnreadable = other.secretUnreadable;
+        storedSecretEnc = other.storedSecretEnc;
+    }
+
     boolean isConfigured() {
         if (endpoint.isEmpty() || secret.isEmpty()) return false;
         if (!endpoint.startsWith("https://")
@@ -146,6 +154,18 @@ final class ServerSettings {
                 + (autoSync ? " · auto-sync on" : "");
     }
 
+    /**
+     * Read one boolean preference without decrypting the secret.
+     * load() goes through AndroidKeyStore; callers that only need
+     * a toggle (auto-sync check on every project open, auto-upload
+     * check at startup) should not pay that on the UI thread.
+     */
+    static boolean prefFlag(Context context, String key,
+                            boolean fallback) {
+        return context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .getBoolean(key, fallback);
+    }
+
     static ServerSettings load(Context context) {
         SharedPreferences prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
         ServerSettings s = new ServerSettings();
@@ -229,8 +249,13 @@ final class ServerSettings {
         return generator.generateKey();
     }
 
-    /** Returns base64(iv):base64(ciphertext), or "" for an empty secret. */
-    private static String encrypt(String plain) {
+    /**
+     * Returns base64(iv):base64(ciphertext), or "" for an empty
+     * secret. Package-visible so the webhook signing secret
+     * (Integrations) gets the same AndroidKeyStore protection
+     * instead of a second, divergent implementation.
+     */
+    static String encrypt(String plain) {
         if (plain == null || plain.isEmpty()) return "";
         try {
             Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
@@ -244,7 +269,7 @@ final class ServerSettings {
         }
     }
 
-    private static String decrypt(String stored) {
+    static String decrypt(String stored) {
         if (stored == null || stored.isEmpty()) return "";
         try {
             String[] parts = stored.split(":", 2);

@@ -9,8 +9,8 @@ straight to **your own server**: create a project for the job, capture
 photos and video stamped with the date, time and GPS coordinates, add
 notes and tags, tick off a checklist, and have every capture uploaded
 automatically to a server you control — WebDAV, S3-compatible storage
-(MinIO, Backblaze B2, AWS) or a plain HTTPS endpoint. No account with
-us, no default cloud, no subscription, no trackers.
+(MinIO, Backblaze B2, AWS) or a plain HTTPS endpoint. No SiteCam
+account, no default cloud, no subscription, no trackers.
 
 It is inspired by job-site documentation tools, but built the opposite
 way round: your footage goes to your server, not somebody else's. The
@@ -18,7 +18,43 @@ only network traffic SiteCam ever makes is to the endpoint you
 configure in Server settings. Until you configure one, everything
 stays on the phone and the app works fully offline.
 
-## What it does (1.2.0)
+## Who it's for
+
+Contractors, tradespeople, site managers, inspectors and anyone else
+who has to prove what a job looked like, when, and where — and who
+would rather keep that evidence on a server they control (a Nextcloud
+box, a NAS, a MinIO/B2 bucket) than in a vendor's cloud on a
+per-seat subscription. It suits one person or a small crew sharing
+one server folder. It is not a hosted team platform: there are no
+SiteCam accounts, no real-time collaboration, no integration
+marketplace and no card payments (see [FEATURES.md](FEATURES.md) for
+the honest equivalents and non-equivalents), and share links only
+open for recipients your own server lets in.
+
+## Install
+
+Android 8.0 (API 26) or newer; release APKs are `arm64-v8a`.
+Download `SiteCam-<version>-arm64-v8a.apk` from this repository's
+GitHub Releases and open it on the phone (Android will ask you to
+allow installs from your browser/files app once — normal for an APK
+outside an app store; SiteCam is not currently on Google Play or
+F-Droid). No server is needed to start: everything works offline,
+and a server can be added later in **More → Server settings**.
+
+Updates install in place over previous versions — with one
+exception: coming from 1.1.0 or earlier, read the transition note
+under [Signing](#signing) first (backup, uninstall, install,
+restore), or Android will refuse the update. Common install and
+update problems are covered in [docs/FAQ.md](docs/FAQ.md).
+
+Honest status: 1.3.0 is verified by 93 Rust core tests, Java compile
+checks, a clean APK build and CI, plus a full code audit — it has
+**not yet had a full real-device pass** (in-app camera, GPS, sync
+against real servers, background uploads, notifications, biometric
+unlock). Screenshots will be added once that pass is done;
+placeholder images would not be honest.
+
+## What it does (1.3.0)
 
 - **Projects** — one per job, with client and site address, shown as
   cover-photo cards. Bottom navigation: Projects, Activity, a centre
@@ -159,6 +195,12 @@ stays on the phone and the app works fully offline.
 
 ## Server setup
 
+Step-by-step guides for Nextcloud, generic WebDAV, MinIO/other
+S3-compatible storage and a bearer-token HTTPS endpoint — exact
+fields, test connection, auto-upload/Wi-Fi-only and troubleshooting
+(401/403, self-signed certificates, path mistakes) — are in
+[docs/SERVER-SETUP.md](docs/SERVER-SETUP.md). The short version:
+
 SiteCam works fully offline with no server at all. When you do
 configure one, everything goes to that endpoint and nowhere else:
 captures land in `<Project>/<YYYY-MM-DD>/`, sync uses
@@ -175,7 +217,9 @@ before saving.
   and you can revoke it on its own.
 - Endpoint: `https://your-nextcloud.example.com/remote.php/dav/files/<username>/SiteCam`
   (ownCloud uses the same shape; a plain Apache/nginx DAV folder
-  is just its URL).
+  is just its URL). Create the `SiteCam` folder first — SiteCam
+  creates the project/date folders inside it, not the folder
+  itself.
 - Username: your Nextcloud username. Password: the app password.
 - SiteCam creates `<Project>/<date>/` folders with MKCOL and PUTs
   each file; two-way sync reads them back with PROPFIND/GET.
@@ -202,10 +246,15 @@ Any endpoint that accepts `PUT /<project>/<date>/<file>` with an
 work; two-way sync needs WebDAV or S3 because a write-only
 endpoint cannot be listed or read back.
 
-Prefer `https://` endpoints: `http://` is accepted for LAN
-servers but sends credentials unencrypted, and the app warns
-when you save one. Credentials are stored encrypted via
-AndroidKeyStore (AES-GCM), are bound to this phone (never in
+Auto-upload and auto-sync are **off by default** (Wi-Fi-only
+defaults on): tick **Auto-upload after capture** in Server settings
+if you want captures to go up on their own; a manual upload ignores
+the Wi-Fi-only gate. Prefer `https://` endpoints: `http://` is
+accepted for LAN servers but sends credentials unencrypted, and the
+app warns when you save one. Self-signed certificates are not
+accepted (Android system trust only, no ignore-errors switch) —
+use a publicly trusted certificate or LAN `http://`. Credentials
+are stored encrypted via AndroidKeyStore (AES-GCM), are bound to this phone (never in
 backups or exports), and are never logged.
 
 ## Privacy & permissions
@@ -215,7 +264,9 @@ third-party endpoints in the code: the only network traffic is
 to the server you configure, and until you configure one the app
 makes none. Android backup of app data is disabled; your data
 leaves the phone only via your server, a share you start, or an
-export/backup file you explicitly create.
+export/backup file you explicitly create. Full detail — data flows,
+the exact permission list, credential storage, backup behaviour and
+deletion — is in [PRIVACY.md](PRIVACY.md).
 
 | Permission | Why | If denied |
 |---|---|---|
@@ -248,9 +299,6 @@ your maps app), and the in-app camera, biometric unlock and other
 device paths still need a real-device pass — the system camera
 fallback exists precisely so a camera failure never loses a shot.
 
-Screenshots will be added once the first release has been used on a real
-device; placeholder images would not be honest.
-
 ## How it's built
 
 - `core/` — Rust crate (`sitecam-core`): domain model, stamp
@@ -259,7 +307,7 @@ device; placeholder images would not be honest.
   money/invoice totals, crew/mentions, sync conflict decisions,
   zip validation, WebDAV/S3 listing parsers, search scoring,
   capture filters, duplicate grouping, haversine/bearing, PIN
-  hashing, unit tests (50).
+  hashing, unit tests (58).
 - `app/` — thin Android shell (Java, programmatic UI)
   calling the Rust core over JNI.
 - No Gradle. `build.sh` runs cargo → aapt2 → javac → d8 → zipalign →
@@ -267,16 +315,30 @@ device; placeholder images would not be honest.
 
 ### Building
 
-You need a JDK 17, the Android SDK + NDK, and Rust with the Android
-target:
+You need a JDK 17 (`javac`/`keytool` on `PATH`), the Android SDK
+(build-tools with `aapt2`/`d8`/`zipalign`/`apksigner`, plus a
+platform `android.jar`) and NDK, Rust with the Android target, and
+`zip`. No Gradle. `build.sh` finds the SDK via `ANDROID_SDK_ROOT` /
+`ANDROID_HOME` (default `~/android-sdk`), the newest build-tools,
+platform and NDK under it unless `BUILD_TOOLS`, `PLATFORM_JAR` or
+`ANDROID_NDK_HOME` say otherwise, and reads the version from the
+manifest (`VERSION` / `VERSION_CODE` override it). The APK lands in
+`dist/SiteCam-<version>-<abi>.apk`:
 
 ```sh
 rustup target add aarch64-linux-android
-./build.sh                 # arm64-v8a APK in dist/
-ABI=x86_64 ./build.sh      # emulator ABI
+./build.sh                 # arm64-v8a APK in dist/ (phones)
+ABI=x86_64 ./build.sh      # emulator ABI (also: armeabi-v7a)
 SIGN=0 ./build.sh          # unsigned smoke build
-cd core && cargo test      # core unit tests
+cd core && cargo test      # core unit tests (58, host-side)
 ```
+
+Signing a build you intend to install over a release: see
+[Signing](#signing) — without the permanent keystore, `build.sh`
+falls back to a throwaway key with a loud warning, and that APK
+will not update over a permanent-signed install. CI
+(`.github/workflows/build.yml`) runs the core tests and the same
+`./build.sh` on every push/PR.
 
 ## Signing
 
@@ -303,8 +365,8 @@ be published.
 **Transition from 1.1.0 and earlier:** 1.0.0/1.1.0 and the first
 1.2.0 build were each signed with different throwaway keys, so
 the re-signed 1.2.0 cannot install over them. Export a backup
-first (**More → Data**), uninstall the old version, install the
-re-signed 1.2.0, then import the backup. This is the last
+first (**More → Data, backup & storage**), uninstall the old
+version, install the re-signed 1.2.0, then import the backup. This is the last
 uninstall transition; every later update installs in place.
 
 ## Versioning
@@ -315,8 +377,19 @@ version: `major*10000 + minor*100 + patch` (0.1.0 → 100 going forward;
 the initial 0.1.0 build shipped with versionCode 1 before the scheme
 was written down, and codes only ever increase from there).
 
-See [CHANGELOG.md](CHANGELOG.md), [docs/ROADMAP.md](docs/ROADMAP.md)
-and [FEATURES.md](FEATURES.md) — the honest parity matrix against
+## Documentation
+
+- [docs/SERVER-SETUP.md](docs/SERVER-SETUP.md) — Nextcloud/WebDAV,
+  MinIO/S3-compatible and HTTPS-PUT setup, step by step, with
+  troubleshooting.
+- [docs/FAQ.md](docs/FAQ.md) — installing/updating, backup/restore,
+  permissions, where data lives, integrity check, app-lock recovery
+  limits, storage cleanup.
+- [PRIVACY.md](PRIVACY.md) — data flows, exact permissions,
+  credential storage, backup behaviour, deletion.
+- [CHANGELOG.md](CHANGELOG.md) — what changed in each release.
+- [docs/ROADMAP.md](docs/ROADMAP.md) — what shipped, what is next.
+- [FEATURES.md](FEATURES.md) — the honest parity matrix against
 CompanyCam-style feature sets: what is done, what is planned for
 which release, what has an own-server/on-device equivalent, and what
 is not equivalent and why. Parity is claimed only for shipped

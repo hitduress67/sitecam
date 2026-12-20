@@ -36,6 +36,12 @@ final class UploadQueue {
     private static final Object LOCK = new Object();
     private static boolean workerRunning;
     private static volatile Runnable changeListener;
+    private static volatile boolean cancelRequested;
+
+    /** Stop the current drain after the in-flight file (FGS timeout). */
+    static void requestCancel() {
+        cancelRequested = true;
+    }
     private static final android.os.Handler RETRY_HANDLER =
             new android.os.Handler(android.os.Looper.getMainLooper());
     private static Runnable scheduledRetry;
@@ -80,7 +86,11 @@ final class UploadQueue {
 
     private static void save(Context context, JSONArray entries) {
         try {
-            ProjectStore.writeText(queueFile(context), entries.toString(2));
+            // Compact, not pretty-printed: the queue is rewritten
+            // twice per uploaded file and re-parsed on every grid
+            // build, and nobody reads it by hand. At 3,000 entries
+            // pretty-printing added ~15% bytes to both.
+            ProjectStore.writeText(queueFile(context), entries.toString());
         } catch (Exception e) {
             android.util.Log.e("SiteCam", "upload queue save failed", e);
         }
@@ -98,42 +108,71 @@ final class UploadQueue {
         if (capture == null || projectId == null) return;
         synchronized (LOCK) {
             JSONArray entries = load(context);
-            List<String> files = new ArrayList<>();
+            // Mutability follows the capture field (role), not the
+            // file name: a regenerated stamped/markup/scan/voice
+            // copy must re-upload, and an original that merely
+            // contains "_markup." in its name must not.
+            java.util.Map<String, Boolean> files =
+                    new java.util.LinkedHashMap<>();
             if (!capture.optString("file_name").trim().isEmpty()) {
-                files.add(capture.optString("file_name"));
+                files.put(capture.optString("file_name"), false);
+                files.put(capture.optString("file_name") + ".json", true);
             }
             for (String key : new String[]{"stamped_file", "markup_file",
                     "scan_file", "voice_file"}) {
                 String name = capture.optString(key);
-                if (!name.trim().isEmpty()) files.add(name);
+                if (!name.trim().isEmpty()) {
+                    Boolean prev = files.get(name);
+                    files.put(name, prev == null || prev);
+                }
             }
-            if (!capture.optString("file_name").trim().isEmpty()) {
-                files.add(capture.optString("file_name") + ".json");
+            String fingerprint =
+                    ServerSettings.load(context).fingerprint();
+            // Index once: find() per file is O(queue) each, and the
+            // queue keeps a done entry per file ever uploaded.
+            java.util.Map<String, JSONObject> byName = new HashMap<>();
+            for (int i = 0; i < entries.length(); i++) {
+                JSONObject e = entries.optJSONObject(i);
+                if (e != null && projectId.equals(e.optString("project_id"))) {
+                    byName.putIfAbsent(e.optString("file_name"), e);
+                }
             }
-            java.util.Set<String> seen = new java.util.HashSet<>();
-            for (String fileName : files) {
-                if (!seen.add(fileName)) continue;
-                JSONObject existing = find(entries, projectId, fileName);
+            for (java.util.Map.Entry<String, Boolean> file
+                    : files.entrySet()) {
+                String fileName = file.getKey();
+                boolean mutable = file.getValue();
+                JSONObject existing = byName.get(fileName);
                 if (existing != null) {
-                    boolean mutable = fileName.endsWith(".json")
-                            || fileName.contains("_markup.")
-                            || fileName.contains("_scan.")
-                            || fileName.contains("_voice.");
                     try {
-                        if (mutable && DONE.equals(
-                                existing.optString("state"))) {
+                        // Identity/date follow the current capture:
+                        // a reused file name must not upload into
+                        // the previous capture's date folder.
+                        existing.put("capture_id",
+                                capture.optString("id"));
+                        existing.put("taken_at",
+                                capture.optLong("taken_at"));
+                        boolean otherServer = !existing
+                                .optString("server_fingerprint")
+                                .isEmpty()
+                                && !fingerprint.equals(existing
+                                        .optString("server_fingerprint"));
+                        String state = existing.optString("state");
+                        if ((mutable || otherServer)
+                                && DONE.equals(state)) {
                             existing.put("state", PENDING);
                             existing.put("attempts", 0);
                             existing.put("next_retry_at", 0);
-                        } else if (mutable && UPLOADING.equals(
-                                existing.optString("state"))) {
-                            // New version arrived mid-upload: the
-                            // in-flight copy is already stale, so
-                            // queue another pass instead of letting
-                            // completion mark it done.
+                        } else if ((mutable || otherServer)
+                                && UPLOADING.equals(state)) {
+                            // New version (or new server) arrived
+                            // mid-upload: queue another pass instead
+                            // of letting completion mark it done.
                             existing.put("requeue", true);
-                        } else if (mutable && FAILED.equals(
-                                existing.optString("state"))) {
+                        } else if ((mutable || otherServer)
+                                && FAILED.equals(state)) {
+                            if (otherServer) {
+                                existing.put("attempts", 0);
+                            }
                             existing.put("next_retry_at", 0);
                         }
                     } catch (Exception ignored) {
@@ -152,6 +191,7 @@ final class UploadQueue {
                     e.put("next_retry_at", 0);
                     e.put("last_error", "");
                     entries.put(e);
+                    byName.put(fileName, e);
                 } catch (Exception ignored) {
                 }
             }
@@ -322,6 +362,46 @@ final class UploadQueue {
         }
     }
 
+    /**
+     * Batch twin of isDoneCurrent: file names in one project whose
+     * upload is confirmed done for the exact current file version
+     * on the currently configured server. One queue parse and one
+     * settings load (with its KeyStore decrypt) for the whole
+     * project — calling isDoneCurrent per grid cell re-parsed the
+     * entire queue per capture, O(captures x queue) on the UI
+     * thread, which is the single worst large-project cost in the
+     * app. Stats are per done entry in this project only.
+     */
+    static java.util.Set<String> verifiedDoneFiles(Context context,
+                                                   String projectId,
+                                                   File dir) {
+        java.util.Set<String> out = new java.util.HashSet<>();
+        if (projectId == null || dir == null) return out;
+        JSONArray entries;
+        synchronized (LOCK) {
+            entries = load(context);
+        }
+        String fingerprint = ServerSettings.load(context).fingerprint();
+        for (int i = 0; i < entries.length(); i++) {
+            JSONObject e = entries.optJSONObject(i);
+            if (e == null || !DONE.equals(e.optString("state"))
+                    || !projectId.equals(e.optString("project_id"))
+                    || !fingerprint.equals(
+                            e.optString("server_fingerprint"))) {
+                continue;
+            }
+            String fileName = e.optString("file_name");
+            File file = ProjectStore.childFile(dir, fileName);
+            if (file.isFile()
+                    && e.optLong("uploaded_size", -1) == file.length()
+                    && e.optLong("uploaded_mtime", -1)
+                            == file.lastModified()) {
+                out.add(fileName);
+            }
+        }
+        return out;
+    }
+
     /** True when any entry is waiting or failed (service worth running). */
     static boolean hasOutstanding(Context context) {
         synchronized (LOCK) {
@@ -382,6 +462,11 @@ final class UploadQueue {
      * lives, failed entries retry when due without user action.
      */
     private static void scheduleRetry(Context context, boolean force) {
+        scheduleRetry(context, force, 0);
+    }
+
+    private static void scheduleRetry(Context context, boolean force,
+                                      long minDelayMs) {
         Context app = context.getApplicationContext();
         long delayMs;
         synchronized (LOCK) {
@@ -390,19 +475,24 @@ final class UploadQueue {
             long earliest = Long.MAX_VALUE;
             for (int i = 0; i < entries.length(); i++) {
                 JSONObject e = entries.optJSONObject(i);
-                if (e == null || DONE.equals(e.optString("state"))) {
+                String state = e == null ? "" : e.optString("state");
+                if (!PENDING.equals(state) && !FAILED.equals(state)) {
                     continue;
                 }
                 earliest = Math.min(earliest,
                         e.optLong("next_retry_at"));
             }
             if (earliest == Long.MAX_VALUE) return;
-            delayMs = Math.max(5_000L,
+            delayMs = Math.max(Math.max(5_000L, minDelayMs),
                     Math.min(earliest - now, 30L * 60 * 1000));
+            if (minDelayMs > 0) delayMs = Math.max(delayMs, minDelayMs);
             if (scheduledRetry != null) {
                 RETRY_HANDLER.removeCallbacks(scheduledRetry);
             }
-            scheduledRetry = () -> process(app, force);
+            // A manual "upload now" must not bypass Wi-Fi-only
+            // minutes later when the backoff timer fires.
+            boolean retryForce = force && earliest <= now;
+            scheduledRetry = () -> process(app, retryForce);
         }
         RETRY_HANDLER.postDelayed(scheduledRetry, delayMs);
     }
@@ -449,6 +539,7 @@ final class UploadQueue {
         synchronized (LOCK) {
             if (workerRunning) return new int[]{0, 0};
             workerRunning = true;
+            cancelRequested = false;
         }
         int[] result = new int[]{0, 0};
         try {
@@ -464,14 +555,28 @@ final class UploadQueue {
         if (result[0] > 0 || result[1] > 0) {
             Notifications.uploadComplete(app, result[0], result[1]);
         }
-        if (hasOutstanding(app)) scheduleRetry(app, force);
+        if (hasOutstanding(app)) {
+            // After an FGS timeout the quota is exhausted;
+            // restarting in seconds would just time out again.
+            scheduleRetry(app, force,
+                    cancelRequested ? 30L * 60 * 1000 : 0);
+        }
         return result;
     }
 
     private static int[] drain(Context context, boolean force) {
         int[] result = new int[]{0, 0};
         java.util.Map<String, Integer> doneByProject = new HashMap<>();
+        // Project names for the server folder, loaded once per
+        // project per drain. Loading the whole project.json (every
+        // capture) just to read its name, once per uploaded file,
+        // made draining a 1,000-capture project parse ~500 KB of
+        // JSON thousands of times. A rename mid-drain applies to
+        // the next drain; files already queued keep the folder
+        // they started in, which is also more consistent.
+        java.util.Map<String, String> projectNames = new HashMap<>();
         while (true) {
+            if (cancelRequested) break;
             // Reload per file: a server/credential change mid-drain
             // must apply to the remaining files, not keep sending
             // them to the old server with the old secret.
@@ -502,7 +607,7 @@ final class UploadQueue {
             }
             if (next == null) break;
             notifyChanged();
-            boolean ok = uploadOne(context, settings, next);
+            boolean ok = uploadOne(context, settings, next, projectNames);
             if (ok) {
                 result[0]++;
                 String pid = next.optString("project_id");
@@ -518,13 +623,24 @@ final class UploadQueue {
             ActivityLog.log(context, e.getKey(), "upload",
                     "Uploaded " + e.getValue()
                             + " file(s) to your server", "");
+            // Webhook to the user's own server, if configured:
+            // one notification per project per drain, not per file.
+            JSONObject project = ProjectStore.load(context, e.getKey());
+            Integrations.fireWebhookBlocking(context,
+                    Integrations.EVENT_UPLOAD_COMPLETE,
+                    e.getKey(),
+                    project == null ? "" : project.optString("name"),
+                    "Uploaded " + e.getValue()
+                            + " file(s) to your server",
+                    "");
         }
         return result;
     }
 
     private static boolean uploadOne(Context context,
                                      ServerSettings settings,
-                                     JSONObject entry) {
+                                     JSONObject entry,
+                                     java.util.Map<String, String> projectNames) {
         String projectId = entry.optString("project_id");
         String fileName = entry.optString("file_name");
         String error = null;
@@ -535,9 +651,13 @@ final class UploadQueue {
         long sizeBefore = file.isFile() ? file.length() : -1;
         long mtimeBefore = file.isFile() ? file.lastModified() : -1;
         try {
-            JSONObject project = ProjectStore.load(context, projectId);
-            String projectName = project == null ? projectId
-                    : project.optString("name", projectId);
+            String projectName = projectNames.get(projectId);
+            if (projectName == null) {
+                JSONObject project = ProjectStore.load(context, projectId);
+                projectName = project == null ? projectId
+                        : project.optString("name", projectId);
+                projectNames.put(projectId, projectName);
+            }
             if (!file.isFile()) {
                 missing = true;
                 error = "file missing on phone";
@@ -558,6 +678,13 @@ final class UploadQueue {
             JSONArray entries = load(context);
             JSONObject stored = find(entries, projectId, fileName);
             if (stored == null) return error == null;
+            if (!entry.optString("id").isEmpty()
+                    && !entry.optString("id")
+                            .equals(stored.optString("id"))) {
+                // Entry was deleted and recreated mid-upload; the
+                // new entry still needs its own upload.
+                return error == null;
+            }
             try {
                 if (missing) {
                     // The local file is gone (capture deleted):

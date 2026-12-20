@@ -43,6 +43,9 @@ public class WalkthroughActivity extends Activity {
     private int index;
     private boolean playing;
     private ZoomImageView image;
+    /** Bitmap currently shown; recycled when replaced (slideshow
+     *  advance every 3 s otherwise piles up 2048px decodes). */
+    private Bitmap shownBitmap;
     private TextView caption;
     private Button playButton;
     private Button prevButton;
@@ -84,17 +87,20 @@ public class WalkthroughActivity extends Activity {
             sequenceName = sequence.optString("name");
             JSONArray ids = sequence.optJSONArray("capture_ids");
             Set<String> seen = new HashSet<>();
+            java.util.Map<String, JSONObject> byId =
+                    ProjectStore.captureIndex(project);
             if (ids != null) {
                 for (int i = 0; i < ids.length(); i++) {
                     String id = ids.optString(i);
                     if (id.isEmpty() || !seen.add(id)) continue;
-                    JSONObject c = ProjectStore.findCapture(project, id);
+                    JSONObject c = byId.get(id);
                     if (c != null) captures.add(c);
                 }
             }
         }
         if (captures.isEmpty()) {
-            Toast.makeText(this, "Walkthrough has no captures to show.",
+            Toast.makeText(this, "This walkthrough is empty — add captures "
+                    + "to it from the project Photos tab.",
                     Toast.LENGTH_LONG).show();
             finish();
             return;
@@ -107,7 +113,8 @@ public class WalkthroughActivity extends Activity {
         title.setText("Walkthrough: " + sequenceName);
         title.setTextColor(TEXT);
         title.setTextSize(18);
-        title.setPadding(24, 16, 24, 8);
+        title.setPadding(Ui.dp(this, 16), Ui.dp(this, 16),
+                Ui.dp(this, 16), Ui.dp(this, 4));
         root.addView(title);
 
         image = new ZoomImageView(this);
@@ -120,7 +127,9 @@ public class WalkthroughActivity extends Activity {
 
         caption = new TextView(this);
         caption.setTextColor(MUTED);
-        caption.setPadding(24, 12, 24, 12);
+        caption.setPadding(Ui.dp(this, 16), Ui.dp(this, 8),
+                Ui.dp(this, 16), Ui.dp(this, 8));
+        caption.setTextSize(15);
         root.addView(caption);
 
         playVideoButton = button("▶ Play video", v -> playCurrentVideo());
@@ -128,7 +137,7 @@ public class WalkthroughActivity extends Activity {
         LinearLayout.LayoutParams playLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT);
-        playLp.setMargins(24, 0, 24, 8);
+        playLp.setMargins(Ui.dp(this, 16), 0, Ui.dp(this, 16), Ui.dp(this, 8));
         playVideoButton.setLayoutParams(playLp);
         playVideoButton.setVisibility(android.view.View.GONE);
         root.addView(playVideoButton);
@@ -157,7 +166,8 @@ public class WalkthroughActivity extends Activity {
     private void playCurrentVideo() {
         if (index < 0 || index >= captures.size()) return;
         JSONObject capture = captures.get(index);
-        File file = new File(ProjectStore.projectDir(this, projectId),
+        File file = ProjectStore.childFile(
+                ProjectStore.projectDir(this, projectId),
                 capture.optString("file_name"));
         if (!file.exists() || file.length() == 0) {
             Toast.makeText(this, "Video file is not on this phone "
@@ -175,7 +185,8 @@ public class WalkthroughActivity extends Activity {
             AppLock.beginExternalActivity();
             startActivity(intent);
         } catch (Exception e) {
-            Toast.makeText(this, "No video player found.",
+            Toast.makeText(this, "No video player app found. Install one, "
+                    + "then tap Play video again.",
                     Toast.LENGTH_LONG).show();
         }
     }
@@ -183,12 +194,19 @@ public class WalkthroughActivity extends Activity {
     private Button button(String label, android.view.View.OnClickListener click) {
         Button b = new Button(this);
         b.setText(label);
+        b.setAllCaps(false);
+        b.setTextSize(15);
         b.setTextColor(TEXT);
         b.setBackgroundColor(CARD);
+        b.setMinHeight(Ui.dp(this, 52));
+        b.setMinimumHeight(Ui.dp(this, 52));
+        b.setContentDescription(label.replace("← ", "")
+                .replace(" →", "").replace("▶ ", ""));
         b.setOnClickListener(click);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
-        lp.setMargins(4, 8, 4, 16);
+        lp.setMargins(Ui.dp(this, 4), Ui.dp(this, 6),
+                Ui.dp(this, 4), Ui.dp(this, 16));
         b.setLayoutParams(lp);
         return b;
     }
@@ -245,20 +263,27 @@ public class WalkthroughActivity extends Activity {
         if (!playing) updatePlayLabel();
         // Never leave the previous capture under this caption.
         image.setImageBitmap(null);
+        if (shownBitmap != null && !shownBitmap.isRecycled()) {
+            shownBitmap.recycle();
+        }
+        shownBitmap = null;
         File file = ProjectStore.displayFile(this, projectId, capture);
         new Thread(() -> {
             Bitmap bitmap = isVideo ? PhotoFiles.videoFrame(file, 1280)
                     : PhotoFiles.decodeDownsampled(file, 2048);
             runOnUiThread(() -> {
-                if (isFinishing() || isDestroyed()) return;
-                if (index < captures.size()
+                if (!isFinishing() && !isDestroyed()
+                        && index < captures.size()
                         && captureId.equals(captures.get(index).optString("id"))) {
                     if (bitmap != null) {
+                        shownBitmap = bitmap;
                         image.setImageBitmap(bitmap);
                     } else {
                         caption.setText(caption.getText()
                                 + "\n(Could not load this capture.)");
                     }
+                } else if (bitmap != null && !bitmap.isRecycled()) {
+                    bitmap.recycle();
                 }
             });
         }).start();
@@ -273,6 +298,10 @@ public class WalkthroughActivity extends Activity {
     @Override
     protected void onDestroy() {
         handler.removeCallbacks(advance);
+        if (shownBitmap != null && !shownBitmap.isRecycled()) {
+            shownBitmap.recycle();
+        }
+        shownBitmap = null;
         super.onDestroy();
     }
 }

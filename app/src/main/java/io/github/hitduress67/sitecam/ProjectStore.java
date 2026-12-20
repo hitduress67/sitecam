@@ -95,68 +95,109 @@ final class ProjectStore {
      * A successful backup read heals the main file.
      */
     static JSONObject readJsonObject(File f) {
-        String text = readJsonText(f, true);
-        if (text == null) return null;
-        try {
-            return new JSONObject(text);
-        } catch (Exception e) {
-            return null;
-        }
+        Object parsed = readJson(f, true);
+        return parsed instanceof JSONObject ? (JSONObject) parsed : null;
     }
 
     /** JSONArray twin of {@link #readJsonObject(File)}; null if absent/corrupt. */
     static JSONArray readJsonArray(File f) {
-        String text = readJsonText(f, false);
-        if (text == null) return null;
-        try {
-            return new JSONArray(text);
-        } catch (Exception e) {
-            return null;
-        }
+        Object parsed = readJson(f, false);
+        return parsed instanceof JSONArray ? (JSONArray) parsed : null;
     }
 
-    private static String readJsonText(File f, boolean object) {
-        String text = f.exists() ? tryReadJson(f, object) : null;
-        if (text != null) return text;
+    /**
+     * Parse once and return the object. The previous shape parsed
+     * the whole file to validate it, then parsed it again for the
+     * caller — on a 1,000-capture project.json (or a multi-thousand
+     * entry upload queue) that doubled the most expensive step of
+     * every screen build and every queue state change.
+     */
+    private static Object readJson(File f, boolean object) {
+        Object parsed = f.exists() ? tryParseJson(f, object) : null;
+        if (parsed != null) return parsed;
         // Main file corrupt, wrong JSON type, or missing entirely
         // (deleted/quarantined): the .bak copy is the recovery path
         // in every case, not only when the main file exists.
         File bak = new File(f.getParentFile(), f.getName() + ".bak");
-        String bakText = bak.exists() ? tryReadJson(bak, object) : null;
-        if (bakText != null) {
+        String bakText = null;
+        if (bak.exists()) {
             try {
-                writeText(f, bakText); // heal the main file
+                if (bak.length() <= MAX_JSON_BYTES) {
+                    bakText = readText(bak);
+                }
             } catch (Exception ignored) {
             }
-            return bakText;
+        }
+        if (bakText != null) {
+            Object healed = parseJsonText(bakText, object);
+            if (healed != null) {
+                try {
+                    writeText(f, bakText); // heal the main file
+                } catch (Exception ignored) {
+                }
+                return healed;
+            }
         }
         if (f.exists()) quarantine(f);
         return null;
     }
 
-    /** File text if it parses as the expected JSON type, else null. */
-    private static String tryReadJson(File f) {
-        return tryReadJson(f, null);
-    }
-
-    private static String tryReadJson(File f, Boolean object) {
+    private static Object tryParseJson(File f, boolean object) {
         try {
             if (f.length() > MAX_JSON_BYTES) return null;
-            String text = readText(f);
+            return parseJsonText(readText(f), object);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private static Object parseJsonText(String text, boolean object) {
+        try {
             String trimmed = text.trim();
             if (trimmed.isEmpty()) return null;
             if (trimmed.startsWith("{")) {
-                if (Boolean.FALSE.equals(object)) return null;
-                new JSONObject(trimmed);
-            } else if (trimmed.startsWith("[")) {
-                if (Boolean.TRUE.equals(object)) return null;
-                new JSONArray(trimmed);
-            } else {
-                return null;
+                return object ? new JSONObject(trimmed) : null;
             }
-            return text;
+            if (trimmed.startsWith("[")) {
+                return object ? null : new JSONArray(trimmed);
+            }
+            return null;
         } catch (Exception e) {
             return null;
+        }
+    }
+
+    /**
+     * Cheap "is this plausibly a complete JSON document" sniff for
+     * the .bak refresh in writeText: first/last non-whitespace
+     * bytes only. Fully parsing the previous project.json/queue
+     * before every save cost as much as the save itself; the file
+     * is only ever replaced atomically, so a matching head/tail
+     * pair is enough to decide it is worth backing up, and a
+     * truncated file (mismatched tail) still cannot overwrite a
+     * good .bak.
+     */
+    private static boolean looksLikeJson(File f) {
+        try (java.io.RandomAccessFile raf =
+                     new java.io.RandomAccessFile(f, "r")) {
+            long len = raf.length();
+            if (len < 2) return false;
+            int head = -1;
+            for (long i = 0; i < Math.min(len, 64); i++) {
+                raf.seek(i);
+                int b = raf.read();
+                if (b > ' ') { head = b; break; }
+            }
+            int tail = -1;
+            for (long i = len - 1; i >= Math.max(0, len - 64); i--) {
+                raf.seek(i);
+                int b = raf.read();
+                if (b > ' ') { tail = b; break; }
+            }
+            return (head == '{' && tail == '}')
+                    || (head == '[' && tail == ']');
+        } catch (Exception e) {
+            return false;
         }
     }
 
@@ -240,9 +281,13 @@ final class ProjectStore {
     }
 
     static String readText(File f) throws Exception {
+        // Pre-size to the file: a multi-MB project.json otherwise
+        // re-copies through every ByteArrayOutputStream doubling.
+        int capacity = (int) Math.min(
+                Math.max(8192, f.length()), MAX_JSON_BYTES);
         try (FileInputStream in = new FileInputStream(f);
-             ByteArrayOutputStream buf = new ByteArrayOutputStream()) {
-            byte[] chunk = new byte[8192];
+             ByteArrayOutputStream buf = new ByteArrayOutputStream(capacity)) {
+            byte[] chunk = new byte[65536];
             int n;
             while ((n = in.read(chunk)) > 0) {
                 buf.write(chunk, 0, n);
@@ -280,7 +325,7 @@ final class ProjectStore {
                 }
             }
             if (f.getName().endsWith(".json") && f.exists() && f.length() > 0
-                    && tryReadJson(f) != null) {
+                    && looksLikeJson(f)) {
                 // Refresh .bak atomically too: a crash while copying
                 // must not destroy the previous good backup.
                 File bak = new File(dir, f.getName() + ".bak");
@@ -425,6 +470,26 @@ final class ProjectStore {
             if (c != null && captureId.equals(c.optString("id"))) return c;
         }
         return null;
+    }
+
+    /**
+     * Capture id -> capture, built once. Loops that resolve many
+     * ids (photo grid, PDF report, timeline, walkthrough) must use
+     * this instead of findCapture per id, which is O(captures^2)
+     * on a large project. First capture wins on duplicate ids,
+     * matching findCapture.
+     */
+    static java.util.Map<String, JSONObject> captureIndex(JSONObject project) {
+        java.util.Map<String, JSONObject> index = new java.util.HashMap<>();
+        JSONArray captures = project == null
+                ? null : project.optJSONArray("captures");
+        if (captures != null) {
+            for (int i = 0; i < captures.length(); i++) {
+                JSONObject c = captures.optJSONObject(i);
+                if (c != null) index.putIfAbsent(c.optString("id"), c);
+            }
+        }
+        return index;
     }
 
     static JSONArray parseTags(String csv) {
@@ -578,18 +643,20 @@ final class ProjectStore {
                 // Delete files only when no surviving capture still
                 // references the same name (duplicate imports can
                 // share a file name).
+                File dir = projectDir(context, projectId);
                 java.util.Set<String> stillUsed = new java.util.HashSet<>();
                 for (int j = 0; j < captures.length(); j++) {
                     JSONObject other = captures.optJSONObject(j);
                     if (other == null) continue;
-                    stillUsed.add(other.optString("file_name"));
+                    stillUsed.add(childFile(dir,
+                            other.optString("file_name")).getName());
                     for (String key : new String[]{"stamped_file",
                             "markup_file", "scan_file", "voice_file",
                             "thumbnail_file"}) {
-                        stillUsed.add(other.optString(key));
+                        stillUsed.add(childFile(dir,
+                                other.optString(key)).getName());
                     }
                 }
-                File dir = projectDir(context, projectId);
                 java.util.List<String> names = new java.util.ArrayList<>();
                 names.add(c.optString("file_name"));
                 for (String key : new String[]{"stamped_file",
@@ -598,12 +665,14 @@ final class ProjectStore {
                     names.add(c.optString(key));
                 }
                 for (String name : names) {
-                    if (!name.trim().isEmpty() && !stillUsed.contains(name)) {
+                    if (!name.trim().isEmpty() && !stillUsed.contains(
+                            childFile(dir, name).getName())) {
                         deleteQuietly(childFile(dir, name));
                     }
                 }
                 String sidecar = c.optString("file_name") + ".json";
-                if (!stillUsed.contains(c.optString("file_name"))) {
+                if (!stillUsed.contains(childFile(dir,
+                        c.optString("file_name")).getName())) {
                     deleteQuietly(childFile(dir, sidecar));
                     deleteQuietly(childFile(dir, sidecar + ".bak"));
                 }

@@ -22,8 +22,17 @@ final class PhotoFiles {
     private PhotoFiles() {}
 
     /** IMG_1.jpg -> IMG_1_stamped.jpg (mirrors the Rust core helper). */
+    private static String baseName(String fileName) {
+        if (fileName == null) return "capture.jpg";
+        int slash = Math.max(fileName.lastIndexOf('/'),
+                fileName.lastIndexOf('\\'));
+        if (slash >= 0) fileName = fileName.substring(slash + 1);
+        return fileName.isEmpty() || ".".equals(fileName)
+                || "..".equals(fileName) ? "capture.jpg" : fileName;
+    }
+
     static String stampedName(String fileName) {
-        if (fileName == null || fileName.isEmpty()) fileName = "capture.jpg";
+        fileName = baseName(fileName);
         int dot = fileName.lastIndexOf('.');
         if (dot > 0 && dot < fileName.length() - 1) {
             return fileName.substring(0, dot) + "_stamped" + fileName.substring(dot);
@@ -32,7 +41,7 @@ final class PhotoFiles {
     }
 
     private static String derivedName(String fileName, String suffix, String ext) {
-        if (fileName == null || fileName.isEmpty()) fileName = "capture.jpg";
+        fileName = baseName(fileName);
         int dot = fileName.lastIndexOf('.');
         if (dot > 0) return fileName.substring(0, dot) + suffix + "." + ext;
         return fileName + suffix + "." + ext;
@@ -108,6 +117,17 @@ final class PhotoFiles {
      * applying EXIF orientation. Null if the file cannot be decoded.
      */
     static Bitmap decodeDownsampled(File file, int maxDim) {
+        return decodeDownsampled(file, maxDim, false);
+    }
+
+    /**
+     * As above; {@code mutable} asks for a bitmap the caller can
+     * draw into (stamp burn-in), avoiding a second full-size copy
+     * — at 2560px that copy was another ~20 MB held alongside the
+     * decode. The result is not guaranteed mutable (EXIF rotation
+     * may produce an immutable bitmap); check isMutable().
+     */
+    static Bitmap decodeDownsampled(File file, int maxDim, boolean mutable) {
         if (file == null || maxDim <= 0 || !file.exists()) return null;
         BitmapFactory.Options bounds = new BitmapFactory.Options();
         bounds.inJustDecodeBounds = true;
@@ -119,15 +139,26 @@ final class PhotoFiles {
         // in markup/viewer on large-sensor phones.
         int longest = Math.max(bounds.outWidth, bounds.outHeight);
         int sample = 1;
-        while (sample < 64
+        while (sample < 1024
                 && longest / (sample * 2) >= maxDim * 3 / 4) {
             sample *= 2;
         }
-        BitmapFactory.Options opts = new BitmapFactory.Options();
-        opts.inSampleSize = sample;
-        Bitmap bitmap = BitmapFactory.decodeFile(file.getAbsolutePath(), opts);
-        if (bitmap == null) return null;
-        return applyExifOrientation(file, bitmap);
+        // Under memory pressure a smaller decode beats a crash:
+        // retry at half size, then quarter, before giving up.
+        for (int attempt = 0; attempt < 3; attempt++) {
+            try {
+                BitmapFactory.Options opts = new BitmapFactory.Options();
+                opts.inSampleSize = sample << attempt;
+                opts.inMutable = mutable;
+                Bitmap bitmap = BitmapFactory.decodeFile(
+                        file.getAbsolutePath(), opts);
+                if (bitmap == null) return null;
+                return applyExifOrientation(file, bitmap);
+            } catch (OutOfMemoryError e) {
+                if (attempt == 2) return null;
+            }
+        }
+        return null;
     }
 
     private static Bitmap applyExifOrientation(File file, Bitmap bitmap) {
@@ -181,7 +212,8 @@ final class PhotoFiles {
             retriever.setDataSource(file.getAbsolutePath());
             String duration = retriever.extractMetadata(
                     MediaMetadataRetriever.METADATA_KEY_DURATION);
-            return duration == null ? 0 : Long.parseLong(duration);
+            return duration == null ? 0
+                    : Math.max(0L, Long.parseLong(duration));
         } catch (Exception e) {
             return 0;
         } finally {
@@ -207,7 +239,8 @@ final class PhotoFiles {
                 if (d != null) durationMs = Long.parseLong(d);
             } catch (Exception ignored) {
             }
-            long atUs = Math.min(1_000_000L, durationMs * 500L);
+            long atUs = Math.max(0L,
+                    Math.min(1_000_000L, durationMs * 500L));
             Bitmap frame;
             if (Build.VERSION.SDK_INT >= 27) {
                 // Preserve aspect: passing maxDim for both sides
@@ -249,7 +282,7 @@ final class PhotoFiles {
                 return scaled;
             }
             return frame;
-        } catch (Exception e) {
+        } catch (Exception | OutOfMemoryError e) {
             return null;
         } finally {
             try {
@@ -277,9 +310,13 @@ final class PhotoFiles {
     static boolean burnStamp(File original, File stamped, String stampText) {
         if (original == null || stamped == null) return false;
         if (stampText == null) stampText = "";
-        Bitmap decoded = decodeDownsampled(original, 2560);
+        Bitmap decoded = decodeDownsampled(original, 2560, true);
         if (decoded == null) return false;
-        Bitmap canvasBitmap = decoded.copy(Bitmap.Config.ARGB_8888, true);
+        // Draw into the decode itself when it is mutable (the
+        // common no-rotation case); copy only when EXIF rotation
+        // handed back an immutable bitmap.
+        Bitmap canvasBitmap = decoded.isMutable() ? decoded
+                : decoded.copy(Bitmap.Config.ARGB_8888, true);
         if (decoded != canvasBitmap) decoded.recycle();
         if (canvasBitmap == null) return false;
         try {
@@ -290,8 +327,10 @@ final class PhotoFiles {
             Paint text = new Paint(Paint.ANTI_ALIAS_FLAG);
             text.setColor(Color.WHITE);
             text.setTypeface(Typeface.create(Typeface.MONOSPACE, Typeface.BOLD));
-            float pad = Math.max(16f, width * 0.02f);
-            float size = Math.max(24f, width / 30f);
+            float pad = Math.min(Math.max(16f, width * 0.02f),
+                    Math.max(1f, width / 4f));
+            float size = Math.min(Math.max(24f, width / 30f),
+                    Math.max(10f, height / 4f));
             text.setTextSize(size);
             while (text.measureText(stampText) > width - 2 * pad && size > 14f) {
                 size *= 0.92f;
@@ -306,8 +345,8 @@ final class PhotoFiles {
                         android.text.TextUtils.TruncateAt.END).toString();
             }
 
-            float barHeight = size * 2.2f;
-            float barTop = height - barHeight;
+            float barHeight = Math.min(height, size * 2.2f);
+            float barTop = Math.max(0f, height - barHeight);
             Paint bar = new Paint();
             bar.setColor(Color.argb(175, 0, 0, 0));
             canvas.drawRect(0, barTop, width, height, bar);
@@ -318,7 +357,7 @@ final class PhotoFiles {
             canvas.drawText(stampText, pad, baseline, text);
 
             return writeJpeg(canvasBitmap, stamped, 90);
-        } catch (Exception e) {
+        } catch (Exception | OutOfMemoryError e) {
             return false;
         } finally {
             canvasBitmap.recycle();

@@ -26,7 +26,7 @@ targeted) · **Equivalent** (different mechanism, same job) ·
 | Markup/annotation (pen, arrows/shapes, text, colours, undo) | Done 0.3.0 (pen, arrow, rectangle, circle, text, colours, stroke width, undo/redo, clear; `<name>_markup.jpg` copy) |
 | Voice notes + speech-to-text | Done 0.3.0 as Equivalent: voice notes recorded/played in-app; transcript via Android speech recogniser with offline recognition requested — availability and on-device processing depend on the device's recogniser service, no cloud AI from SiteCam |
 | Document scanning (crop/enhance) | Done 0.3.0 (rectangular corner crop, rotate, grayscale + contrast enhance; no perspective correction) |
-| On-device OCR of scanned docs | Not equivalent at 1.0: no licence-compatible on-device OCR engine is bundled (Android has no built-in OCR API without ML Kit). Equivalent for now: manual document-text field stored/shown/reported. Revisit if a suitable engine fits |
+| On-device OCR of scanned docs | Not equivalent at 1.3.0: evaluated again — Tesseract is licence-compatible but multi-MB native + build-system change, ML Kit is proprietary/Play-services with usage logging; neither fits the lean no-tracker model. Manual document-text field remains the equivalent; revisit as a deliberate optional flavour |
 | Barcode/QR scanning | Done 0.3.0 as Equivalent: scan via an installed scanner app (ZXing intent) or manual entry, stored on the capture. ZXing core was not vendored — a bundled engine plus camera pipeline was judged too heavy/risky to ship untested; revisit later |
 | Measurement notes (manual dimensions on photo) | Done 0.3.0 (dimension lines in markup, manual value + unit, stored in metadata, shown in viewer/report; no photo-based estimation) |
 | Walkthrough sequences | Done 0.3.0 (named ordered sequences, reorder, slideshow player with auto-advance; not rendered to a video file) |
@@ -58,8 +58,8 @@ targeted) · **Equivalent** (different mechanism, same job) ·
 | Share links | Done 0.5.0 as Equivalent: capture/report/invoice/project-folder links to files on your own server, same access honesty |
 | Local notifications (upload/sync) | Done 0.5.0 (channels, POST_NOTIFICATIONS graceful) |
 | Activity log | Done 0.5.0 (project feed: capture/comment/checklist/form/invoice/upload/sync/share; newest 500) |
-| CompanyCam's 60+ third-party integrations | Not equivalent: no proprietary integration marketplace; WebDAV/S3/HTTPS + export formats are the integration surface |
-| CompanyCam cloud AI (auto-tagging etc.) | Not equivalent: no cloud AI; on-device speech/OCR equivalents where feasible |
+| CompanyCam's 60+ third-party integrations | Done 1.3.0 as Equivalent: no proprietary marketplace; CSV/JSON/.ics export, calendar intent, signed webhook to your own server, WebDAV/S3/HTTPS are the integration surface |
+| CompanyCam cloud AI (auto-tagging etc.) | Done 1.3.0 as Equivalent: no cloud; on-device blur warning, near-duplicate detection, auto-tag suggestions and smart project summary computed locally |
 
 ## Reports & documents
 
@@ -137,10 +137,24 @@ targeted) · **Equivalent** (different mechanism, same job) ·
   camera, GPS, sync against real WebDAV/S3 servers, background
   uploads, notifications and biometric unlock still need that
   pass, and screenshots wait for it too.
+- **1.1.0 "Look"** (shipped 2026-12-20): light, photo-first UI
+  redesign and new logo; every 1.0 feature retained.
+- **1.2.0 "Fixes"** (shipped 2026-12-20): full fault audit of every
+  feature with everything found fixed; permanent release signing
+  (re-signed 2026-12-20, fingerprint in README "Signing"). Verified
+  by 58 Rust core tests, Java compile checks, a clean APK build and
+  CI — **not yet verified on a real device**; screenshots wait for
+  that pass.
+- **1.3.0 "Hive"** (shipped 2026-12-20): swarm release — second
+  fault hunt (~60 more faults fixed), UX plain-English pass,
+  CSV/JSON/.ics export + signed webhook + due dates, on-device
+  blur/near-duplicate/auto-tag/smart-summary, large-project
+  performance (grid pagination, single-parse JSON, upload
+  batching), 93 Rust tests + verification scripts/CI, server
+  setup/FAQ/privacy docs. Not yet verified on a real device.
 - Every row above is Done, Equivalent or honestly Not-equivalent
-  at 1.0 (65 rows: 55 Done, 6 Done as Equivalent, 4 Not
-  equivalent). The non-equivalents are bundled OCR, the
-  third-party integrations marketplace, cloud AI and card
+  (65 rows at 1.3.0: 55 Done, 8 Done as Equivalent, 2 Not
+  equivalent). The non-equivalents are bundled OCR and card
   payments; the equivalents carry their own stated limits
   (barcode via scanner app, map without bundled tiles, voice
   transcription via the device recogniser, crew/share/client

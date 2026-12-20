@@ -54,6 +54,10 @@ public class PhotoViewerActivity extends Activity {
     private final List<JSONObject> captures = new ArrayList<>(); // newest first
     private int index;
     private ZoomImageView image;
+    /** Bitmap currently in {@link #image}; recycled when replaced
+     *  so swiping through captures does not pile up 2048px decodes
+     *  (~13 MB each) waiting for GC. */
+    private Bitmap shownBitmap;
     private TextView stampView;
     private TextView infoView;
     private Button playButton;
@@ -159,7 +163,8 @@ public class PhotoViewerActivity extends Activity {
                 AppLock.beginExternalActivity();
                 startActivity(intent);
             } catch (Exception e) {
-                Toast.makeText(this, "No video player found.",
+                Toast.makeText(this, "No video player app found. Install one, "
+                            + "then tap Play video again.",
                         Toast.LENGTH_LONG).show();
             }
         });
@@ -259,7 +264,8 @@ public class PhotoViewerActivity extends Activity {
 
         reload(captureId);
         if (captures.isEmpty()) {
-            Toast.makeText(this, "No captures to show.", Toast.LENGTH_LONG).show();
+            Toast.makeText(this, "No captures to show — take a photo in "
+                    + "the project first.", Toast.LENGTH_LONG).show();
             finish();
         }
     }
@@ -402,9 +408,18 @@ public class PhotoViewerActivity extends Activity {
                 }
             }
         }
+        if (capture.has("sharpness") && !capture.isNull("sharpness")) {
+            double sharpness = capture.optDouble("sharpness");
+            info.append("\nSharpness score ")
+                    .append(Math.round(sharpness))
+                    .append(sharpness < 100
+                            ? " · ⚠ may be blurry / low detail"
+                            : " · looks sharp");
+        }
         String hash = capture.optString("sha256");
         if (hash.length() >= 12) {
-            info.append("\nOriginal SHA-256 ").append(hash.substring(0, 12)).append("…");
+            info.append("\nFile fingerprint (SHA-256) ")
+                    .append(hash.substring(0, 12)).append("…");
         }
         infoView.setText(info.toString());
 
@@ -426,17 +441,29 @@ public class PhotoViewerActivity extends Activity {
                 ? android.view.View.VISIBLE : android.view.View.GONE);
         // Never leave the previous capture under this stamp/info.
         image.setImageBitmap(null);
+        if (shownBitmap != null && !shownBitmap.isRecycled()) {
+            shownBitmap.recycle();
+        }
+        shownBitmap = null;
         File file = ProjectStore.displayFile(this, projectId, capture);
         new Thread(() -> {
             Bitmap bitmap = isVideo ? PhotoFiles.videoFrame(file, 1280)
                     : PhotoFiles.decodeDownsampled(file, 2048);
             runOnUiThread(() -> {
-                if (isFinishing() || isDestroyed()) return;
                 JSONObject now = current();
-                if (now != null && captureId.equals(now.optString("id"))) {
-                    if (bitmap != null) image.setImageBitmap(bitmap);
-                    else Toast.makeText(this, "Could not decode photo.",
-                            Toast.LENGTH_LONG).show();
+                if (!isFinishing() && !isDestroyed() && now != null
+                        && captureId.equals(now.optString("id"))) {
+                    if (bitmap != null) {
+                        shownBitmap = bitmap;
+                        image.setImageBitmap(bitmap);
+                    } else {
+                        Toast.makeText(this, "Could not open this photo. It may still be on your server — check Data & storage.",
+                                Toast.LENGTH_LONG).show();
+                    }
+                } else if (bitmap != null && !bitmap.isRecycled()) {
+                    // Stale decode (user swiped on, or screen gone):
+                    // free it now instead of leaving it to GC.
+                    bitmap.recycle();
                 }
             });
         }).start();
@@ -553,7 +580,8 @@ public class PhotoViewerActivity extends Activity {
         String voiceName = PhotoFiles.voiceName(capture.optString("file_name"));
         // Record to a temp file: Discard / too-short must keep any
         // previous voice note, not delete it.
-        recordingFile = new File(ProjectStore.projectDir(this, projectId),
+        recordingFile = ProjectStore.childFile(
+                ProjectStore.projectDir(this, projectId),
                 voiceName + ".tmp");
         recordingCaptureId = capture.optString("id");
         try {
@@ -661,7 +689,7 @@ public class PhotoViewerActivity extends Activity {
             toast("No voice note on this capture yet.");
             return;
         }
-        File file = new File(ProjectStore.projectDir(this, projectId), voice);
+        File file = ProjectStore.childFile(ProjectStore.projectDir(this, projectId), voice);
         if (!file.exists()) {
             toast("Voice note file is missing.");
             return;
@@ -701,7 +729,7 @@ public class PhotoViewerActivity extends Activity {
         String voice = capture.optString("voice_file");
         stopPlayback();
         if (!voice.trim().isEmpty()) {
-            new File(ProjectStore.projectDir(this, projectId), voice).delete();
+            ProjectStore.childFile(ProjectStore.projectDir(this, projectId), voice).delete();
         }
         boolean ok = false;
         try {
@@ -1046,6 +1074,10 @@ public class PhotoViewerActivity extends Activity {
             recordingFile = null;
         }
         stopPlayback();
+        if (shownBitmap != null && !shownBitmap.isRecycled()) {
+            shownBitmap.recycle();
+        }
+        shownBitmap = null;
         super.onDestroy();
     }
 }

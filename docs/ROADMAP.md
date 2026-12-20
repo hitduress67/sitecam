@@ -16,8 +16,10 @@ Codenames are assigned when a release is cut.
 ## 0.2.x — Upload hardening
 - [x] Background upload service (shipped in 0.5.0 as a dataSync
       foreground service with in-process fallback).
-- Stream large files on the S3 path instead of loading them in memory.
-- Real-device pass over camera intents, GPS and server types.
+- [x] Stream large files on the S3 path instead of loading them in
+      memory (shipped in 1.0.0).
+- [ ] Real-device pass over camera intents, GPS and server types —
+      still outstanding (see Post-1.0).
 
 ## 0.3 — Markup ✓ done (0.3.0, 2026-12-20)
 - [x] Markup/annotation: pen, arrow, rectangle, circle, text,
@@ -91,11 +93,18 @@ Codenames are assigned when a release is cut.
       servers, background uploads, notifications, biometric
       unlock. Screenshots from a real device wait for this too.
 
+## 1.1 / 1.2 — Look / Fixes ✓ done (1.1.0, 1.2.0, 2026-12-20)
+- [x] Light, photo-first UI redesign, new logo (1.1.0).
+- [x] Full fault audit of every feature, everything found fixed
+      (1.2.0).
+- [x] A long-lived release signing key and a documented upgrade
+      path, replacing the throwaway CI keystore (1.2.0 re-signed;
+      one backup/uninstall/restore transition from 1.1.0 and
+      earlier, in-place updates after that).
+
 ## Post-1.0 — candidates, in rough order
 - Real-device pass and fixes from it (the 1.0 release checklist
   is the test plan); screenshots once it passes.
-- A long-lived release signing key and a documented upgrade
-  path, replacing the throwaway CI keystore.
 - Bundled barcode engine and/or OCR if a licence-compatible,
   size-sane engine can be shipped and device-tested — the two
   documented equivalents most worth closing.

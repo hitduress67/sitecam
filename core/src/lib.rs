@@ -10,37 +10,73 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-pub const VERSION: &str = "1.0.0";
-pub const CODENAME: &str = "Site Ready";
+/// Derived from Cargo.toml so the version reported in reports and
+/// the About screen can never drift from the shipped release.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const CODENAME: &str = "Hive";
 
 pub fn version_string() -> String {
     format!("SiteCam {VERSION} \"{CODENAME}\" (core)")
 }
 
-
 /// Tolerant deserialisers for old/hand-edited JSON: a JSON null in a
 /// string/number/list field reads as the default instead of failing
 /// the whole document (reports must not die on one null note).
 fn de_null_string<'de, D>(d: D) -> Result<String, D::Error>
-where D: serde::Deserializer<'de> {
+where
+    D: serde::Deserializer<'de>,
+{
     Ok(Option::<String>::deserialize(d)?.unwrap_or_default())
 }
 fn de_null_i64<'de, D>(d: D) -> Result<i64, D::Error>
-where D: serde::Deserializer<'de> {
+where
+    D: serde::Deserializer<'de>,
+{
     Ok(Option::<i64>::deserialize(d)?.unwrap_or_default())
 }
 fn de_null_f64<'de, D>(d: D) -> Result<f64, D::Error>
-where D: serde::Deserializer<'de> {
+where
+    D: serde::Deserializer<'de>,
+{
     Ok(Option::<f64>::deserialize(d)?.unwrap_or_default())
 }
 fn de_null_vec<'de, D, T>(d: D) -> Result<Vec<T>, D::Error>
-where D: serde::Deserializer<'de>, T: Deserialize<'de> {
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
     Ok(Option::<Vec<T>>::deserialize(d)?.unwrap_or_default())
 }
 fn de_null_bool<'de, D>(d: D) -> Result<bool, D::Error>
-where D: serde::Deserializer<'de> {
+where
+    D: serde::Deserializer<'de>,
+{
     Ok(Option::<bool>::deserialize(d)?.unwrap_or_default())
 }
+/// Null-tolerant variants for fields whose default is not the empty
+/// value: a JSON null reads as that default (e.g. status "active",
+/// include_* true) instead of failing the whole document.
+macro_rules! de_null_or {
+    ($name:ident, $ty:ty, $default:expr) => {
+        fn $name<'de, D>(d: D) -> Result<$ty, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            Ok(Option::<$ty>::deserialize(d)?.unwrap_or_else(|| $default))
+        }
+    };
+}
+de_null_or!(de_null_status, String, default_project_status());
+de_null_or!(de_null_kind, String, default_kind());
+de_null_or!(de_null_colour, String, default_header_colour());
+de_null_or!(de_null_template, String, default_template());
+de_null_or!(de_null_true, bool, true);
+de_null_or!(de_null_branding, Branding, Branding::default());
+de_null_or!(de_null_check, String, default_check());
+de_null_or!(de_null_invoice_kind, String, default_invoice_kind());
+de_null_or!(de_null_draft, String, default_draft());
+de_null_or!(de_null_currency, String, default_currency());
+de_null_or!(de_null_role, String, default_role());
 
 /// A job / site. Captures and checklist items belong to a project.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -95,11 +131,19 @@ pub struct Project {
     #[serde(default, deserialize_with = "de_null_vec")]
     pub activity: Vec<ActivityEvent>,
     /// "active" | "on_hold" | "complete" | "archived" (0.6.0).
-    #[serde(default = "default_project_status")]
+    #[serde(
+        default = "default_project_status",
+        deserialize_with = "de_null_status"
+    )]
     pub status: String,
     /// Capture id shown as the project cover, empty = newest (0.6.0).
     #[serde(default, deserialize_with = "de_null_string")]
     pub cover_capture_id: String,
+    /// Optional project deadline, `YYYY-MM-DD`, empty = none.
+    /// Drives the calendar intent / .ics export and summary
+    /// overdue highlights; never required.
+    #[serde(default, deserialize_with = "de_null_string")]
+    pub due_date: String,
 }
 
 fn default_project_status() -> String {
@@ -128,6 +172,7 @@ impl Project {
             activity: Vec::new(),
             status: default_project_status(),
             cover_capture_id: String::new(),
+            due_date: String::new(),
         }
     }
     pub fn to_json(&self) -> Result<String, serde_json::Error> {
@@ -148,7 +193,11 @@ impl Project {
         let want = tag.trim();
         self.captures
             .iter()
-            .filter(|c| c.tags.iter().any(|t| t.trim().eq_ignore_ascii_case(want)))
+            .filter(|c| {
+                c.tags
+                    .iter()
+                    .any(|t| t.trim().to_lowercase() == want.to_lowercase())
+            })
             .collect()
     }
     pub fn capture(&self, id: &str) -> Option<&Capture> {
@@ -293,7 +342,7 @@ pub struct Capture {
     #[serde(default, deserialize_with = "de_null_string")]
     pub sha256: String,
     /// "photo" (default), "video" or "document" (0.3.0).
-    #[serde(default = "default_kind")]
+    #[serde(default = "default_kind", deserialize_with = "de_null_kind")]
     pub kind: String,
     /// Annotated copy (`<name>_markup.jpg`), empty if none (0.3.0).
     #[serde(default, deserialize_with = "de_null_string")]
@@ -333,6 +382,20 @@ pub struct Capture {
     /// Starred / favourite capture (0.6.0).
     #[serde(default, deserialize_with = "de_null_bool")]
     pub favourite: bool,
+    /// 64-bit difference hash (dHash) of the image as 16 hex
+    /// chars, empty until analysed on-device. Near-duplicate
+    /// detection compares these; see `analyse_grayscale`.
+    #[serde(default, deserialize_with = "de_null_string")]
+    pub phash: String,
+    /// 64-bit average hash (aHash), 16 hex chars, empty until
+    /// analysed. Stored alongside `phash` for future matching.
+    #[serde(default, deserialize_with = "de_null_string")]
+    pub ahash: String,
+    /// Laplacian-variance sharpness score from on-device
+    /// analysis; `None` until analysed. Low scores suggest a
+    /// blurry or very low-detail photo (see `BLUR_THRESHOLD`).
+    #[serde(default)]
+    pub sharpness: Option<f64>,
 }
 
 fn default_kind() -> String {
@@ -466,7 +529,13 @@ impl Capture {
         &self.file_name
     }
     pub fn is_video(&self) -> bool {
-        self.kind == "video" || self.file_name.to_ascii_lowercase().ends_with(".mp4")
+        // Same extensions the report renderer embeds as <video>, so
+        // the kind filter and the report never disagree.
+        let lower = self.file_name.to_ascii_lowercase();
+        self.kind.trim().eq_ignore_ascii_case("video")
+            || lower.ends_with(".mp4")
+            || lower.ends_with(".mov")
+            || lower.ends_with(".webm")
     }
     /// Record a code, ignoring blanks and exact duplicates.
     /// Returns true if it was added.
@@ -678,9 +747,21 @@ pub fn sanitize_segment(segment: &str) -> String {
             }
         })
         .collect();
-    let cleaned = cleaned.trim_matches('-').trim_start_matches('.').to_string();
+    let cleaned = cleaned
+        .trim_matches('-')
+        .trim_start_matches('.')
+        .trim_end_matches('.')
+        .trim_end_matches('-')
+        .to_string();
     if cleaned.is_empty() {
-        return "project".to_string();
+        // Blank / dots-only keeps the plain fallback, but a name made
+        // only of symbols or emoji ("🏠" vs "🔨") must not collapse
+        // every such project into the same server folder.
+        let original = segment.trim();
+        if original.is_empty() || original.chars().all(|c| matches!(c, '.' | '-' | '_')) {
+            return "project".to_string();
+        }
+        return format!("project-{}", &sha256_hex(original.as_bytes())[..8]);
     }
     // Cap the segment well under filesystem name limits (255 bytes
     // on most servers); a hash suffix keeps long names that share a
@@ -723,7 +804,14 @@ pub fn upload_key(project_name: &str, taken_at: i64, file_name: &str) -> String 
 /// "no GPS" marker when either half is missing.
 pub fn format_coords(lat: Option<f64>, lon: Option<f64>) -> String {
     match (lat, lon) {
-        (Some(a), Some(o)) if valid_coords(a, o) => format!("{a:.6}, {o:.6}"),
+        // +0.0, never "-0.000000", on the equator / Greenwich line.
+        (Some(a), Some(o)) if valid_coords(a, o) => {
+            format!(
+                "{:.6}, {:.6}",
+                if a == 0.0 { 0.0 } else { a },
+                if o == 0.0 { 0.0 } else { o }
+            )
+        }
         _ => "no GPS".to_string(),
     }
 }
@@ -796,7 +884,7 @@ fn escape_html(s: &str) -> String {
 pub struct Branding {
     #[serde(default, deserialize_with = "de_null_string")]
     pub company_name: String,
-    #[serde(default = "default_header_colour")]
+    #[serde(default = "default_header_colour", deserialize_with = "de_null_colour")]
     pub header_colour: String,
     #[serde(default, deserialize_with = "de_null_string")]
     pub logo_data_uri: String,
@@ -829,7 +917,7 @@ impl Branding {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ReportOptions {
     /// "standard" | "client" | "detailed".
-    #[serde(default = "default_template")]
+    #[serde(default = "default_template", deserialize_with = "de_null_template")]
     pub template: String,
     /// Inclusive unix-second bounds on capture time; None = open.
     #[serde(default)]
@@ -839,21 +927,21 @@ pub struct ReportOptions {
     /// Only captures carrying this tag (case-insensitive); empty = all.
     #[serde(default, deserialize_with = "de_null_string")]
     pub tag: String,
-    #[serde(default = "default_true")]
+    #[serde(default = "default_true", deserialize_with = "de_null_true")]
     pub include_checklist: bool,
-    #[serde(default = "default_true")]
+    #[serde(default = "default_true", deserialize_with = "de_null_true")]
     pub include_pairs: bool,
-    #[serde(default = "default_true")]
+    #[serde(default = "default_true", deserialize_with = "de_null_true")]
     pub include_transcripts: bool,
-    #[serde(default = "default_true")]
+    #[serde(default = "default_true", deserialize_with = "de_null_true")]
     pub include_forms: bool,
-    #[serde(default = "default_true")]
+    #[serde(default = "default_true", deserialize_with = "de_null_true")]
     pub include_signoff: bool,
-    #[serde(default = "default_true")]
+    #[serde(default = "default_true", deserialize_with = "de_null_true")]
     pub include_comments: bool,
-    #[serde(default = "default_true")]
+    #[serde(default = "default_true", deserialize_with = "de_null_true")]
     pub include_activity: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_branding")]
     pub branding: Branding,
 }
 fn default_template() -> String {
@@ -900,10 +988,11 @@ impl ReportOptions {
             }
         }
         let tag = self.tag.trim();
-        if !tag.is_empty() && !c.tags.iter().any(|t| t.trim().eq_ignore_ascii_case(tag)) {
-            return false;
-        }
-        true
+        !(!tag.is_empty()
+            && !c
+                .tags
+                .iter()
+                .any(|t| t.trim().to_lowercase() == tag.to_lowercase()))
     }
     /// Ids of captures passing the filter, in project order. The PDF
     /// renderer consumes exactly this list.
@@ -939,7 +1028,7 @@ pub struct FormItemDef {
     pub id: String,
     #[serde(default, deserialize_with = "de_null_string")]
     pub label: String,
-    #[serde(default = "default_check")]
+    #[serde(default = "default_check", deserialize_with = "de_null_check")]
     pub kind: String,
     #[serde(default, deserialize_with = "de_null_bool")]
     pub required: bool,
@@ -967,7 +1056,7 @@ pub struct FormItemState {
     pub id: String,
     #[serde(default, deserialize_with = "de_null_string")]
     pub label: String,
-    #[serde(default = "default_check")]
+    #[serde(default = "default_check", deserialize_with = "de_null_check")]
     pub kind: String,
     #[serde(default, deserialize_with = "de_null_bool")]
     pub required: bool,
@@ -1002,10 +1091,14 @@ impl FormItemState {
     /// reported by form validation, not here).
     pub fn value_error(&self) -> Option<String> {
         let v = self.value.trim();
+        let kind = self.kind.trim().to_ascii_lowercase();
         if v.is_empty() {
-            return None;
+            return match kind.as_str() {
+                "check" | "text" | "number" | "yesno" | "date" => None,
+                other => Some(format!("\"{}\" has unknown type \"{other}\"", self.label)),
+            };
         }
-        match self.kind.as_str() {
+        match kind.as_str() {
             "number" => match v.parse::<f64>() {
                 Ok(n) if n.is_finite() => None,
                 _ => Some(format!("\"{}\" must be a number", self.label)),
@@ -1025,10 +1118,7 @@ impl FormItemState {
                 }
             }
             "check" | "text" => None,
-            other => Some(format!(
-                "\"{}\" has unknown type \"{other}\"",
-                self.label
-            )),
+            other => Some(format!("\"{}\" has unknown type \"{other}\"", self.label)),
         }
     }
     /// Satisfied = ticked (with photo if required) or a valid
@@ -1037,7 +1127,7 @@ impl FormItemState {
         if self.value_error().is_some() {
             return false;
         }
-        if self.kind == "check" {
+        if self.kind.trim().eq_ignore_ascii_case("check") {
             self.done && self.tick_blocker().is_none()
         } else {
             !self.value.trim().is_empty()
@@ -1158,8 +1248,7 @@ impl FormInstance {
         // Percent tracks what completion requires: the required
         // items when there are any (so "100% · complete" agrees),
         // otherwise every item.
-        let required: Vec<&FormItemState> =
-            self.items.iter().filter(|i| i.required).collect();
+        let required: Vec<&FormItemState> = self.items.iter().filter(|i| i.required).collect();
         let pool: Vec<&FormItemState> = if required.is_empty() {
             self.items.iter().collect()
         } else {
@@ -1306,9 +1395,7 @@ pub fn parse_template_lines(name: &str, text: &str) -> Result<FormTemplate, Stri
             for word in flag.split_whitespace() {
                 match word.to_ascii_lowercase().as_str() {
                     "required" => required = true,
-                    "photo" | "required-photo" | "required_photo" => {
-                        required_photo = true
-                    }
+                    "photo" | "required-photo" | "required_photo" => required_photo = true,
                     "" => {}
                     other => {
                         return Err(format!(
@@ -1355,11 +1442,25 @@ pub fn parse_money_minor(s: &str) -> Option<i64> {
     // in proper groups: "1,2,3" or "££5" or "1 2" are typos, not
     // amounts, and must not silently become a different number.
     let mut body = s.trim();
+    // Sign may come before or after the symbol: format_money emits
+    // "-£5.00", so parse must accept its own output (round-trip).
+    let mut sign = "";
+    if let Some(rest) = body.strip_prefix('-') {
+        sign = "-";
+        body = rest.trim_start();
+    } else if let Some(rest) = body.strip_prefix('+') {
+        body = rest.trim_start();
+    }
     for symbol in ['£', '$', '€'] {
         if let Some(rest) = body.strip_prefix(symbol) {
             body = rest.trim_start();
             break;
         }
+    }
+    let owned;
+    if !sign.is_empty() && !body.starts_with('-') {
+        owned = format!("{sign}{body}");
+        body = &owned;
     }
     if body.contains(['£', '$', '€', ' ']) {
         return None;
@@ -1457,7 +1558,7 @@ pub fn format_money(minor: i64, currency: &str) -> String {
     let whole = (abs / 100).to_string();
     let mut grouped = String::new();
     for (i, ch) in whole.chars().enumerate() {
-        if i > 0 && (whole.len() - i) % 3 == 0 {
+        if i > 0 && (whole.len() - i).is_multiple_of(3) {
             grouped.push(',');
         }
         grouped.push(ch);
@@ -1529,7 +1630,10 @@ pub struct Invoice {
     #[serde(default, deserialize_with = "de_null_string")]
     pub id: String,
     /// "invoice" or "estimate".
-    #[serde(default = "default_invoice_kind")]
+    #[serde(
+        default = "default_invoice_kind",
+        deserialize_with = "de_null_invoice_kind"
+    )]
     pub kind: String,
     #[serde(default, deserialize_with = "de_null_string")]
     pub number: String,
@@ -1541,9 +1645,9 @@ pub struct Invoice {
     #[serde(default, deserialize_with = "de_null_string")]
     pub due_date: String,
     /// "draft" | "sent" | "paid" (estimates: draft/sent/accepted).
-    #[serde(default = "default_draft")]
+    #[serde(default = "default_draft", deserialize_with = "de_null_draft")]
     pub status: String,
-    #[serde(default = "default_currency")]
+    #[serde(default = "default_currency", deserialize_with = "de_null_currency")]
     pub currency: String,
     #[serde(default, deserialize_with = "de_null_vec")]
     pub items: Vec<LineItem>,
@@ -1595,10 +1699,7 @@ impl Invoice {
             .items
             .iter()
             .map(|i| {
-                round_half_up_div(
-                    i.qty_milli as i128 * i.unit_price_minor as i128,
-                    1000,
-                ) as i128
+                round_half_up_div(i.qty_milli as i128 * i.unit_price_minor as i128, 1000) as i128
             })
             .sum();
         let subtotal = subtotal128.clamp(i64::MIN as i128, i64::MAX as i128) as i64;
@@ -1635,10 +1736,7 @@ impl Invoice {
         if !matches!(self.kind.trim(), "invoice" | "estimate") {
             errors.push("document type must be invoice or estimate".into());
         }
-        if !matches!(
-            self.status.trim(),
-            "draft" | "sent" | "paid" | "accepted"
-        ) {
+        if !matches!(self.status.trim(), "draft" | "sent" | "paid" | "accepted") {
             errors.push("unknown document status".into());
         }
         if self.currency.trim().chars().count() > 8 {
@@ -1741,11 +1839,14 @@ fn branding_header_html(branding: &Branding, title: &str) -> String {
 /// when the project has the matching sign-off.
 pub fn invoice_html(project: &Project, invoice: &Invoice, branding: &Branding) -> String {
     let totals = invoice.totals();
-    let cur = if invoice.currency.trim().is_empty() {
+    // Escaped once here: format_money inserts the currency verbatim,
+    // and every amount below lands in HTML.
+    let cur_owned = escape_html(if invoice.currency.trim().is_empty() {
         "£"
     } else {
         invoice.currency.trim()
-    };
+    });
+    let cur = cur_owned.as_str();
     let mut out = String::new();
     out.push_str("<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">");
     out.push_str("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">");
@@ -1852,12 +1953,24 @@ pub fn invoice_html(project: &Project, invoice: &Invoice, branding: &Branding) -
     out
 }
 
+/// Relative file reference for report HTML: project files are flat,
+/// so any directory components in synced/imported metadata are
+/// dropped instead of letting a report reference ../ elsewhere.
+fn report_file_ref(name: &str) -> String {
+    let base = name.trim().rsplit(['/', '\\']).next().unwrap_or("").trim();
+    if base.is_empty() || base == "." || base == ".." {
+        String::new()
+    } else {
+        percent_encode_segment(base)
+    }
+}
+
 fn signoff_html(signoff: &Signoff) -> String {
     let mut out = String::from("<h2>Sign-off</h2>");
     if !signoff.signature_file.trim().is_empty() {
         out.push_str(&format!(
             "<img class=\"sig\" src=\"{}\" alt=\"Signature\">",
-            escape_html(&percent_encode_segment(&signoff.signature_file))
+            escape_html(&report_file_ref(&signoff.signature_file))
         ));
     }
     out.push_str(&format!(
@@ -1933,7 +2046,7 @@ pub fn report_html_with_options(project: &Project, options: &ReportOptions) -> S
         format_utc(project.created_at),
         included.len(),
         project.captures.len(),
-        if filter.is_empty() { String::new() } else { format!(" · {filter}") },
+        if filter.is_empty() { String::new() } else { format!(" · {}", escape_html(&filter)) },
         template,
         escape_html(&version_string())
     ));
@@ -1975,8 +2088,8 @@ pub fn report_html_with_options(project: &Project, options: &ReportOptions) -> S
                     if let Some(cap) = project.capture(&item.photo_capture_id) {
                         line.push_str(&format!(
                             "<br><img src=\"{}\" alt=\"{}\" style=\"max-width:16rem\">",
-                            escape_html(&percent_encode_segment(cap.display_file())),
-                            escape_html(&percent_encode_segment(cap.display_file()))
+                            escape_html(&report_file_ref(cap.display_file())),
+                            escape_html(&report_file_ref(cap.display_file()))
                         ));
                     }
                 } else if item.required_photo {
@@ -2008,7 +2121,7 @@ pub fn report_html_with_options(project: &Project, options: &ReportOptions) -> S
                 for (cap, name) in [(b, "Before"), (a, "After")] {
                     pair_html.push_str(&format!(
                         "<figure><img src=\"{}\" alt=\"{}\"><figcaption>{} · {}</figcaption></figure>",
-                        escape_html(&percent_encode_segment(cap.display_file())), escape_html(&percent_encode_segment(cap.display_file())),
+                        escape_html(&report_file_ref(cap.display_file())), escape_html(&report_file_ref(cap.display_file())),
                         name, escape_html(&stamp_text(cap.taken_at, cap.latitude, cap.longitude))));
                 }
                 pair_html.push_str("</div>");
@@ -2065,13 +2178,13 @@ pub fn report_html_with_options(project: &Project, options: &ReportOptions) -> S
         if lower.ends_with(".mp4") || lower.ends_with(".mov") || lower.ends_with(".webm") {
             out.push_str(&format!(
                 "<video controls preload=\"metadata\" src=\"{}\"></video>",
-                escape_html(&percent_encode_segment(display))
+                escape_html(&report_file_ref(display))
             ));
         } else {
             out.push_str(&format!(
                 "<img src=\"{}\" alt=\"{}\">",
-                escape_html(&percent_encode_segment(display)),
-                escape_html(&percent_encode_segment(display))
+                escape_html(&report_file_ref(display)),
+                escape_html(&report_file_ref(display))
             ));
         }
         if template != "client" && c.display_file() != c.file_name {
@@ -2123,7 +2236,7 @@ pub fn report_html_with_options(project: &Project, options: &ReportOptions) -> S
             if !c.voice_file.trim().is_empty() {
                 out.push_str(&format!(
                     "<p><audio controls preload=\"metadata\" src=\"{}\"></audio></p>",
-                    escape_html(&percent_encode_segment(&c.voice_file))
+                    escape_html(&report_file_ref(&c.voice_file))
                 ));
             }
             if !c.transcript.trim().is_empty() {
@@ -2327,10 +2440,10 @@ pub struct CrewMember {
     pub id: String,
     #[serde(default, deserialize_with = "de_null_string")]
     pub name: String,
-    #[serde(default = "default_role")]
+    #[serde(default = "default_role", deserialize_with = "de_null_role")]
     pub role: String,
     /// `#RRGGBB` avatar colour.
-    #[serde(default = "default_header_colour")]
+    #[serde(default = "default_header_colour", deserialize_with = "de_null_colour")]
     pub colour: String,
     #[serde(default, deserialize_with = "de_null_i64")]
     pub created_at: i64,
@@ -2375,7 +2488,10 @@ pub fn initials_of(name: &str) -> String {
     let mut out = String::new();
     for word in name.split_whitespace() {
         if let Some(ch) = word.chars().find(|c| c.is_alphanumeric()) {
-            out.extend(ch.to_uppercase());
+            // Uppercase can expand (ß -> SS); an initial is one char.
+            if let Some(up) = ch.to_uppercase().next() {
+                out.push(up);
+            }
             if out.chars().count() >= 2 {
                 break;
             }
@@ -2478,7 +2594,7 @@ pub fn parse_mentions(body: &str, crew: &[CrewMember]) -> Vec<String> {
             let name = m.name.trim().to_lowercase();
             if rest_lower.starts_with(&name) {
                 let after = rest_lower[name.len()..].chars().next();
-                if after.map_or(true, |c| !c.is_alphanumeric()) {
+                if after.is_none_or(|c| !c.is_alphanumeric()) {
                     if !out.contains(&m.id) {
                         out.push(m.id.clone());
                     }
@@ -2503,7 +2619,7 @@ pub fn parse_mentions(body: &str, crew: &[CrewMember]) -> Vec<String> {
                     m.name
                         .split_whitespace()
                         .next()
-                        .map_or(false, |f| f.eq_ignore_ascii_case(&token))
+                        .is_some_and(|f| f.eq_ignore_ascii_case(&token))
                 })
                 .collect();
             if hits.len() == 1 && !out.contains(&hits[0].id) {
@@ -2669,8 +2785,10 @@ pub fn decide_sync_state(
     if local_hash == remote_hash {
         return SyncDecision::UpToDate;
     }
-    if last_local_hash.is_empty() && last_remote_hash.is_empty() {
-        // Never synced, both exist and differ: conflict.
+    if last_local_hash.is_empty() || last_remote_hash.is_empty() {
+        // Never synced (or only half the recorded state survived):
+        // both exist and differ, so conflict rather than guessing
+        // which side changed and silently overwriting the other.
         return if local_updated_at > remote_updated_at {
             SyncDecision::ConflictPushWins
         } else {
@@ -2721,6 +2839,9 @@ pub fn conflict_file_name(base: &str, at: i64, author_name: &str) -> String {
 /// `sitecam-manifest.json`; a backup carries `sitecam-backup.json`
 /// and at least one `projects/<id>/project.json`.
 pub fn validate_zip_entries(entries: &[String], kind: &str) -> Result<(), String> {
+    if !matches!(kind, "project" | "backup") {
+        return Err(format!("unknown zip kind: {kind}"));
+    }
     if entries.len() > 100_000 {
         return Err("zip has too many entries".into());
     }
@@ -2728,8 +2849,11 @@ pub fn validate_zip_entries(entries: &[String], kind: &str) -> Result<(), String
     let mut seen_folded = std::collections::HashSet::new();
     for entry in entries {
         let e = entry.trim();
-        if e.is_empty() {
-            continue;
+        // Exact names only: extraction looks entries up verbatim, so
+        // a padded name that validated here would fail (or worse,
+        // mismatch) there.
+        if e.is_empty() || e != entry.as_str() {
+            return Err(format!("unsafe zip entry: {entry}"));
         }
         // No absolute/drive/backslash paths, no traversal, no empty
         // segments ("a//b"), no control characters. A colon inside
@@ -2743,7 +2867,8 @@ pub fn validate_zip_entries(entries: &[String], kind: &str) -> Result<(), String
             || e.contains('\\')
             || drive
             || e.chars().any(|c| c.is_control())
-            || e.split('/').any(|seg| seg.is_empty() || seg == ".." || seg == ".")
+            || e.split('/')
+                .any(|seg| seg.is_empty() || seg == ".." || seg == ".")
         {
             return Err(format!("unsafe zip entry: {entry}"));
         }
@@ -2847,7 +2972,7 @@ pub fn integrity_report(
             } else {
                 match actual_hashes.get(&c.file_name) {
                     None => "missing",
-                    Some(actual) if actual.eq_ignore_ascii_case(c.sha256.trim()) => "ok",
+                    Some(actual) if actual.trim().eq_ignore_ascii_case(c.sha256.trim()) => "ok",
                     Some(_) => "mismatch",
                 }
             };
@@ -2926,11 +3051,7 @@ fn xml_unescape(s: &str) -> String {
                 .strip_prefix("#x")
                 .or_else(|| entity.strip_prefix("#X"))
                 .and_then(|h| u32::from_str_radix(h, 16).ok())
-                .or_else(|| {
-                    entity
-                        .strip_prefix('#')
-                        .and_then(|d| d.parse::<u32>().ok())
-                })
+                .or_else(|| entity.strip_prefix('#').and_then(|d| d.parse::<u32>().ok()))
                 .and_then(char::from_u32)
                 .map(|c| c.to_string()),
         };
@@ -2944,10 +3065,19 @@ fn xml_unescape(s: &str) -> String {
     out
 }
 
+/// ASCII-only lowercase: same byte length and char boundaries as
+/// the input, unlike Unicode lowercase (İ expands), so indices found
+/// in the copy are valid indices into the original.
+fn ascii_lower(s: &str) -> String {
+    let bytes: Vec<u8> = s.bytes().map(|b| b.to_ascii_lowercase()).collect();
+    // Only ASCII bytes changed, so this is still the same UTF-8.
+    String::from_utf8(bytes).unwrap_or_else(|_| s.to_string())
+}
+
 /// Text of the first `<prefix:tag>...</prefix:tag>` (any namespace
 /// prefix, or none) inside `block`.
 fn xml_tag_text(block: &str, tag: &str) -> Option<String> {
-    let lower = block.to_lowercase();
+    let lower = ascii_lower(block);
     let mut search_from = 0;
     loop {
         let open = lower[search_from..].find('<')? + search_from;
@@ -2968,13 +3098,12 @@ fn xml_tag_text(block: &str, tag: &str) -> Option<String> {
             }
             let end_tag = format!(
                 "</{}",
-                &block[open + 1..close_angle]
-                    .trim()
+                block[open + 1..close_angle]
                     .split_whitespace()
                     .next()
                     .unwrap_or("")
             );
-            let end = lower[close_angle..].find(&end_tag.to_lowercase())? + close_angle;
+            let end = lower[close_angle..].find(&ascii_lower(&end_tag))? + close_angle;
             let inner = block[close_angle + 1..end].trim();
             if let Some(cdata) = inner
                 .strip_prefix("<![CDATA[")
@@ -3012,7 +3141,7 @@ fn percent_decode(s: &str) -> String {
 /// percent-decoded; a trailing slash or a `collection`
 /// resourcetype marks a directory.
 pub fn parse_webdav_listing(xml: &str) -> Vec<RemoteEntry> {
-    let lower = xml.to_lowercase();
+    let lower = ascii_lower(xml);
     let mut out = Vec::new();
     let mut from = 0;
     while let Some(rel) = lower[from..].find("response") {
@@ -3047,7 +3176,7 @@ pub fn parse_webdav_listing(xml: &str) -> Vec<RemoteEntry> {
         }
         // A response whose only propstat is an error (404 for a
         // missing property/file) is not a real entry.
-        let block_lower = block.to_lowercase();
+        let block_lower = ascii_lower(block);
         if block_lower.contains(" 404")
             && !block_lower.contains(" 200")
             && !block_lower.contains(" 207")
@@ -3056,11 +3185,12 @@ pub fn parse_webdav_listing(xml: &str) -> Vec<RemoteEntry> {
         }
         let is_dir = path.ends_with('/')
             || xml_tag_text(block, "resourcetype")
-                .map_or(false, |v| v.to_lowercase().contains("collection"));
+                .is_some_and(|v| ascii_lower(&v).contains("collection"));
         let trimmed = path.trim_end_matches('/');
         let name = trimmed.rsplit('/').next().unwrap_or("").to_string();
         let size = xml_tag_text(block, "getcontentlength")
             .and_then(|v| v.trim().parse::<i64>().ok())
+            .filter(|v| *v >= 0)
             .unwrap_or(-1);
         out.push(RemoteEntry {
             path,
@@ -3113,6 +3243,7 @@ pub fn parse_s3_listing(xml: &str) -> Vec<RemoteEntry> {
             } else {
                 xml_tag_text(block, "Size")
                     .and_then(|v| v.trim().parse::<i64>().ok())
+                    .filter(|v| *v >= 0)
                     .unwrap_or(-1)
             };
             out.push(RemoteEntry {
@@ -3156,17 +3287,40 @@ pub fn percent_encode_segment(segment: &str) -> String {
 pub fn server_file_url(server_type: &str, endpoint: &str, bucket: &str, key: &str) -> String {
     let base = endpoint.trim();
     let base = base.split(['?', '#']).next().unwrap_or(base);
+    // Never echo endpoint userinfo into a shareable link.
+    let base = match base.find("://") {
+        Some(scheme_end) => {
+            let authority_start = scheme_end + 3;
+            let authority_end = base[authority_start..]
+                .find('/')
+                .map(|i| authority_start + i)
+                .unwrap_or(base.len());
+            match base[authority_start..authority_end].rfind('@') {
+                Some(at) => format!(
+                    "{}{}",
+                    &base[..authority_start],
+                    &base[authority_start + at + 1..]
+                ),
+                None => base.to_string(),
+            }
+        }
+        None => base.to_string(),
+    };
     let base = base.trim_end_matches('/');
     let encoded_key = key
-        .trim_matches('/')
         .split('/')
+        .filter(|seg| !seg.is_empty() && *seg != "." && *seg != "..")
         .map(percent_encode_segment)
         .collect::<Vec<_>>()
         .join("/");
     if server_type == "s3" && !bucket.trim().is_empty() {
         format!(
             "{base}/{}/{encoded_key}",
-            percent_encode_segment(bucket.trim())
+            match bucket.trim() {
+                "." => "%2E".to_string(),
+                ".." => "%2E%2E".to_string(),
+                other => percent_encode_segment(other),
+            }
         )
     } else {
         format!("{base}/{encoded_key}")
@@ -3227,7 +3381,8 @@ pub fn project_matches_filter(status: &str, filter: &str) -> bool {
     if f.is_empty() || f == "all" {
         return normalise_project_status(status) != "archived";
     }
-    normalise_project_status(status) == normalise_project_status(&f)
+    matches!(f.as_str(), "active" | "on_hold" | "complete" | "archived")
+        && normalise_project_status(status) == normalise_project_status(&f)
 }
 
 /// Capture grid filter (0.6.0). All fields optional; `sort` is
@@ -3264,15 +3419,20 @@ impl CaptureFilter {
             }
         }
         let tag = self.tag.trim();
-        if !tag.is_empty() && !c.tags.iter().any(|t| t.trim().eq_ignore_ascii_case(tag)) {
+        if !tag.is_empty()
+            && !c
+                .tags
+                .iter()
+                .any(|t| t.trim().to_lowercase() == tag.to_lowercase())
+        {
             return false;
         }
         let kind = self.kind.trim().to_ascii_lowercase();
         if !kind.is_empty() && kind != "all" {
             let actual = if c.is_video() {
-                "video"
+                "video".to_string()
             } else {
-                c.kind.as_str()
+                c.kind.trim().to_ascii_lowercase()
             };
             if actual != kind {
                 return false;
@@ -3282,16 +3442,12 @@ impl CaptureFilter {
             return false;
         }
         let author = self.author.trim();
-        if !author.is_empty()
+        !(!author.is_empty()
             && c.author_id != author
             && !c
                 .author_name
                 .to_lowercase()
-                .contains(&author.to_lowercase())
-        {
-            return false;
-        }
-        true
+                .contains(&author.to_lowercase()))
     }
 }
 
@@ -3348,22 +3504,26 @@ pub struct SearchHit {
 }
 
 fn search_tokens(query: &str) -> Vec<String> {
-    query
+    // De-duplicated, order preserved: "roof roof" is one requirement
+    // and must not outrank a genuine two-token match.
+    let mut out: Vec<String> = Vec::new();
+    for token in query
         .to_lowercase()
         .split(|ch: char| !ch.is_alphanumeric())
         .filter(|t| !t.is_empty())
-        .map(|t| t.to_string())
-        .collect()
+    {
+        if !out.iter().any(|t| t == token) {
+            out.push(token.to_string());
+        }
+    }
+    out
 }
 
 /// Score `fields` (text, weight) against every token. Every token
 /// must appear somewhere (AND semantics); a whole-phrase match in a
 /// field earns that field's weight again. 0 = no match.
 fn score_fields(fields: &[(&str, i64)], tokens: &[String], phrase: &str) -> i64 {
-    let lowered: Vec<(String, i64)> = fields
-        .iter()
-        .map(|(t, w)| (t.to_lowercase(), *w))
-        .collect();
+    let lowered: Vec<(String, i64)> = fields.iter().map(|(t, w)| (t.to_lowercase(), *w)).collect();
     let mut score = 0i64;
     for token in tokens {
         let mut best = 0i64;
@@ -3696,12 +3856,12 @@ pub fn format_distance(metres: f64, imperial: bool) -> String {
     }
     if imperial {
         let feet = metres * 3.280_839_895;
-        if feet < 1000.0 {
+        if feet < 999.5 {
             format!("{feet:.0} ft")
         } else {
             format!("{:.2} mi", metres / 1609.344)
         }
-    } else if metres < 1000.0 {
+    } else if metres < 999.5 {
         format!("{metres:.0} m")
     } else {
         format!("{:.2} km", metres / 1000.0)
@@ -3716,10 +3876,10 @@ pub fn distance_bearing_text(lat1: f64, lon1: f64, lat2: f64, lon2: f64, imperia
     ) {
         (Some(m), _) if m < 1.0 => format!("{} \u{00b7} here", format_distance(m, imperial)),
         (Some(m), Some(b)) => format!(
-            "{} \u{00b7} {} ({:.0}\u{00b0})",
+            "{} \u{00b7} {} ({}°)",
             format_distance(m, imperial),
             compass_point(b),
-            b
+            (b.round() as i64).rem_euclid(360)
         ),
         _ => String::new(),
     }
@@ -3757,6 +3917,1470 @@ pub fn verify_pin(pin: &str, salt_hex: &str, expected_hex: &str) -> bool {
         diff |= a ^ b;
     }
     diff == 0
+}
+
+// ---------- integrations & on-device analysis ----------
+//
+// The honest equivalents for a proprietary integrations marketplace
+// and cloud AI: open export formats (CSV/JSON/.ics) the user shares
+// wherever they like, a webhook POST to a URL on the user's own
+// server, and deterministic on-device analysis (sharpness,
+// perceptual hashes, tag suggestions, project summary) computed
+// here in the core. Nothing in this section talks to a network or
+// a third-party service; the shell performs the webhook POST to
+// exactly the URL the user configured.
+
+/// Laplacian-variance score below which a photo is flagged as
+/// possibly blurry. Calibrated for the shell's ~128px grayscale
+/// downscale: a sharp, detailed site photo scores in the hundreds
+/// to thousands; a blurred copy of the same scene, or a nearly
+/// featureless frame (blank wall, lens covered), scores far lower.
+/// The UI wording is "may be blurry / low detail", never a verdict.
+pub const BLUR_THRESHOLD: f64 = 100.0;
+
+/// Default Hamming distance (of 64 dHash bits) at or below which
+/// two captures count as near-duplicates: the same scene re-shot,
+/// lightly cropped or recompressed, not merely a similar subject.
+pub const NEAR_DUPLICATE_MAX_DISTANCE: u32 = 6;
+
+// ----- image analysis: sharpness, exposure, perceptual hashes -----
+
+/// On-device analysis of one image, from downscaled grayscale
+/// pixels the shell extracts (the core never decodes JPEG/PNG).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ImageAnalysis {
+    /// Laplacian variance; higher is sharper. See `BLUR_THRESHOLD`.
+    pub sharpness: f64,
+    pub blurry: bool,
+    /// Mean luminance 0..=255.
+    pub mean_luma: f64,
+    /// Fraction of pixels at or below luminance 16.
+    pub dark_fraction: f64,
+    /// Fraction of pixels at or above luminance 240.
+    pub bright_fraction: f64,
+    /// "dark" | "bright" | "ok".
+    pub exposure: String,
+    /// 64-bit difference hash, 16 lowercase hex chars.
+    pub phash: String,
+    /// 64-bit average hash, 16 lowercase hex chars.
+    pub ahash: String,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Box-average resize of a grayscale raster. Each target cell
+/// averages the source rectangle it covers (at least one pixel),
+/// which is what makes the hashes stable across re-encodes and
+/// small crops.
+fn resize_gray(pixels: &[u8], width: usize, height: usize, tw: usize, th: usize) -> Vec<f64> {
+    let mut out = Vec::with_capacity(tw * th);
+    for ty in 0..th {
+        let y0 = ty * height / th;
+        let y1 = ((ty + 1) * height / th).max(y0 + 1).min(height);
+        for tx in 0..tw {
+            let x0 = tx * width / tw;
+            let x1 = ((tx + 1) * width / tw).max(x0 + 1).min(width);
+            let mut sum = 0u64;
+            let mut count = 0u64;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    sum += pixels[y * width + x] as u64;
+                    count += 1;
+                }
+            }
+            out.push(sum as f64 / count.max(1) as f64);
+        }
+    }
+    out
+}
+
+/// Analyse downscaled grayscale pixels (row-major, one byte per
+/// pixel, luminance 0..=255). The shell decodes the photo at
+/// roughly 128px on the long edge and passes the raster in; the
+/// same code path is unit-tested here on synthetic rasters.
+pub fn analyse_grayscale(pixels: &[u8], width: u32, height: u32) -> Result<ImageAnalysis, String> {
+    let (w, h) = (width as usize, height as usize);
+    if w < 3 || h < 3 {
+        return Err("image is too small to analyse".into());
+    }
+    if pixels.len() != w * h {
+        return Err(format!(
+            "pixel count {} does not match {w}x{h}",
+            pixels.len()
+        ));
+    }
+    let total = pixels.len() as f64;
+    let mean_luma = pixels.iter().map(|&p| p as f64).sum::<f64>() / total;
+    let dark_fraction = pixels.iter().filter(|&&p| p <= 16).count() as f64 / total;
+    let bright_fraction = pixels.iter().filter(|&&p| p >= 240).count() as f64 / total;
+
+    // Laplacian variance over interior pixels: a sharp edge gives
+    // a large-magnitude response, blur spreads and shrinks it.
+    let mut laps: Vec<f64> = Vec::with_capacity((w - 2) * (h - 2));
+    for y in 1..h - 1 {
+        for x in 1..w - 1 {
+            let c = pixels[y * w + x] as f64;
+            let lap = pixels[(y - 1) * w + x] as f64
+                + pixels[(y + 1) * w + x] as f64
+                + pixels[y * w + x - 1] as f64
+                + pixels[y * w + x + 1] as f64
+                - 4.0 * c;
+            laps.push(lap);
+        }
+    }
+    let lap_mean = laps.iter().sum::<f64>() / laps.len() as f64;
+    let sharpness = laps.iter().map(|l| (l - lap_mean).powi(2)).sum::<f64>() / laps.len() as f64;
+
+    // dHash: 9x8 grid, bit set when a cell is brighter than its
+    // right neighbour. aHash: 8x8 grid, bit set above the mean.
+    let dgrid = resize_gray(pixels, w, h, 9, 8);
+    let mut dhash: u64 = 0;
+    for row in 0..8 {
+        for col in 0..8 {
+            dhash <<= 1;
+            if dgrid[row * 9 + col] > dgrid[row * 9 + col + 1] {
+                dhash |= 1;
+            }
+        }
+    }
+    let agrid = resize_gray(pixels, w, h, 8, 8);
+    let amean = agrid.iter().sum::<f64>() / agrid.len() as f64;
+    let mut ahash: u64 = 0;
+    for cell in &agrid {
+        ahash <<= 1;
+        if *cell > amean {
+            ahash |= 1;
+        }
+    }
+
+    let exposure = if mean_luma < 50.0 || dark_fraction > 0.65 {
+        "dark"
+    } else if mean_luma > 205.0 || bright_fraction > 0.65 {
+        "bright"
+    } else {
+        "ok"
+    };
+    Ok(ImageAnalysis {
+        sharpness,
+        blurry: sharpness < BLUR_THRESHOLD,
+        mean_luma,
+        dark_fraction,
+        bright_fraction,
+        exposure: exposure.to_string(),
+        phash: format!("{dhash:016x}"),
+        ahash: format!("{ahash:016x}"),
+        width,
+        height,
+    })
+}
+
+/// `analyse_grayscale` as JSON for the shell; `{"error": ...}` on
+/// bad input so the shell can simply skip storing analysis.
+pub fn analyse_image_json(pixels: &[u8], width: i64, height: i64) -> String {
+    let (Ok(w), Ok(h)) = (u32::try_from(width), u32::try_from(height)) else {
+        return "{\"error\":\"bad image size\"}".to_string();
+    };
+    match analyse_grayscale(pixels, w, h) {
+        Ok(analysis) => serde_json::to_string(&analysis)
+            .unwrap_or_else(|_| "{\"error\":\"analysis failed\"}".to_string()),
+        Err(e) => serde_json::json!({ "error": e }).to_string(),
+    }
+}
+
+/// Parse a stored perceptual hash (16 hex chars). Anything else —
+/// empty, truncated, hand-edited — is `None`, never a panic.
+pub fn parse_phash(s: &str) -> Option<u64> {
+    let s = s.trim();
+    if s.len() != 16 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    u64::from_str_radix(s, 16).ok()
+}
+
+/// Bit differences between two perceptual hashes (0 = identical
+/// hash, 64 = opposite). `None` if either hash is unusable.
+pub fn phash_distance(a: &str, b: &str) -> Option<u32> {
+    Some((parse_phash(a)? ^ parse_phash(b)?).count_ones())
+}
+
+/// Captures that look like the same scene (dHash within
+/// `max_distance` bits) without being byte-identical — the
+/// re-shot / recompressed / lightly-cropped twins the SHA-256
+/// duplicate check cannot see. Pairs that are already exact
+/// SHA-256 duplicates do not create an edge on their own.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NearDuplicateGroup {
+    pub captures: Vec<DuplicateCapture>,
+    /// Largest pairwise dHash distance inside the group (grouping
+    /// chains through intermediates, so this can exceed the
+    /// threshold that linked them).
+    pub max_distance: u32,
+}
+
+pub fn near_duplicate_groups(projects: &[Project], max_distance: u32) -> Vec<NearDuplicateGroup> {
+    let max_distance = max_distance.min(32);
+    struct Entry {
+        capture: DuplicateCapture,
+        phash: u64,
+        sha256: String,
+    }
+    let mut entries: Vec<Entry> = Vec::new();
+    for p in projects {
+        for c in &p.captures {
+            if let Some(phash) = parse_phash(&c.phash) {
+                entries.push(Entry {
+                    capture: DuplicateCapture {
+                        project_id: p.id.clone(),
+                        project_name: p.name.clone(),
+                        capture_id: c.id.clone(),
+                        file_name: c.file_name.clone(),
+                        taken_at: c.taken_at,
+                    },
+                    phash,
+                    sha256: c.sha256.trim().to_ascii_lowercase(),
+                });
+            }
+        }
+    }
+    // Union-find over near pairs.
+    let mut parent: Vec<usize> = (0..entries.len()).collect();
+    fn find(parent: &mut [usize], mut i: usize) -> usize {
+        while parent[i] != i {
+            parent[i] = parent[parent[i]];
+            i = parent[i];
+        }
+        i
+    }
+    for i in 0..entries.len() {
+        for j in i + 1..entries.len() {
+            let exact = !entries[i].sha256.is_empty() && entries[i].sha256 == entries[j].sha256;
+            if !exact && (entries[i].phash ^ entries[j].phash).count_ones() <= max_distance {
+                let (ri, rj) = (find(&mut parent, i), find(&mut parent, j));
+                if ri != rj {
+                    parent[rj] = ri;
+                }
+            }
+        }
+    }
+    let mut by_root: std::collections::BTreeMap<usize, Vec<usize>> =
+        std::collections::BTreeMap::new();
+    for i in 0..entries.len() {
+        let root = find(&mut parent, i);
+        by_root.entry(root).or_default().push(i);
+    }
+    let mut groups: Vec<NearDuplicateGroup> = by_root
+        .into_values()
+        .filter(|idx| idx.len() > 1)
+        .map(|idx| {
+            let mut max_seen = 0u32;
+            for &i in &idx {
+                for &j in &idx {
+                    max_seen = max_seen.max((entries[i].phash ^ entries[j].phash).count_ones());
+                }
+            }
+            let mut captures: Vec<DuplicateCapture> =
+                idx.iter().map(|&i| entries[i].capture.clone()).collect();
+            captures.sort_by(|a, b| {
+                a.taken_at
+                    .cmp(&b.taken_at)
+                    .then_with(|| a.capture_id.cmp(&b.capture_id))
+            });
+            NearDuplicateGroup {
+                captures,
+                max_distance: max_seen,
+            }
+        })
+        .collect();
+    groups.sort_by(|a, b| {
+        b.captures
+            .len()
+            .cmp(&a.captures.len())
+            .then_with(|| a.captures[0].file_name.cmp(&b.captures[0].file_name))
+    });
+    groups
+}
+
+pub fn near_duplicates_json(projects_json: &str, max_distance: i64) -> String {
+    let projects: Vec<Project> = serde_json::from_str(projects_json).unwrap_or_default();
+    let max = u32::try_from(max_distance).unwrap_or(NEAR_DUPLICATE_MAX_DISTANCE);
+    serde_json::to_string(&near_duplicate_groups(&projects, max))
+        .unwrap_or_else(|_| "[]".to_string())
+}
+
+// ----- auto-tag suggestions (deterministic, on-device) -----
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TagSuggestion {
+    pub tag: String,
+    pub reason: String,
+}
+
+/// Trade vocabulary recognised in file names and notes, mapped to
+/// the canonical tag. Deliberately small and literal: a suggestion
+/// the user can see the reason for beats a clever guess.
+const TAG_VOCABULARY: &[(&str, &str)] = &[
+    ("before", "before"),
+    ("after", "after"),
+    ("boiler", "boiler"),
+    ("kitchen", "kitchen"),
+    ("bathroom", "bathroom"),
+    ("roof", "roof"),
+    ("roofing", "roof"),
+    ("leak", "leak"),
+    ("leaking", "leak"),
+    ("damage", "damage"),
+    ("damaged", "damage"),
+    ("plumbing", "plumbing"),
+    ("pipe", "pipe"),
+    ("pipes", "pipe"),
+    ("wiring", "wiring"),
+    ("electrical", "electrical"),
+    ("electric", "electrical"),
+    ("meter", "meter"),
+    ("invoice", "invoice"),
+    ("receipt", "receipt"),
+    ("snag", "snag"),
+    ("snagging", "snag"),
+    ("exterior", "exterior"),
+    ("interior", "interior"),
+    ("wall", "wall"),
+    ("floor", "floor"),
+    ("ceiling", "ceiling"),
+    ("window", "window"),
+    ("door", "door"),
+    ("heating", "heating"),
+    ("radiator", "radiator"),
+    ("insulation", "insulation"),
+    ("concrete", "concrete"),
+    ("brick", "brick"),
+    ("paint", "paint"),
+    ("painting", "paint"),
+    ("tiling", "tiling"),
+    ("tiles", "tiling"),
+    ("plaster", "plaster"),
+    ("drainage", "drainage"),
+    ("drain", "drainage"),
+    ("gutter", "gutter"),
+    ("fence", "fence"),
+    ("garden", "garden"),
+    ("driveway", "driveway"),
+    ("staircase", "staircase"),
+    ("loft", "loft"),
+    ("basement", "basement"),
+    ("garage", "garage"),
+    ("safety", "safety"),
+    ("hazard", "hazard"),
+    ("crack", "crack"),
+    ("mould", "mould"),
+    ("mold", "mould"),
+    ("damp", "damp"),
+    ("asbestos", "asbestos"),
+    ("scaffold", "scaffold"),
+    ("foundation", "foundation"),
+    ("structural", "structural"),
+];
+
+fn word_tokens(text: &str) -> Vec<String> {
+    text.to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .map(|t| t.to_string())
+        .collect()
+}
+
+/// Days since 1970-01-01 for a civil date (Hinnant's algorithm),
+/// the inverse of the conversion in `format_utc`.
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = if m > 2 { m - 3 } else { m + 9 } as i64;
+    let doy = (153 * mp + 2) / 5 + d as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn ymd_days(s: &str) -> Option<i64> {
+    if !valid_ymd(s) {
+        return None;
+    }
+    let mut parts = s.trim().split('-');
+    let y: i64 = parts.next()?.parse().ok()?;
+    let m: u32 = parts.next()?.parse().ok()?;
+    let d: u32 = parts.next()?.parse().ok()?;
+    Some(days_from_civil(y, m, d))
+}
+
+/// Suggest tags for one capture from what is already known:
+/// tags shared by captures taken within 25 m (same corner of the
+/// site), tags shared by the same day's captures, trade words in
+/// the file name/note, capture kind, timing, and analysis flags.
+/// Suggestions only — nothing is applied without the user, and
+/// tags the capture already has are never re-suggested.
+pub fn suggest_tags(project: &Project, capture_id: &str) -> Vec<TagSuggestion> {
+    let Some(capture) = project.capture(capture_id) else {
+        return Vec::new();
+    };
+    let existing: Vec<String> = capture
+        .tags
+        .iter()
+        .map(|t| t.trim().to_ascii_lowercase())
+        .collect();
+    let mut out: Vec<TagSuggestion> = Vec::new();
+    let push = |tag: &str, reason: String, out: &mut Vec<TagSuggestion>| {
+        let key = tag.trim().to_ascii_lowercase();
+        if key.is_empty()
+            || existing.contains(&key)
+            || out.iter().any(|s| s.tag.to_ascii_lowercase() == key)
+        {
+            return;
+        }
+        out.push(TagSuggestion {
+            tag: tag.trim().to_string(),
+            reason,
+        });
+    };
+
+    // GPS cluster: tags carried by at least two other captures
+    // within 25 m of this one.
+    if let (Some(lat), Some(lon)) = (capture.latitude, capture.longitude) {
+        if valid_coords(lat, lon) {
+            let mut counts: std::collections::BTreeMap<String, (String, usize)> =
+                std::collections::BTreeMap::new();
+            for other in &project.captures {
+                if other.id == capture.id {
+                    continue;
+                }
+                let (Some(olat), Some(olon)) = (other.latitude, other.longitude) else {
+                    continue;
+                };
+                if haversine_m(lat, lon, olat, olon).map_or(false, |m| m <= 25.0) {
+                    for tag in &other.tags {
+                        let key = tag.trim().to_ascii_lowercase();
+                        if !key.is_empty() {
+                            let entry = counts
+                                .entry(key)
+                                .or_insert_with(|| (tag.trim().to_string(), 0));
+                            entry.1 += 1;
+                        }
+                    }
+                }
+            }
+            let mut ranked: Vec<(String, usize)> =
+                counts.into_values().filter(|(_, n)| *n >= 2).collect();
+            ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            for (tag, n) in ranked {
+                push(
+                    &tag,
+                    format!("{n} captures within 25 m carry this tag"),
+                    &mut out,
+                );
+            }
+        }
+    }
+
+    // Same-day burst: a tag on at least three other captures from
+    // the same UTC day is probably this visit's subject.
+    if capture.taken_at > 0 {
+        let day = capture.taken_at.div_euclid(86_400);
+        let mut counts: std::collections::BTreeMap<String, (String, usize)> =
+            std::collections::BTreeMap::new();
+        for other in &project.captures {
+            if other.id == capture.id
+                || other.taken_at <= 0
+                || other.taken_at.div_euclid(86_400) != day
+            {
+                continue;
+            }
+            for tag in &other.tags {
+                let key = tag.trim().to_ascii_lowercase();
+                if !key.is_empty() {
+                    let entry = counts
+                        .entry(key)
+                        .or_insert_with(|| (tag.trim().to_string(), 0));
+                    entry.1 += 1;
+                }
+            }
+        }
+        let mut ranked: Vec<(String, usize)> =
+            counts.into_values().filter(|(_, n)| *n >= 3).collect();
+        ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        for (tag, n) in ranked {
+            push(
+                &tag,
+                format!("{n} captures from the same day carry this tag"),
+                &mut out,
+            );
+        }
+    }
+
+    // Trade words in the file name, note and document text.
+    let haystack = format!(
+        "{} {} {}",
+        capture.file_name, capture.note, capture.document_text
+    );
+    for token in word_tokens(&haystack) {
+        if let Some((_, tag)) = TAG_VOCABULARY.iter().find(|(w, _)| *w == token) {
+            push(tag, format!("mentioned as \"{token}\""), &mut out);
+        }
+    }
+
+    // Kind, timing and quality flags.
+    match capture.kind.trim().to_ascii_lowercase().as_str() {
+        "document" => push("document", "document scan".into(), &mut out),
+        "video" => push("video", "video capture".into(), &mut out),
+        _ => {}
+    }
+    if capture.taken_at > 0 {
+        // 1970-01-01 was a Thursday: (days + 4) % 7, 0 = Sunday.
+        let weekday = (capture.taken_at.div_euclid(86_400) + 4).rem_euclid(7);
+        if weekday == 0 || weekday == 6 {
+            push(
+                "weekend",
+                "taken at the weekend (UTC date)".into(),
+                &mut out,
+            );
+        }
+        // First capture after a gap of a week or more.
+        let previous = project
+            .captures
+            .iter()
+            .filter(|c| c.id != capture.id && c.taken_at > 0 && c.taken_at < capture.taken_at)
+            .map(|c| c.taken_at)
+            .max();
+        if let Some(prev) = previous {
+            if capture.taken_at - prev >= 7 * 86_400 {
+                push(
+                    "return-visit",
+                    "first capture after a gap of a week or more".into(),
+                    &mut out,
+                );
+            }
+        }
+    }
+    if let Some(sharpness) = capture.sharpness {
+        if sharpness.is_finite() && sharpness < BLUR_THRESHOLD {
+            push(
+                "check-sharpness",
+                "on-device analysis scored this photo low-detail / possibly blurry".into(),
+                &mut out,
+            );
+        }
+    }
+    if !capture.is_video()
+        && capture
+            .latitude
+            .zip(capture.longitude)
+            .map_or(true, |(a, o)| !valid_coords(a, o))
+    {
+        push("no-gps", "no GPS fix recorded".into(), &mut out);
+    }
+    out.truncate(8);
+    out
+}
+
+pub fn suggest_tags_json(project_json: &str, capture_id: &str) -> String {
+    let Ok(project) = Project::from_json(project_json) else {
+        return "[]".to_string();
+    };
+    serde_json::to_string(&suggest_tags(&project, capture_id)).unwrap_or_else(|_| "[]".to_string())
+}
+
+// ----- smart project summary -----
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TagCount {
+    pub tag: String,
+    pub count: usize,
+}
+
+/// A generated digest of a project: counts, date range, checklist
+/// and form completion, money outstanding, quality flags and
+/// plain-language highlights. Computed entirely from project data
+/// already on the phone — the on-device equivalent of a cloud
+/// "AI summary", with every line traceable to a number above it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProjectSummary {
+    pub project_id: String,
+    pub name: String,
+    pub status: String,
+    pub due_date: String,
+    pub captures: usize,
+    pub photos: usize,
+    pub videos: usize,
+    pub documents: usize,
+    pub favourites: usize,
+    pub gps_captures: usize,
+    pub analysed_captures: usize,
+    pub blurry_captures: usize,
+    pub near_duplicate_pairs: usize,
+    /// Unix seconds of the earliest/latest capture, 0 if none.
+    pub first_capture_at: i64,
+    pub last_capture_at: i64,
+    /// Distinct UTC days with at least one capture.
+    pub active_days: usize,
+    pub checklist_done: usize,
+    pub checklist_total: usize,
+    pub checklist_percent: u32,
+    pub forms: usize,
+    pub forms_complete: usize,
+    pub forms_average_percent: u32,
+    pub comments: usize,
+    pub invoices: usize,
+    pub estimates: usize,
+    pub sent_unpaid_invoices: usize,
+    /// Total of sent-but-unpaid invoices in minor units, only
+    /// when they share one currency (else `None`).
+    pub outstanding_minor: Option<i64>,
+    pub outstanding_currency: String,
+    pub authors: Vec<String>,
+    pub top_tags: Vec<TagCount>,
+    pub highlights: Vec<String>,
+    /// The whole summary as shareable plain text.
+    pub text: String,
+}
+
+pub fn project_summary_at(project: &Project, now: i64) -> ProjectSummary {
+    let captures = &project.captures;
+    let kind_count = |kind: &str| {
+        captures
+            .iter()
+            .filter(|c| c.kind.trim().eq_ignore_ascii_case(kind))
+            .count()
+    };
+    let videos = captures.iter().filter(|c| c.is_video()).count();
+    let documents = kind_count("document");
+    let photos = captures.len().saturating_sub(videos + documents);
+    let dated: Vec<i64> = captures
+        .iter()
+        .map(|c| c.taken_at)
+        .filter(|t| *t > 0)
+        .collect();
+    let mut days: Vec<i64> = dated.iter().map(|t| t.div_euclid(86_400)).collect();
+    days.sort_unstable();
+    days.dedup();
+
+    let checklist_total = project.checklist.len();
+    let checklist_done = project.checklist.iter().filter(|i| i.done).count();
+    let checklist_percent = if checklist_total == 0 {
+        0
+    } else {
+        (checklist_done * 100 / checklist_total) as u32
+    };
+    let forms_complete = project.forms.iter().filter(|f| f.is_complete()).count();
+    let forms_average_percent = if project.forms.is_empty() {
+        0
+    } else {
+        (project
+            .forms
+            .iter()
+            .map(|f| f.completion_percent() as usize)
+            .sum::<usize>()
+            / project.forms.len()) as u32
+    };
+
+    let invoices: Vec<&Invoice> = project
+        .invoices
+        .iter()
+        .filter(|i| !i.is_estimate())
+        .collect();
+    let estimates = project.invoices.len() - invoices.len();
+    let sent_unpaid: Vec<&Invoice> = invoices
+        .iter()
+        .filter(|i| i.status.trim().eq_ignore_ascii_case("sent"))
+        .copied()
+        .collect();
+    let (outstanding_minor, outstanding_currency) = if sent_unpaid.is_empty() {
+        (None, String::new())
+    } else if sent_unpaid
+        .iter()
+        .all(|i| i.currency == sent_unpaid[0].currency)
+    {
+        (
+            Some(
+                sent_unpaid
+                    .iter()
+                    .map(|i| i.totals().total_minor)
+                    .sum::<i64>(),
+            ),
+            sent_unpaid[0].currency.clone(),
+        )
+    } else {
+        (None, String::new())
+    };
+
+    let mut authors: Vec<String> = captures
+        .iter()
+        .map(|c| c.author_name.trim().to_string())
+        .filter(|a| !a.is_empty())
+        .collect();
+    authors.sort();
+    authors.dedup();
+
+    let mut tag_counts: std::collections::BTreeMap<String, (String, usize)> =
+        std::collections::BTreeMap::new();
+    for c in captures {
+        for tag in &c.tags {
+            let key = tag.trim().to_ascii_lowercase();
+            if !key.is_empty() {
+                let entry = tag_counts
+                    .entry(key)
+                    .or_insert_with(|| (tag.trim().to_string(), 0));
+                entry.1 += 1;
+            }
+        }
+    }
+    let mut top_tags: Vec<TagCount> = tag_counts
+        .into_values()
+        .map(|(tag, count)| TagCount { tag, count })
+        .collect();
+    top_tags.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.tag.cmp(&b.tag)));
+    top_tags.truncate(5);
+
+    let blurry_captures = captures
+        .iter()
+        .filter(|c| {
+            c.sharpness
+                .map_or(false, |s| s.is_finite() && s < BLUR_THRESHOLD)
+        })
+        .count();
+    let analysed_captures = captures.iter().filter(|c| c.sharpness.is_some()).count();
+    let mut near_duplicate_pairs = 0usize;
+    for i in 0..captures.len() {
+        for j in i + 1..captures.len() {
+            let exact = !captures[i].sha256.trim().is_empty()
+                && captures[i]
+                    .sha256
+                    .trim()
+                    .eq_ignore_ascii_case(captures[j].sha256.trim());
+            if !exact
+                && phash_distance(&captures[i].phash, &captures[j].phash)
+                    .map_or(false, |d| d <= NEAR_DUPLICATE_MAX_DISTANCE)
+            {
+                near_duplicate_pairs += 1;
+            }
+        }
+    }
+
+    let mut highlights: Vec<String> = Vec::new();
+    if let (Some(due), Some(today)) = (
+        ymd_days(&project.due_date),
+        ymd_days(&format_utc(now)[..10]),
+    ) {
+        let status = normalise_project_status(&project.status);
+        if status != "complete" && status != "archived" {
+            match due - today {
+                d if d < 0 => highlights.push(format!(
+                    "Deadline {} is {} day(s) overdue",
+                    project.due_date.trim(),
+                    -d
+                )),
+                0 => highlights.push("Deadline is today".to_string()),
+                d if d <= 7 => highlights.push(format!(
+                    "Deadline {} is in {d} day(s)",
+                    project.due_date.trim()
+                )),
+                _ => {}
+            }
+        }
+    }
+    if captures.is_empty() {
+        highlights.push("No captures yet".to_string());
+    } else {
+        // Busiest day.
+        let mut per_day: std::collections::BTreeMap<i64, usize> = std::collections::BTreeMap::new();
+        for t in &dated {
+            *per_day.entry(t.div_euclid(86_400)).or_default() += 1;
+        }
+        if let Some((day, count)) = per_day.iter().max_by_key(|(_, n)| *n) {
+            if *count >= 3 {
+                highlights.push(format!(
+                    "Busiest day: {} with {count} captures",
+                    &format_utc(day * 86_400)[..10]
+                ));
+            }
+        }
+        if let Some(last) = dated.iter().max() {
+            highlights.push(format!("Latest capture {}", &format_utc(*last)[..16]));
+        }
+    }
+    if checklist_total > 0 {
+        highlights.push(if checklist_done == checklist_total {
+            format!("Checklist complete ({checklist_total} items)")
+        } else {
+            format!("Checklist {checklist_done}/{checklist_total} done ({checklist_percent}%)")
+        });
+    }
+    if !project.forms.is_empty() {
+        highlights.push(format!(
+            "Forms {forms_complete}/{} complete (average {forms_average_percent}%)",
+            project.forms.len()
+        ));
+    }
+    if !sent_unpaid.is_empty() {
+        highlights.push(match outstanding_minor {
+            Some(total) => format!(
+                "{} sent invoice(s) unpaid, {} outstanding",
+                sent_unpaid.len(),
+                format_money(total, &outstanding_currency)
+            ),
+            None => format!(
+                "{} sent invoice(s) unpaid (mixed currencies)",
+                sent_unpaid.len()
+            ),
+        });
+    }
+    if blurry_captures > 0 {
+        highlights.push(format!(
+            "{blurry_captures} capture(s) flagged possibly blurry / low detail"
+        ));
+    }
+    if near_duplicate_pairs > 0 {
+        highlights.push(format!(
+            "{near_duplicate_pairs} near-duplicate pair(s) look like the same scene"
+        ));
+    }
+    if let Some(top) = top_tags.first() {
+        if top.count >= 2 {
+            highlights.push(format!(
+                "Most used tag: {} ({} captures)",
+                top.tag, top.count
+            ));
+        }
+    }
+    if let Some(event) = project.feed_newest_first().first() {
+        if !event.detail.trim().is_empty() && event.created_at > 0 {
+            highlights.push(format!(
+                "Latest activity ({}): {}",
+                &format_utc(event.created_at)[..10],
+                event.detail.trim()
+            ));
+        }
+    }
+
+    let mut summary = ProjectSummary {
+        project_id: project.id.clone(),
+        name: project.name.clone(),
+        status: normalise_project_status(&project.status).to_string(),
+        due_date: project.due_date.trim().to_string(),
+        captures: captures.len(),
+        photos,
+        videos,
+        documents,
+        favourites: captures.iter().filter(|c| c.favourite).count(),
+        gps_captures: captures
+            .iter()
+            .filter(|c| {
+                c.latitude
+                    .zip(c.longitude)
+                    .map_or(false, |(a, o)| valid_coords(a, o))
+            })
+            .count(),
+        analysed_captures,
+        blurry_captures,
+        near_duplicate_pairs,
+        first_capture_at: dated.iter().min().copied().unwrap_or(0),
+        last_capture_at: dated.iter().max().copied().unwrap_or(0),
+        active_days: days.len(),
+        checklist_done,
+        checklist_total,
+        checklist_percent,
+        forms: project.forms.len(),
+        forms_complete,
+        forms_average_percent,
+        comments: project.comments.len(),
+        invoices: invoices.len(),
+        estimates,
+        sent_unpaid_invoices: sent_unpaid.len(),
+        outstanding_minor,
+        outstanding_currency,
+        authors,
+        top_tags,
+        highlights,
+        text: String::new(),
+    };
+    summary.text = summary_text(project, &summary);
+    summary
+}
+
+fn summary_text(project: &Project, s: &ProjectSummary) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    lines.push(format!("{} — SiteCam project summary", s.name));
+    let mut meta = format!("Status: {}", project_status_label(&s.status));
+    if !project.client.trim().is_empty() {
+        meta.push_str(&format!(" · Client: {}", project.client.trim()));
+    }
+    if !project.address.trim().is_empty() {
+        meta.push_str(&format!(" · {}", project.address.trim()));
+    }
+    if !s.due_date.is_empty() {
+        meta.push_str(&format!(" · Due: {}", s.due_date));
+    }
+    lines.push(meta);
+    lines.push(format!(
+        "Captures: {} ({} photos, {} videos, {} documents, {} favourites, {} with GPS)",
+        s.captures, s.photos, s.videos, s.documents, s.favourites, s.gps_captures
+    ));
+    if s.first_capture_at > 0 {
+        lines.push(format!(
+            "Date range: {} to {} · {} active day(s)",
+            &format_utc(s.first_capture_at)[..10],
+            &format_utc(s.last_capture_at)[..10],
+            s.active_days
+        ));
+    }
+    if s.checklist_total > 0 {
+        lines.push(format!(
+            "Checklist: {}/{} done ({}%)",
+            s.checklist_done, s.checklist_total, s.checklist_percent
+        ));
+    }
+    if s.forms > 0 {
+        lines.push(format!(
+            "Forms: {}/{} complete (average {}%)",
+            s.forms_complete, s.forms, s.forms_average_percent
+        ));
+    }
+    if s.invoices > 0 || s.estimates > 0 {
+        lines.push(format!(
+            "Documents: {} invoice(s), {} estimate(s), {} comment(s)",
+            s.invoices, s.estimates, s.comments
+        ));
+    }
+    if !s.authors.is_empty() {
+        lines.push(format!("Captured by: {}", s.authors.join(", ")));
+    }
+    if !s.top_tags.is_empty() {
+        let tags: Vec<String> = s
+            .top_tags
+            .iter()
+            .map(|t| format!("{} ({})", t.tag, t.count))
+            .collect();
+        lines.push(format!("Top tags: {}", tags.join(", ")));
+    }
+    if !s.highlights.is_empty() {
+        lines.push("Highlights:".to_string());
+        for h in &s.highlights {
+            lines.push(format!("- {h}"));
+        }
+    }
+    lines.join("\n")
+}
+
+pub fn project_summary_json(project_json: &str, now: i64) -> String {
+    let Ok(project) = Project::from_json(project_json) else {
+        return "{\"error\":\"bad project JSON\"}".to_string();
+    };
+    serde_json::to_string(&project_summary_at(&project, now))
+        .unwrap_or_else(|_| "{\"error\":\"summary failed\"}".to_string())
+}
+
+// ----- export formats: CSV, JSON, calendar (.ics) -----
+
+/// One CSV cell (RFC 4180 quoting). User text that a spreadsheet
+/// would read as a formula (`=`, `+`, `-`, `@`, tab/CR led) is
+/// prefixed with an apostrophe so an exported note can never run
+/// as a formula in Excel/Sheets. Machine-generated numbers bypass
+/// the guard via `csv_number`.
+fn csv_cell(value: &str) -> String {
+    let guarded = if value
+        .chars()
+        .next()
+        .map_or(false, |c| matches!(c, '=' | '+' | '-' | '@' | '\t' | '\r'))
+    {
+        format!("'{value}")
+    } else {
+        value.to_string()
+    };
+    csv_quote(&guarded)
+}
+
+fn csv_number(value: &str) -> String {
+    csv_quote(value)
+}
+
+fn csv_quote(value: &str) -> String {
+    if value.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", value.replace('"', "\"\""))
+    } else {
+        value.to_string()
+    }
+}
+
+fn csv_row(cells: &[String]) -> String {
+    cells.join(",")
+}
+
+/// Every capture in a project as CSV — the spreadsheet / CRM /
+/// accounting import surface. UTF-8 with a BOM so Excel reads
+/// £/é correctly; timestamps in UTC ISO form plus raw unix.
+pub fn captures_csv(project: &Project) -> String {
+    let header = [
+        "project_id",
+        "project_name",
+        "client",
+        "address",
+        "status",
+        "due_date",
+        "capture_id",
+        "file_name",
+        "kind",
+        "taken_at_utc",
+        "taken_at_unix",
+        "latitude",
+        "longitude",
+        "note",
+        "tags",
+        "author_name",
+        "favourite",
+        "sha256",
+        "phash",
+        "sharpness",
+        "codes",
+        "measurements",
+        "transcript",
+        "document_text",
+    ];
+    let mut out = String::from("\u{feff}");
+    out.push_str(&header.join(","));
+    out.push_str("\r\n");
+    let mut captures: Vec<&Capture> = project.captures.iter().collect();
+    captures.sort_by(|a, b| a.taken_at.cmp(&b.taken_at).then_with(|| a.id.cmp(&b.id)));
+    for c in captures {
+        let coord = |v: Option<f64>, limit: f64| match v {
+            Some(n) if n.is_finite() && n.abs() <= limit => format!("{n:.6}"),
+            _ => String::new(),
+        };
+        let codes: Vec<String> = c
+            .codes
+            .iter()
+            .map(|code| format!("{}:{}", code.format, code.value))
+            .collect();
+        let measurements: Vec<String> = c.measurements.iter().map(|m| m.display()).collect();
+        let row = [
+            csv_cell(&project.id),
+            csv_cell(&project.name),
+            csv_cell(&project.client),
+            csv_cell(&project.address),
+            csv_cell(normalise_project_status(&project.status)),
+            csv_cell(project.due_date.trim()),
+            csv_cell(&c.id),
+            csv_cell(&c.file_name),
+            csv_cell(&c.kind),
+            csv_number(&if c.taken_at > 0 {
+                format!("{} UTC", format_utc(c.taken_at))
+            } else {
+                String::new()
+            }),
+            csv_number(&c.taken_at.to_string()),
+            csv_number(&coord(c.latitude, 90.0)),
+            csv_number(&coord(c.longitude, 180.0)),
+            csv_cell(&c.note),
+            csv_cell(&c.tags.join("; ")),
+            csv_cell(&c.author_name),
+            csv_number(if c.favourite { "true" } else { "false" }),
+            csv_cell(&c.sha256),
+            csv_cell(&c.phash),
+            csv_number(&match c.sharpness {
+                Some(s) if s.is_finite() => format!("{s:.1}"),
+                _ => String::new(),
+            }),
+            csv_cell(&codes.join("; ")),
+            csv_cell(&measurements.join("; ")),
+            csv_cell(&c.transcript),
+            csv_cell(&c.document_text),
+        ];
+        out.push_str(&csv_row(&row));
+        out.push_str("\r\n");
+    }
+    out
+}
+
+/// One row per project: the portfolio-level spreadsheet export.
+pub fn projects_csv(projects: &[Project], now: i64) -> String {
+    let header = [
+        "project_id",
+        "project_name",
+        "client",
+        "address",
+        "status",
+        "due_date",
+        "created_at_utc",
+        "captures",
+        "photos",
+        "videos",
+        "documents",
+        "first_capture_utc",
+        "last_capture_utc",
+        "checklist_done",
+        "checklist_total",
+        "forms",
+        "forms_complete",
+        "invoices",
+        "estimates",
+        "sent_unpaid_invoices",
+    ];
+    let mut out = String::from("\u{feff}");
+    out.push_str(&header.join(","));
+    out.push_str("\r\n");
+    for p in projects {
+        let s = project_summary_at(p, now);
+        let date = |t: i64| {
+            if t > 0 {
+                format!("{} UTC", format_utc(t))
+            } else {
+                String::new()
+            }
+        };
+        let row = [
+            csv_cell(&p.id),
+            csv_cell(&p.name),
+            csv_cell(&p.client),
+            csv_cell(&p.address),
+            csv_cell(&s.status),
+            csv_cell(&s.due_date),
+            csv_number(&date(p.created_at)),
+            csv_number(&s.captures.to_string()),
+            csv_number(&s.photos.to_string()),
+            csv_number(&s.videos.to_string()),
+            csv_number(&s.documents.to_string()),
+            csv_number(&date(s.first_capture_at)),
+            csv_number(&date(s.last_capture_at)),
+            csv_number(&s.checklist_done.to_string()),
+            csv_number(&s.checklist_total.to_string()),
+            csv_number(&s.forms.to_string()),
+            csv_number(&s.forms_complete.to_string()),
+            csv_number(&s.invoices.to_string()),
+            csv_number(&s.estimates.to_string()),
+            csv_number(&s.sent_unpaid_invoices.to_string()),
+        ];
+        out.push_str(&csv_row(&row));
+        out.push_str("\r\n");
+    }
+    out
+}
+
+/// Structured JSON export of one project: a versioned envelope
+/// around the project document exactly as stored, plus the
+/// generated summary, so other tools can consume SiteCam data
+/// without scraping reports. (The .zip export remains the
+/// restore-grade backup; this is the integration format.)
+pub fn export_json(project: &Project, exported_at: i64) -> String {
+    let summary = project_summary_at(project, exported_at);
+    serde_json::json!({
+        "format": "sitecam-export",
+        "version": 1,
+        "exported_at": exported_at,
+        "exported_at_utc": if exported_at > 0 {
+            format!("{} UTC", format_utc(exported_at))
+        } else {
+            String::new()
+        },
+        "summary": summary,
+        "project": project,
+    })
+    .to_string()
+}
+
+pub fn captures_csv_json(project_json: &str) -> String {
+    match Project::from_json(project_json) {
+        Ok(project) => captures_csv(&project),
+        Err(_) => String::new(),
+    }
+}
+
+pub fn projects_csv_json(projects_json: &str, now: i64) -> String {
+    let projects: Vec<Project> = serde_json::from_str(projects_json).unwrap_or_default();
+    projects_csv(&projects, now)
+}
+
+pub fn export_json_from_json(project_json: &str, exported_at: i64) -> String {
+    match Project::from_json(project_json) {
+        Ok(project) => export_json(&project, exported_at),
+        Err(_) => String::new(),
+    }
+}
+
+fn ics_escape(value: &str) -> String {
+    value
+        .replace('\\', "\\\\")
+        .replace(';', "\\;")
+        .replace(',', "\\,")
+        .replace("\r\n", "\\n")
+        .replace('\n', "\\n")
+        .replace('\r', "\\n")
+}
+
+/// RFC 5545 line folding: no line over 75 octets, continuations
+/// start with a space. Folds on char boundaries.
+fn ics_fold(line: &str) -> String {
+    let mut out = String::new();
+    let mut current_len = 0usize;
+    for ch in line.chars() {
+        let len = ch.len_utf8();
+        if current_len + len > 73 {
+            out.push_str("\r\n ");
+            current_len = 1;
+        }
+        out.push(ch);
+        current_len += len;
+    }
+    out
+}
+
+/// An all-day calendar event (.ics) for the project deadline, for
+/// importing into any calendar app. `None` when the project has
+/// no valid due date.
+pub fn deadline_ics(project: &Project, dtstamp: i64) -> Option<String> {
+    let due_days = ymd_days(&project.due_date)?;
+    let compact = |days: i64| format_utc(days * 86_400)[..10].replace('-', "");
+    let stamp = format!(
+        "{}Z",
+        format_utc(dtstamp)
+            .replace('-', "")
+            .replace(':', "")
+            .replace(' ', "T")
+    );
+    let uid = format!(
+        "sitecam-{}@sitecam.local",
+        &sha256_hex(project.id.as_bytes())[..16]
+    );
+    let mut description = format!(
+        "SiteCam project deadline. Status: {}. {} capture(s).",
+        project_status_label(&project.status),
+        project.captures.len()
+    );
+    if !project.client.trim().is_empty() {
+        description.push_str(&format!(" Client: {}.", project.client.trim()));
+    }
+    let lines = [
+        "BEGIN:VCALENDAR".to_string(),
+        "VERSION:2.0".to_string(),
+        "PRODID:-//SiteCam//Project deadline//EN".to_string(),
+        "BEGIN:VEVENT".to_string(),
+        format!("UID:{uid}"),
+        format!("DTSTAMP:{stamp}"),
+        format!("DTSTART;VALUE=DATE:{}", compact(due_days)),
+        format!("DTEND;VALUE=DATE:{}", compact(due_days + 1)),
+        format!(
+            "SUMMARY:{}",
+            ics_escape(&format!("SiteCam deadline: {}", project.name))
+        ),
+        format!("DESCRIPTION:{}", ics_escape(&description)),
+        format!("LOCATION:{}", ics_escape(project.address.trim())),
+        "END:VEVENT".to_string(),
+        "END:VCALENDAR".to_string(),
+    ];
+    let folded: Vec<String> = lines
+        .iter()
+        .filter(|l| !l.ends_with(':'))
+        .map(|l| ics_fold(l))
+        .collect();
+    Some(format!("{}\r\n", folded.join("\r\n")))
+}
+
+pub fn deadline_ics_from_json(project_json: &str, dtstamp: i64) -> String {
+    match Project::from_json(project_json) {
+        Ok(project) => deadline_ics(&project, dtstamp).unwrap_or_default(),
+        Err(_) => String::new(),
+    }
+}
+
+// ----- webhook to the user's own server -----
+
+/// Events the shell can notify a user-configured webhook about.
+pub const WEBHOOK_EVENTS: &[&str] = &["upload_complete", "report_generated", "test"];
+
+/// Validate a webhook URL the user typed. Only http/https with a
+/// real host; credentials embedded in the URL are rejected (they
+/// leak into logs and history — the optional signing secret is
+/// the authentication), as are fragments (never sent, always a
+/// paste error) and whitespace/control characters. Plain http is
+/// allowed for LAN servers; the shell warns about it, as it does
+/// for the upload endpoint.
+pub fn validate_webhook_url(raw: &str) -> Result<String, String> {
+    let url = raw.trim();
+    if url.is_empty() {
+        return Err("webhook URL is empty".into());
+    }
+    if url.len() > 2048 {
+        return Err("webhook URL is too long".into());
+    }
+    if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("webhook URL contains spaces or control characters".into());
+    }
+    if url.contains('#') {
+        return Err("webhook URL must not contain a # fragment".into());
+    }
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return Err("webhook URL must start with https:// (or http:// for a LAN server)".into());
+    };
+    let scheme = scheme.to_ascii_lowercase();
+    if scheme != "https" && scheme != "http" {
+        return Err("webhook URL must start with https:// (or http:// for a LAN server)".into());
+    }
+    let authority = rest.split(['/', '?']).next().unwrap_or("");
+    if authority.is_empty() {
+        return Err("webhook URL has no host".into());
+    }
+    if authority.contains('@') {
+        return Err(
+            "webhook URL must not embed a username/password — use the signing secret instead"
+                .into(),
+        );
+    }
+    let (host, port) = if let Some(end) = authority.find(']') {
+        // IPv6 literal, optionally :port after the bracket.
+        let (host, tail) = authority.split_at(end + 1);
+        let port = tail.strip_prefix(':');
+        if !tail.is_empty() && port.is_none() {
+            return Err("webhook URL host looks wrong".into());
+        }
+        (host, port)
+    } else {
+        match authority.rsplit_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (authority, None),
+        }
+    };
+    if host.is_empty()
+        || !host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '[' | ']' | ':'))
+    {
+        return Err("webhook URL host looks wrong".into());
+    }
+    if let Some(port) = port {
+        match port.parse::<u32>() {
+            Ok(p) if (1..=65535).contains(&p) => {}
+            _ => return Err("webhook URL port looks wrong".into()),
+        }
+    }
+    Ok(format!("{scheme}://{rest}"))
+}
+
+/// Empty string when the URL is usable, else the problem — the
+/// shell's settings validation.
+pub fn webhook_url_error(raw: &str) -> String {
+    match validate_webhook_url(raw) {
+        Ok(_) => String::new(),
+        Err(e) => e,
+    }
+}
+
+/// A fully built webhook POST: the shell sends exactly this.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WebhookRequest {
+    pub url: String,
+    pub method: String,
+    pub headers: Vec<(String, String)>,
+    pub body: String,
+}
+
+/// Build the webhook request for one event. The JSON body carries
+/// the event, project and detail; headers carry the event name, a
+/// deterministic delivery id (so a receiver can de-duplicate
+/// retries) and, when the user set a secret, an HMAC-SHA256
+/// signature of the body (`X-SiteCam-Signature: sha256=<hex>`)
+/// the receiver can verify. The secret itself is never sent.
+#[allow(clippy::too_many_arguments)]
+pub fn build_webhook_request(
+    url: &str,
+    event: &str,
+    project_id: &str,
+    project_name: &str,
+    detail: &str,
+    file_name: &str,
+    occurred_at: i64,
+    secret: &str,
+) -> Result<WebhookRequest, String> {
+    let url = validate_webhook_url(url)?;
+    let event = event.trim();
+    if !WEBHOOK_EVENTS.contains(&event) {
+        return Err(format!("unknown webhook event \"{event}\""));
+    }
+    let body = serde_json::json!({
+        "source": "sitecam",
+        "event": event,
+        "occurred_at": occurred_at,
+        "occurred_at_utc": if occurred_at > 0 {
+            format!("{} UTC", format_utc(occurred_at))
+        } else {
+            String::new()
+        },
+        "project": { "id": project_id, "name": project_name },
+        "detail": detail,
+        "file_name": file_name,
+    })
+    .to_string();
+    let delivery =
+        sha256_hex(format!("{event}|{project_id}|{detail}|{file_name}|{occurred_at}").as_bytes())
+            [..32]
+            .to_string();
+    let mut headers = vec![
+        ("Content-Type".to_string(), "application/json".to_string()),
+        ("User-Agent".to_string(), "SiteCam webhook".to_string()),
+        ("X-SiteCam-Event".to_string(), event.to_string()),
+        ("X-SiteCam-Delivery".to_string(), delivery),
+    ];
+    if !secret.is_empty() {
+        headers.push((
+            "X-SiteCam-Signature".to_string(),
+            format!(
+                "sha256={}",
+                hex(&hmac_sha256(secret.as_bytes(), body.as_bytes()))
+            ),
+        ));
+    }
+    Ok(WebhookRequest {
+        url,
+        method: "POST".to_string(),
+        headers,
+        body,
+    })
+}
+
+/// `build_webhook_request` as JSON for the shell:
+/// `{"ok":true,"url":...,"method":"POST","headers":{...},"body":...}`
+/// or `{"ok":false,"error":...}`.
+#[allow(clippy::too_many_arguments)]
+pub fn webhook_request_json(
+    url: &str,
+    event: &str,
+    project_id: &str,
+    project_name: &str,
+    detail: &str,
+    file_name: &str,
+    occurred_at: i64,
+    secret: &str,
+) -> String {
+    match build_webhook_request(
+        url,
+        event,
+        project_id,
+        project_name,
+        detail,
+        file_name,
+        occurred_at,
+        secret,
+    ) {
+        Ok(request) => {
+            let headers: serde_json::Map<String, serde_json::Value> = request
+                .headers
+                .iter()
+                .map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone())))
+                .collect();
+            serde_json::json!({
+                "ok": true,
+                "url": request.url,
+                "method": request.method,
+                "headers": headers,
+                "body": request.body,
+            })
+            .to_string()
+        }
+        Err(e) => serde_json::json!({ "ok": false, "error": e }).to_string(),
+    }
 }
 
 #[cfg(target_os = "android")]
@@ -4287,6 +5911,142 @@ mod jni_bridge {
         let expected = from_jstring(&mut env, &expected_hex);
         verify_pin(&pin, &salt, &expected) as jboolean
     }
+    // ----- integrations & on-device analysis -----
+
+    #[no_mangle]
+    pub extern "system" fn Java_io_github_hitduress67_sitecam_Native_capturesCsv(
+        mut env: JNIEnv,
+        _class: JClass,
+        project_json: JString,
+    ) -> jstring {
+        let project = from_jstring(&mut env, &project_json);
+        to_jstring(&mut env, &captures_csv_json(&project))
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_io_github_hitduress67_sitecam_Native_projectsCsv(
+        mut env: JNIEnv,
+        _class: JClass,
+        projects_json: JString,
+        now: i64,
+    ) -> jstring {
+        let projects = from_jstring(&mut env, &projects_json);
+        to_jstring(&mut env, &projects_csv_json(&projects, now))
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_io_github_hitduress67_sitecam_Native_exportJson(
+        mut env: JNIEnv,
+        _class: JClass,
+        project_json: JString,
+        exported_at: i64,
+    ) -> jstring {
+        let project = from_jstring(&mut env, &project_json);
+        to_jstring(&mut env, &export_json_from_json(&project, exported_at))
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_io_github_hitduress67_sitecam_Native_deadlineIcs(
+        mut env: JNIEnv,
+        _class: JClass,
+        project_json: JString,
+        dtstamp: i64,
+    ) -> jstring {
+        let project = from_jstring(&mut env, &project_json);
+        to_jstring(&mut env, &deadline_ics_from_json(&project, dtstamp))
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_io_github_hitduress67_sitecam_Native_webhookUrlError(
+        mut env: JNIEnv,
+        _class: JClass,
+        url: JString,
+    ) -> jstring {
+        let url = from_jstring(&mut env, &url);
+        to_jstring(&mut env, &webhook_url_error(&url))
+    }
+
+    #[no_mangle]
+    #[allow(clippy::too_many_arguments)]
+    pub extern "system" fn Java_io_github_hitduress67_sitecam_Native_webhookRequestJson(
+        mut env: JNIEnv,
+        _class: JClass,
+        url: JString,
+        event: JString,
+        project_id: JString,
+        project_name: JString,
+        detail: JString,
+        file_name: JString,
+        occurred_at: i64,
+        secret: JString,
+    ) -> jstring {
+        let url = from_jstring(&mut env, &url);
+        let event = from_jstring(&mut env, &event);
+        let project_id = from_jstring(&mut env, &project_id);
+        let project_name = from_jstring(&mut env, &project_name);
+        let detail = from_jstring(&mut env, &detail);
+        let file_name = from_jstring(&mut env, &file_name);
+        let secret = from_jstring(&mut env, &secret);
+        to_jstring(
+            &mut env,
+            &webhook_request_json(
+                &url,
+                &event,
+                &project_id,
+                &project_name,
+                &detail,
+                &file_name,
+                occurred_at,
+                &secret,
+            ),
+        )
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_io_github_hitduress67_sitecam_Native_analyseImageJson(
+        mut env: JNIEnv,
+        _class: JClass,
+        pixels: jni::objects::JByteArray,
+        width: i64,
+        height: i64,
+    ) -> jstring {
+        let bytes = env.convert_byte_array(&pixels).unwrap_or_default();
+        to_jstring(&mut env, &analyse_image_json(&bytes, width, height))
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_io_github_hitduress67_sitecam_Native_nearDuplicatesJson(
+        mut env: JNIEnv,
+        _class: JClass,
+        projects_json: JString,
+        max_distance: i64,
+    ) -> jstring {
+        let projects = from_jstring(&mut env, &projects_json);
+        to_jstring(&mut env, &near_duplicates_json(&projects, max_distance))
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_io_github_hitduress67_sitecam_Native_suggestTagsJson(
+        mut env: JNIEnv,
+        _class: JClass,
+        project_json: JString,
+        capture_id: JString,
+    ) -> jstring {
+        let project = from_jstring(&mut env, &project_json);
+        let capture_id = from_jstring(&mut env, &capture_id);
+        to_jstring(&mut env, &suggest_tags_json(&project, &capture_id))
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_io_github_hitduress67_sitecam_Native_projectSummaryJson(
+        mut env: JNIEnv,
+        _class: JClass,
+        project_json: JString,
+        now: i64,
+    ) -> jstring {
+        let project = from_jstring(&mut env, &project_json);
+        to_jstring(&mut env, &project_summary_json(&project, now))
+    }
 }
 
 #[cfg(test)]
@@ -4320,6 +6080,9 @@ mod tests {
             thumbnail_file: String::new(),
             original_removed: false,
             favourite: false,
+            phash: String::new(),
+            ahash: String::new(),
+            sharpness: None,
         });
         p.checklist.push(ChecklistItem {
             id: "k1".into(),
@@ -4333,7 +6096,8 @@ mod tests {
 
     #[test]
     fn version_string_names_release() {
-        assert_eq!(version_string(), "SiteCam 1.0.0 \"Site Ready\" (core)");
+        assert_eq!(version_string(), "SiteCam 1.3.0 \"Hive\" (core)");
+        assert_eq!(VERSION, env!("CARGO_PKG_VERSION"));
     }
 
     #[test]
@@ -5451,6 +7215,9 @@ mod tests {
             thumbnail_file: String::new(),
             original_removed: false,
             favourite: false,
+            phash: String::new(),
+            ahash: String::new(),
+            sharpness: None,
         }
     }
 
@@ -5682,7 +7449,10 @@ mod tests {
         assert!(!verify_pin("2469", "aabbccddeeff0011", &hash));
         assert!(!verify_pin("2468", "ddeeff0011223344", &hash)); // salt matters
         assert!(!verify_pin("2468", "aabbccddeeff0011", ""));
-        assert_ne!(hash_pin("2468", "aabbccddeeff0011"), hash_pin("2468", "ddeeff0011223344"));
+        assert_ne!(
+            hash_pin("2468", "aabbccddeeff0011"),
+            hash_pin("2468", "ddeeff0011223344")
+        );
     }
 
     #[test]
@@ -5837,8 +7607,8 @@ mod tests {
 
     #[test]
     fn audit_form_optional_photo_and_template_flags() {
-        let t = parse_template_lines("T", "Done | check | photo\nSerial | text | required")
-            .unwrap();
+        let t =
+            parse_template_lines("T", "Done | check | photo\nSerial | text | required").unwrap();
         assert!(t.items[0].required_photo && !t.items[0].required);
         assert!(parse_template_lines("T", "Done | check | notrequired").is_err());
         let mut form = FormInstance::from_template("f1", &t, 0);
@@ -5923,5 +7693,1210 @@ mod tests {
         );
         assert_eq!(format_bytes(999_999), "1.0 MB");
         assert!(distance_bearing_text(51.5, -0.12, 51.5, -0.12, false).contains("here"));
+    }
+    // ----- edge-case expansion: stamps, signing, money, forms,
+    // zip/XML/JSON tolerance, escaping, integrity, search, sync -----
+
+    #[test]
+    fn stamp_leap_days_clamps_and_coord_boundaries() {
+        assert_eq!(format_utc(951_782_400), "2000-02-29 00:00:00"); // leap
+        assert_eq!(format_utc(-2_203_891_200), "1900-03-01 00:00:00"); // 1900 not leap
+        assert_eq!(format_utc(i64::MIN), "0000-01-01 00:00:00");
+        assert_eq!(format_utc(i64::MAX), "9999-12-31 23:59:59");
+        // Exact poles / antimeridian are valid; a hair beyond is not.
+        assert_eq!(
+            format_coords(Some(90.0), Some(180.0)),
+            "90.000000, 180.000000"
+        );
+        assert_eq!(
+            format_coords(Some(-90.0), Some(-180.0)),
+            "-90.000000, -180.000000"
+        );
+        assert_eq!(format_coords(Some(90.000_001), Some(0.0)), "no GPS");
+        assert_eq!(format_coords(Some(0.0), Some(-180.000_001)), "no GPS");
+        assert_eq!(format_coords(Some(f64::INFINITY), Some(0.0)), "no GPS");
+        // No negative zero on the equator / Greenwich meridian.
+        assert_eq!(format_coords(Some(-0.0), Some(-0.0)), "0.000000, 0.000000");
+        assert_eq!(
+            stamp_text_with_format(0, Some(0.0), Some(0.0), "GPS"),
+            stamp_text(0, Some(0.0), Some(0.0))
+        ); // unknown/case-mismatched format falls back, stamp not lost
+    }
+
+    #[test]
+    fn sigv4_query_vector_and_sensitivity() {
+        // Independently computed (Python hmac/hashlib) for a
+        // ListObjectsV2-style query-signed GET with encoded prefix.
+        let auth = sigv4_authorization_query(
+            "GET",
+            "s3.example.co.uk",
+            "/bucket/Kitchen%20refit/project.json",
+            "list-type=2&prefix=Kitchen%20refit%2F",
+            "eu-west-2",
+            "AKIDEXAMPLE",
+            "testsecret",
+            &sha256_hex(b""),
+            "20261220T084500Z",
+            "20261220",
+        );
+        assert_eq!(
+            auth,
+            "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20261220/eu-west-2/s3/aws4_request, \
+             SignedHeaders=host;x-amz-content-sha256;x-amz-date, \
+             Signature=5c004b696e7a4ac2668ddc9c2280d933cf682e3c79b01827088a906613b0d9cd"
+        );
+        // Every signed input must move the signature.
+        let base = |method: &str, host: &str, uri: &str, region: &str, date: &str| {
+            sigv4_authorization(
+                method,
+                host,
+                uri,
+                region,
+                "AKIDEXAMPLE",
+                "testsecret",
+                &sha256_hex(b""),
+                "20261220T084500Z",
+                date,
+            )
+        };
+        let reference = base(
+            "GET",
+            "s3.example.co.uk",
+            "/bucket/k",
+            "eu-west-2",
+            "20261220",
+        );
+        for changed in [
+            base(
+                "PUT",
+                "s3.example.co.uk",
+                "/bucket/k",
+                "eu-west-2",
+                "20261220",
+            ),
+            base(
+                "GET",
+                "other.example.co.uk",
+                "/bucket/k",
+                "eu-west-2",
+                "20261220",
+            ),
+            base(
+                "GET",
+                "s3.example.co.uk",
+                "/bucket/other",
+                "eu-west-2",
+                "20261220",
+            ),
+            base(
+                "GET",
+                "s3.example.co.uk",
+                "/bucket/k",
+                "us-east-1",
+                "20261220",
+            ),
+            base(
+                "GET",
+                "s3.example.co.uk",
+                "/bucket/k",
+                "eu-west-2",
+                "20261221",
+            ),
+        ] {
+            assert_ne!(reference, changed);
+        }
+        // Deterministic: same inputs, same header, byte for byte.
+        assert_eq!(
+            reference,
+            base(
+                "GET",
+                "s3.example.co.uk",
+                "/bucket/k",
+                "eu-west-2",
+                "20261220"
+            )
+        );
+    }
+
+    #[test]
+    fn money_round_trip_sign_placement_and_overflow() {
+        // parse must accept format_money's own output, negatives and
+        // thousands grouping included.
+        for minor in [0, 5, -5, 123_456, -123_456, 100_000_000, -999_999_999] {
+            assert_eq!(
+                parse_money_minor(&format_money(minor, "£")),
+                Some(minor),
+                "{minor}"
+            );
+        }
+        assert_eq!(parse_money_minor("-£5.00"), Some(-500));
+        assert_eq!(parse_money_minor("£-5.00"), Some(-500));
+        assert_eq!(parse_money_minor("+£5"), Some(500));
+        assert_eq!(parse_money_minor("-£1,234.56"), Some(-123_456));
+        assert_eq!(parse_money_minor("--£5"), None);
+        assert_eq!(parse_money_minor("-"), None);
+        assert_eq!(parse_money_minor("£"), None);
+        assert_eq!(parse_money_minor(".5"), Some(50));
+        assert_eq!(parse_money_minor("5."), Some(500));
+        assert_eq!(parse_money_minor("007.50"), Some(750));
+        // i64 boundary in minor units: exact max parses, one penny
+        // more is rejected rather than wrapping.
+        assert_eq!(parse_money_minor("92233720368547758.07"), Some(i64::MAX));
+        assert_eq!(parse_money_minor("92233720368547758.08"), None);
+        assert_eq!(format_money(i64::MIN, "£"), "-£92,233,720,368,547,758.08");
+    }
+
+    #[test]
+    fn qty_and_percent_edges() {
+        assert_eq!(parse_qty_milli("-2.5"), Some(-2500));
+        assert_eq!(parse_qty_milli("1,5"), None); // comma is not a decimal point
+        assert_eq!(format_qty(-2500), "-2.5");
+        assert_eq!(format_qty(-1), "-0.001");
+        assert_eq!(format_qty(1005), "1.005");
+        assert_eq!(format_qty(0), "0");
+        for milli in [0, 1, -1, 125, -2500, 1_000_000] {
+            assert_eq!(parse_qty_milli(&format_qty(milli)), Some(milli));
+        }
+        assert_eq!(parse_percent_bps("-5%"), Some(-500));
+        assert_eq!(parse_percent_bps("20 %"), Some(2000));
+        assert_eq!(parse_percent_bps("0.001%"), None); // >2dp
+        assert_eq!(parse_percent_bps("%20"), None);
+        assert_eq!(parse_percent_bps(""), None);
+    }
+
+    #[test]
+    fn invoice_credit_note_tax_rounding_and_validation() {
+        // Credit note: negative subtotal, discount ignored, tax
+        // follows the sign.
+        let mut inv = sample_invoice();
+        inv.items = vec![LineItem {
+            description: "Refund".into(),
+            qty_milli: -1000,
+            unit_price_minor: 10_000,
+        }];
+        inv.discount_minor = 500;
+        let t = inv.totals();
+        assert_eq!(
+            (
+                t.subtotal_minor,
+                t.discount_minor,
+                t.tax_minor,
+                t.total_minor
+            ),
+            (-10_000, 0, -2_000, -12_000)
+        );
+        // Tax of exactly half a penny rounds away from zero, both ways.
+        inv.items = vec![LineItem {
+            description: "x".into(),
+            qty_milli: 1000,
+            unit_price_minor: 5,
+        }];
+        inv.discount_minor = 0;
+        inv.tax_rate_bps = 1000; // 10% of 5p = 0.5p
+        assert_eq!(inv.totals().tax_minor, 1);
+        inv.items[0].qty_milli = -1000;
+        assert_eq!(inv.totals().tax_minor, -1);
+        // Validation catches each bad field independently.
+        let mut bad = sample_invoice();
+        bad.currency = "123456789".into();
+        bad.status = "overdue".into();
+        bad.kind = "quote".into();
+        bad.items[0].qty_milli = 0;
+        bad.items[1].qty_milli = -1000;
+        bad.items[1].unit_price_minor = -100;
+        let errors = bad.validation_errors();
+        for needle in ["currency", "status", "type", "zero", "negative"] {
+            assert!(
+                errors.iter().any(|e| e.contains(needle)),
+                "{needle}: {errors:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn form_value_edges_and_completion_floor() {
+        let item = |kind: &str, value: &str| FormItemState {
+            id: "i".into(),
+            label: "Field".into(),
+            kind: kind.into(),
+            required: true,
+            required_photo: false,
+            done: false,
+            done_at: None,
+            value: value.into(),
+            photo_capture_id: String::new(),
+        };
+        assert!(item("number", "1e3").value_error().is_none());
+        assert!(item("number", " 42 ").value_error().is_none());
+        assert!(item("number", "inf").value_error().is_some());
+        assert!(item("number", "NaN").value_error().is_some());
+        assert!(item("number", "1,5").value_error().is_some());
+        assert!(item("yesno", "NO").value_error().is_none());
+        assert!(item("yesno", "y").value_error().is_some());
+        assert!(item("bogus", "x").value_error().is_some());
+        assert!(!item("bogus", "").is_satisfied());
+        // Century leap rules.
+        assert!(!valid_ymd("1900-02-29"));
+        assert!(valid_ymd("2000-02-29"));
+        assert!(!valid_ymd("2026-04-31"));
+        assert!(!valid_ymd("2026-00-10"));
+        assert!(!valid_ymd("2026-01-00"));
+        // Completion floors (2/3 = 66, never a rounded-up 67/100).
+        let mut form = FormInstance {
+            id: "f".into(),
+            name: "F".into(),
+            template_name: String::new(),
+            created_at: 0,
+            items: vec![item("text", "a"), item("text", "b"), item("text", "")],
+            author_id: String::new(),
+            author_name: String::new(),
+        };
+        assert_eq!(form.completion_percent(), 66);
+        assert!(!form.is_complete());
+        form.items.clear();
+        assert_eq!(form.completion_percent(), 0);
+        assert!(!form.is_complete()); // empty is not complete
+    }
+
+    #[test]
+    fn template_lines_crlf_flags_and_limits() {
+        let t = parse_template_lines(
+            "  Boiler  ",
+            "Removed | CHECK | required photo\r\nSerial | text\r\nRemoved | check",
+        )
+        .unwrap();
+        assert_eq!(t.name, "Boiler");
+        assert_eq!(t.items.len(), 3); // duplicate labels are allowed
+        assert!(t.items[0].required && t.items[0].required_photo);
+        assert_eq!(t.items[0].kind, "check");
+        assert!(parse_template_lines("T", "A | check | required | photo | extra").is_err());
+        assert!(parse_template_lines("T", "A | | required").is_err());
+        let long_label = "x".repeat(201);
+        assert!(parse_template_lines("T", &long_label).is_err());
+        assert!(parse_template_lines(&"n".repeat(101), "A").is_err());
+    }
+
+    #[test]
+    fn zip_unknown_kind_case_duplicates_and_shapes() {
+        let project: Vec<String> = ["project.json", "sitecam-manifest.json"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        // An unknown kind must not silently fall back to "project".
+        assert!(validate_zip_entries(&project, "bogus").is_err());
+        assert!(validate_zip_entries(&project, "Backup").is_err());
+        assert!(validate_zip_entries(&[], "project").is_err());
+        // Case-folded duplicates collide on case-insensitive filesystems.
+        let dup: Vec<String> = ["project.json", "Project.json", "sitecam-manifest.json"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert!(validate_zip_entries(&dup, "project").is_err());
+        for bad in ["photos/", "a\u{1}.jpg", "./project.json", "a//b.jpg"] {
+            let mut entries = project.clone();
+            entries.push(bad.to_string());
+            assert!(
+                validate_zip_entries(&entries, "project").is_err(),
+                "{bad:?}"
+            );
+        }
+        // Backup with the marker but no project inside.
+        assert!(validate_zip_entries(&["sitecam-backup.json".to_string()], "backup").is_err());
+        // Whitespace-padded entry names are rejected: validation
+        // must see the same name extraction will look up.
+        let padded: Vec<String> = [" project.json ", "sitecam-manifest.json"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert!(validate_zip_entries(&padded, "project").is_err());
+    }
+
+    #[test]
+    fn xml_entities_cdata_and_size_tolerance() {
+        // No namespace prefix, CDATA href, numeric entity, bad sizes.
+        let dav = r#"<multistatus>
+          <response><href><![CDATA[/dav/My Proj/a&b.jpg]]></href>
+            <propstat><prop><getcontentlength>lots</getcontentlength></prop></propstat></response>
+          <response><href>/dav/caf&#233;.jpg</href>
+            <propstat><prop><getcontentlength>-5</getcontentlength></prop></propstat></response>
+        </multistatus>"#;
+        let entries = parse_webdav_listing(dav);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].name, "a&b.jpg");
+        assert_eq!(entries[0].size, -1); // unparseable = unknown
+        assert_eq!(entries[1].name, "café.jpg");
+        assert_eq!(entries[1].size, -1); // negative = unknown, not a size
+                                         // S3: unknown entity preserved literally, folder keys are dirs,
+                                         // truncated XML yields nothing rather than panicking.
+        let s3 = parse_s3_listing(
+            "<ListBucketResult><Contents><Key>a&nbsp;b/</Key><Size>-1</Size></Contents></ListBucketResult>",
+        );
+        assert_eq!(s3.len(), 1);
+        assert_eq!(s3[0].path, "a&nbsp;b/");
+        assert!(s3[0].is_dir);
+        assert_eq!(s3[0].size, -1);
+        assert!(parse_s3_listing("<Contents><Key>x").is_empty());
+        assert!(parse_webdav_listing("<response><href>/x").is_empty());
+        assert!(parse_webdav_listing("").is_empty());
+    }
+
+    #[test]
+    fn json_null_defaults_for_every_defaulted_field() {
+        // Null in any defaulted field reads as that field's default —
+        // status/kind/currency/role/include_*/branding included.
+        let p = Project::from_json(
+            r#"{"id":"x","status":null,
+                "captures":[{"id":"c","kind":null}],
+                "invoices":[{"id":"i","kind":null,"status":null,"currency":null}],
+                "crew":[{"id":"m","role":null,"colour":null}],
+                "forms":[{"id":"f","items":[{"id":"i1","kind":null}]}]}"#,
+        )
+        .unwrap();
+        assert_eq!(p.status, "active");
+        assert_eq!(p.captures[0].kind, "photo");
+        assert_eq!(p.invoices[0].kind, "invoice");
+        assert_eq!(p.invoices[0].status, "draft");
+        assert_eq!(p.invoices[0].currency, "£");
+        assert_eq!(p.crew[0].role_name(), "viewer");
+        assert_eq!(p.crew[0].colour_valid(), "#E08A3C");
+        assert_eq!(p.forms[0].items[0].kind, "check");
+        let html = report_html_options_from_json(
+            &p.to_json().unwrap(),
+            r#"{"template":null,"include_checklist":null,"branding":null}"#,
+        )
+        .unwrap();
+        assert!(html.contains("standard template"), "{html}");
+        let branding: Branding = serde_json::from_str(r#"{"header_colour":null}"#).unwrap();
+        assert_eq!(branding.colour(), "#E08A3C");
+        // Wrong *types* are still errors, not silent defaults.
+        assert!(Project::from_json(r#"{"captures":{}}"#).is_err());
+        assert!(Project::from_json(r#"{"status":42}"#).is_err());
+        assert!(Project::from_json(r#"{"captures":[{"latitude":"51.5"}]}"#).is_err());
+        // Unknown fields are ignored (forward compatibility).
+        assert!(Project::from_json(r#"{"id":"x","future_field":[1,2]}"#).is_ok());
+    }
+
+    #[test]
+    fn html_escaping_filter_currency_logo_and_colour() {
+        // The report filter description carries the user's tag text.
+        let p = sample();
+        let opts = ReportOptions {
+            tag: "\"><script>alert(1)</script>".into(),
+            ..ReportOptions::default()
+        };
+        let html = report_html_with_options(&p, &opts);
+        assert!(!html.contains("<script>alert"), "{html}");
+        assert!(html.contains("&lt;script&gt;"));
+        // Invoice currency is user text interpolated beside amounts.
+        let mut inv = sample_invoice();
+        inv.currency = "<b>£</b>".into();
+        inv.notes = "line one\n<script>x</script>".into();
+        let branding = Branding {
+            company_name: String::new(),
+            header_colour: "#fff}</style><script>alert(1)</script>".into(),
+            logo_data_uri: "data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=".into(),
+        };
+        let html = invoice_html(&p, &inv, &branding);
+        assert!(!html.contains("<b>£</b>"), "{html}");
+        assert!(html.contains("&lt;b&gt;£&lt;/b&gt;"));
+        assert!(html.contains("line one<br>&lt;script&gt;"));
+        assert!(!html.contains("svg+xml")); // SVG logo (scriptable) refused
+        assert!(!html.contains("<script>alert"));
+        assert!(html.contains("#E08A3C")); // colour injection falls back
+    }
+
+    #[test]
+    fn integrity_whitespace_case_and_removed_precedence() {
+        assert!(verify_hash(
+            b"abc",
+            &format!("  {}  ", sha256_hex(b"abc").to_uppercase())
+        ));
+        let mut p = sample();
+        let mut short = p.captures[0].clone();
+        short.id = "c2".into();
+        short.file_name = "IMG_2.jpg".into();
+        short.sha256 = "a".repeat(63); // not a SHA-256 hex digest
+        let mut removed = p.captures[0].clone();
+        removed.id = "c3".into();
+        removed.file_name = "IMG_3.jpg".into();
+        removed.original_removed = true;
+        p.captures.extend([short, removed]);
+        let mut hashes = std::collections::HashMap::new();
+        hashes.insert(
+            "IMG_1.jpg".to_string(),
+            format!("  {} ", sha256_hex(b"fake-jpeg").to_uppercase()),
+        );
+        hashes.insert("IMG_3.jpg".to_string(), sha256_hex(b"tampered"));
+        let report = integrity_report(&p, &hashes);
+        let statuses: Vec<&str> = report.iter().map(|e| e.status.as_str()).collect();
+        // Padded/upper-case actual still verifies; a removed original
+        // is "removed" even when a stray file hashes differently.
+        assert_eq!(statuses, ["ok", "no_hash", "removed"]);
+    }
+
+    #[test]
+    fn search_unicode_repeated_tokens_and_word_ranking() {
+        let mut p = Project::new("p1", "Café 防水工程", 10);
+        p.captures.push(capture("c1", "Boiler roof checked", 20));
+        let mut q = Project::new("p2", "Bathroom", 10);
+        q.captures.push(capture("c2", "roofing felt", 30));
+        let projects = vec![p, q];
+        assert!(search_projects(&projects, "CAFÉ")
+            .iter()
+            .any(|h| h.kind == "project"));
+        assert!(search_projects(&projects, "防水")
+            .iter()
+            .any(|h| h.kind == "project"));
+        assert!(search_projects(&projects, "🏠 !!!").is_empty());
+        // Whole-word "roof" outranks substring "roofing".
+        let hits = search_projects(&projects, "roof");
+        assert_eq!(hits[0].capture_id, "c1");
+        // A repeated token scores once, not twice.
+        let repeated = search_projects(&projects, "roof roof");
+        assert_eq!(repeated[0].capture_id, "c1");
+        assert_eq!(repeated[0].score, hits[0].score);
+    }
+
+    #[test]
+    fn sync_whitespace_partial_state_and_conflict_names() {
+        use SyncDecision::*;
+        assert_eq!(decide_sync(" ABC ", "abc", "", 0, 0), UpToDate);
+        assert_eq!(decide_sync("  ", "b", "", 0, 1), Pull);
+        // Partial last-sync state: only the local hash was recorded.
+        assert_eq!(
+            decide_sync_state("l", "r2", "l", "", 5, 9),
+            ConflictPullWins
+        );
+        assert_eq!(
+            decide_sync_state("l2", "r", "l", "", 9, 5),
+            ConflictPushWins
+        );
+        assert_eq!(
+            conflict_file_name("a/b/My Project.json", 0, ""),
+            "My-Project.conflict-19700101-000000-project.json"
+        );
+        assert_eq!(
+            conflict_file_name("project.json", 0, "Émile Zola"),
+            "project.conflict-19700101-000000-émile-zola.json"
+        );
+        assert_eq!(
+            conflict_file_name("noext", 0, "Jo"),
+            "noext.conflict-19700101-000000-jo"
+        );
+    }
+
+    #[test]
+    fn sanitize_symbol_only_names_do_not_collide() {
+        let house = sanitize_segment("🏠");
+        let hammer = sanitize_segment("🔨");
+        assert_ne!(house, hammer);
+        assert!(house.starts_with("project-"), "{house}");
+        assert!(sanitize_segment("!!!").starts_with("project-"));
+        // Blank/dots keep the plain documented fallback.
+        assert_eq!(sanitize_segment("..."), "project");
+        assert_eq!(sanitize_segment(" - "), "project");
+        // Distinct server folders for emoji-named projects.
+        assert_ne!(
+            upload_key("🏠", 0, "IMG_1.jpg"),
+            upload_key("🔨", 0, "IMG_1.jpg")
+        );
+    }
+
+    #[test]
+    fn server_url_encoding_and_endpoint_hygiene() {
+        // Query/fragment on the endpoint (a pasted share link) must
+        // not leak into file URLs; + and unicode are encoded, ~ kept.
+        assert_eq!(
+            server_file_url(
+                "webdav",
+                "https://x.example/dav/?token=secret#frag",
+                "",
+                "/a+b/~c/é.jpg/"
+            ),
+            "https://x.example/dav/a%2Bb/~c/%C3%A9.jpg"
+        );
+        assert_eq!(
+            server_file_url("webdav", "https://x.example/dav", "", ""),
+            "https://x.example/dav/"
+        );
+        // S3 with no bucket configured: no empty bucket segment.
+        assert_eq!(
+            server_file_url("s3", "https://x.example", "  ", "k.jpg"),
+            "https://x.example/k.jpg"
+        );
+        assert_eq!(percent_encode_segment("a b#c?d"), "a%20b%23c%3Fd");
+    }
+
+    #[test]
+    fn geo_compass_boundaries_and_distance_rounding() {
+        assert_eq!(compass_point(11.24), "N");
+        assert_eq!(compass_point(11.26), "NNE");
+        assert_eq!(compass_point(348.74), "NNW");
+        assert_eq!(compass_point(348.76), "N");
+        assert_eq!(compass_point(f64::NAN), "");
+        assert_eq!(compass_point(f64::INFINITY), "");
+        // Rounding must not produce "1000 m" / "1000 ft".
+        assert_eq!(format_distance(999.4, false), "999 m");
+        assert_eq!(format_distance(999.6, false), "1.00 km");
+        assert!(format_distance(304.8, true).ends_with(" mi"));
+        assert_eq!(format_distance(f64::NAN, false), "unknown");
+        // Due north / due east on the equator.
+        assert!(bearing_deg(0.0, 0.0, 1.0, 0.0).unwrap().abs() < 0.001);
+        assert!((bearing_deg(0.0, 0.0, 0.0, 1.0).unwrap() - 90.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn mentions_boundaries_and_initials_unicode() {
+        let crew = vec![
+            crew_member("jo", "Jo Smith", "admin"),
+            crew_member("sam", "Sam", "crew"),
+        ];
+        assert_eq!(parse_mentions("(@Jo) check", &crew), ["jo"]);
+        assert_eq!(parse_mentions("@Jo, hi", &crew), ["jo"]);
+        assert_eq!(parse_mentions("@Jo Smith! done", &crew), ["jo"]);
+        assert!(parse_mentions("mail jo@sam.example", &crew).is_empty());
+        assert!(parse_mentions("@", &crew).is_empty());
+        assert_eq!(initials_of("Émile Zola"), "ÉZ");
+        assert_eq!(initials_of("-Jo Smith"), "JS");
+        assert_eq!(initials_of("🏠 Smith"), "S");
+        assert_eq!(initials_of("jo"), "J");
+    }
+
+    #[test]
+    fn pin_unicode_digits_and_salt_rules() {
+        assert!(!pin_valid("١٢٣٤")); // Arabic-Indic digits are not PIN digits
+        assert!(!pin_valid("12 4"));
+        // A too-short salt never verifies, even with the matching hash.
+        let short = hash_pin("2468", "aabb");
+        assert!(!verify_pin("2468", "aabb", &short));
+        // Stored hash comparison is case-insensitive.
+        let hash = hash_pin("2468", "aabbccddeeff0011");
+        assert!(verify_pin("2468", "aabbccddeeff0011", &hash.to_uppercase()));
+        assert!(!verify_pin("2468", "aabbccddeeff0011", &hash[..63]));
+    }
+
+    #[test]
+    fn video_extensions_agree_between_filter_and_report() {
+        let mut p = Project::new("p", "P", 0);
+        let mut mov = capture("a", "", 100);
+        mov.file_name = "a.MOV".into();
+        let mut webm = capture("b", "", 200);
+        webm.file_name = "b.webm".into();
+        let photo = capture("c", "", 300);
+        assert!(mov.is_video() && webm.is_video() && !photo.is_video());
+        p.captures = vec![mov, webm, photo];
+        let video = CaptureFilter {
+            kind: "video".into(),
+            ..Default::default()
+        };
+        assert_eq!(filter_capture_ids(&p, &video), ["b", "a"]);
+        let photos = CaptureFilter {
+            kind: "photo".into(),
+            ..Default::default()
+        };
+        assert_eq!(filter_capture_ids(&p, &photos), ["c"]);
+        assert!(report_html(&p).contains("<video controls"));
+    }
+
+    #[test]
+    fn tag_matching_is_unicode_case_insensitive() {
+        let mut p = Project::new("p", "P", 0);
+        let mut c = capture("a", "", 100);
+        c.tags = vec!["Café".into()];
+        p.captures = vec![c];
+        assert_eq!(p.captures_with_tag("CAFÉ").len(), 1);
+        let opts = ReportOptions {
+            tag: "CAFÉ".into(),
+            ..ReportOptions::default()
+        };
+        assert_eq!(opts.included_capture_ids(&p), ["a"]);
+        let filter = CaptureFilter {
+            tag: "café".into(),
+            ..Default::default()
+        };
+        assert_eq!(filter_capture_ids(&p, &filter), ["a"]);
+    }
+
+    #[test]
+    fn duplicate_groups_ordering_and_invalid_hashes() {
+        let mut p = Project::new("p1", "One", 0);
+        for (id, hash) in [
+            ("a", "a".repeat(64)),
+            ("b", "a".repeat(64)),
+            ("c", "a".repeat(64)),
+            ("d", "b".repeat(64)),
+            ("e", "b".repeat(64)),
+            ("f", "c".repeat(63)), // invalid: never groups
+            ("g", "c".repeat(63)),
+        ] {
+            let mut cap = capture(id, "", 0);
+            cap.sha256 = hash;
+            p.captures.push(cap);
+        }
+        let groups = duplicate_groups(&[p]);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].captures.len(), 3); // largest group first
+        assert_eq!(groups[1].captures.len(), 2);
+    }
+
+    #[test]
+    fn measurement_display_and_validation_edges() {
+        let m = Measurement {
+            id: "m".into(),
+            label: "  Span  ".into(),
+            value: 12.3456,
+            unit: "m".into(),
+            x1: 0.0,
+            y1: 0.0,
+            x2: 1.0,
+            y2: 0.0,
+        };
+        assert_eq!(m.display(), "Span: 12.346 m");
+        let mut bad = m.clone();
+        bad.value = f64::NAN;
+        assert!(!bad.is_valid());
+        bad.value = 1.0;
+        bad.unit = "M".into(); // units are exact, lower-case
+        assert!(!bad.is_valid());
+        bad.unit = "ft".into();
+        bad.y2 = f64::INFINITY;
+        assert!(!bad.is_valid());
+    }
+
+    #[test]
+    fn large_project_search_filter_and_duplicates_stay_bounded() {
+        // 1,000 captures: the job-site scale the grid/search/report
+        // paths are budgeted for. Counts must stay exact and the
+        // search result cap must hold however many records match.
+        let mut p = Project::new("big", "Big site", 0);
+        for i in 0..1000 {
+            let mut c = capture(
+                &format!("c{i}"),
+                if i % 10 == 0 { "boiler room" } else { "wall" },
+                1_700_000_000 + i,
+            );
+            c.tags = vec![if i % 2 == 0 { "before" } else { "after" }.into()];
+            c.favourite = i % 100 == 0;
+            // Every capture shares one of 10 hashes: 10 duplicate
+            // groups of 100.
+            c.sha256 = format!("{:064x}", i % 10);
+            p.captures.push(c);
+        }
+        let hits = search_projects(std::slice::from_ref(&p), "boiler");
+        assert_eq!(hits.len(), 100);
+        // A token matching everything is capped, not unbounded.
+        assert_eq!(search_projects(std::slice::from_ref(&p), "wall").len(), 200);
+        let before = CaptureFilter {
+            tag: "before".into(),
+            ..Default::default()
+        };
+        let ids = filter_capture_ids(&p, &before);
+        assert_eq!(ids.len(), 500);
+        assert_eq!(ids[0], "c998"); // newest first
+        let favourites = CaptureFilter {
+            favourites_only: true,
+            sort: "favourites_first".into(),
+            ..Default::default()
+        };
+        assert_eq!(filter_capture_ids(&p, &favourites).len(), 10);
+        let groups = duplicate_groups(std::slice::from_ref(&p));
+        assert_eq!(groups.len(), 10);
+        assert!(groups.iter().all(|g| g.captures.len() == 100));
+        // JSON round-trip at scale (the grid/search entry point).
+        let json = p.to_json().unwrap();
+        let back = Project::from_json(&json).unwrap();
+        assert_eq!(back.captures.len(), 1000);
+        assert_eq!(
+            filter_capture_ids_json(&json, "{}").matches("\"c").count(),
+            1000
+        );
+    }
+
+    // ----- integrations & on-device analysis -----
+
+    fn checkerboard(w: usize, h: usize, cell: usize) -> Vec<u8> {
+        let mut px = vec![0u8; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                px[y * w + x] = if (x / cell + y / cell) % 2 == 0 {
+                    30
+                } else {
+                    220
+                };
+            }
+        }
+        px
+    }
+
+    fn box_blur(px: &[u8], w: usize, h: usize, radius: usize) -> Vec<u8> {
+        let mut out = vec![0u8; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let (mut sum, mut n) = (0u32, 0u32);
+                for dy in y.saturating_sub(radius)..=(y + radius).min(h - 1) {
+                    for dx in x.saturating_sub(radius)..=(x + radius).min(w - 1) {
+                        sum += px[dy * w + dx] as u32;
+                        n += 1;
+                    }
+                }
+                out[y * w + x] = (sum / n) as u8;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn sharpness_separates_sharp_blurred_and_flat() {
+        let sharp = checkerboard(128, 128, 8);
+        let blurred = box_blur(&sharp, 128, 128, 6);
+        let flat = vec![128u8; 128 * 128];
+        let a = analyse_grayscale(&sharp, 128, 128).unwrap();
+        let b = analyse_grayscale(&blurred, 128, 128).unwrap();
+        let f = analyse_grayscale(&flat, 128, 128).unwrap();
+        assert!(!a.blurry && a.sharpness > BLUR_THRESHOLD, "{a:?}");
+        assert!(
+            b.sharpness < a.sharpness / 4.0,
+            "{} vs {}",
+            b.sharpness,
+            a.sharpness
+        );
+        assert!(f.blurry && f.sharpness == 0.0);
+        assert_eq!(f.exposure, "ok");
+        // Exposure extremes.
+        assert_eq!(
+            analyse_grayscale(&vec![5u8; 64 * 64], 64, 64)
+                .unwrap()
+                .exposure,
+            "dark"
+        );
+        assert_eq!(
+            analyse_grayscale(&vec![250u8; 64 * 64], 64, 64)
+                .unwrap()
+                .exposure,
+            "bright"
+        );
+        // Bad input is an error, never a panic.
+        assert!(analyse_grayscale(&[0u8; 10], 128, 128).is_err());
+        assert!(analyse_grayscale(&[0u8; 4], 2, 2).is_err());
+        let json = analyse_image_json(&sharp, 128, 128);
+        assert!(json.contains("\"phash\""), "{json}");
+        assert!(analyse_image_json(&sharp, -1, 128).contains("error"));
+    }
+
+    #[test]
+    fn perceptual_hash_stable_under_reencode_noise() {
+        // A scene with broad structure: left dark, right bright,
+        // dark band across the middle.
+        let mut scene = vec![0u8; 128 * 96];
+        for y in 0..96 {
+            for x in 0..128 {
+                // Deterministic block pattern with structure at
+                // roughly the dHash grid scale.
+                let (cx, cy) = (x / 8, y / 8);
+                scene[y * 128 + x] = (((cx * 37 + cy * 91) % 200) + 28) as u8;
+            }
+        }
+        // Same scene, brightness shifted and lightly blurred
+        // (a recompress / re-save), plus an unrelated inverse.
+        let shifted: Vec<u8> = scene.iter().map(|p| p.saturating_add(12)).collect();
+        let resaved = box_blur(&shifted, 128, 96, 1);
+        let inverse: Vec<u8> = scene.iter().map(|p| 255 - p).collect();
+        let a = analyse_grayscale(&scene, 128, 96).unwrap();
+        let b = analyse_grayscale(&resaved, 128, 96).unwrap();
+        let c = analyse_grayscale(&inverse, 128, 96).unwrap();
+        assert_eq!(a.phash.len(), 16);
+        assert_eq!(phash_distance(&a.phash, &a.phash), Some(0));
+        assert!(
+            phash_distance(&a.phash, &b.phash).unwrap() <= NEAR_DUPLICATE_MAX_DISTANCE,
+            "{} vs {}",
+            a.phash,
+            b.phash
+        );
+        assert!(phash_distance(&a.phash, &c.phash).unwrap() > 20);
+        assert_eq!(phash_distance("", &a.phash), None);
+        assert_eq!(phash_distance("xyz", &a.phash), None);
+    }
+
+    #[test]
+    fn near_duplicate_groups_skip_exact_and_unrelated() {
+        let mut p = Project::new("p1", "Job", 0);
+        let mk = |id: &str, phash: &str, sha: &str, at: i64| {
+            let mut c = capture(id, "", at);
+            c.phash = phash.into();
+            c.sha256 = sha.into();
+            c
+        };
+        p.captures
+            .push(mk("c1", "0000000000000000", "a".repeat(64).as_str(), 10));
+        // 3 bits away, different bytes: near-duplicate of c1.
+        p.captures
+            .push(mk("c2", "0000000000000007", "b".repeat(64).as_str(), 20));
+        // Exact byte copy of c1 (same sha, same phash): the exact
+        // duplicate check owns this pair; it must not be the only
+        // reason a group forms, but c2 links the group anyway.
+        p.captures
+            .push(mk("c3", "0000000000000000", "a".repeat(64).as_str(), 30));
+        // Unrelated scene and an unanalysed capture.
+        p.captures
+            .push(mk("c4", "ffffffffffffffff", "c".repeat(64).as_str(), 40));
+        p.captures.push(mk("c5", "", "", 50));
+        let groups = near_duplicate_groups(&[p.clone()], NEAR_DUPLICATE_MAX_DISTANCE);
+        assert_eq!(groups.len(), 1, "{groups:?}");
+        let ids: Vec<&str> = groups[0]
+            .captures
+            .iter()
+            .map(|c| c.capture_id.as_str())
+            .collect();
+        assert_eq!(ids, ["c1", "c2", "c3"]);
+        assert_eq!(groups[0].max_distance, 3);
+        // Exact copies alone form no near group.
+        let mut q = Project::new("p2", "Job2", 0);
+        q.captures
+            .push(mk("d1", "0000000000000000", "a".repeat(64).as_str(), 1));
+        q.captures
+            .push(mk("d2", "0000000000000000", "a".repeat(64).as_str(), 2));
+        assert!(near_duplicate_groups(&[q], 6).is_empty());
+        assert!(near_duplicates_json("not json", 6) == "[]");
+    }
+
+    #[test]
+    fn suggest_tags_from_cluster_day_words_and_flags() {
+        let mut p = Project::new("p1", "Kitchen", 0);
+        let base = 1_767_225_600; // 2026-01-01 (Thursday) UTC
+        for i in 0..3 {
+            let mut c = capture(&format!("n{i}"), "", base + i * 60);
+            c.latitude = Some(51.5074);
+            c.longitude = Some(-0.1278);
+            c.tags = vec!["boiler".into()];
+            p.captures.push(c);
+        }
+        let mut target = capture("t1", "new boiler fitted", base + 3600);
+        target.file_name = "kitchen-after.jpg".into();
+        target.latitude = Some(51.50745);
+        target.longitude = Some(-0.12785);
+        target.sharpness = Some(12.0);
+        p.captures.push(target);
+        let suggestions = suggest_tags(&p, "t1");
+        let tags: Vec<&str> = suggestions.iter().map(|s| s.tag.as_str()).collect();
+        assert!(tags.contains(&"boiler"), "{tags:?}");
+        assert!(tags.contains(&"kitchen"), "{tags:?}");
+        assert!(tags.contains(&"after"), "{tags:?}");
+        assert!(tags.contains(&"check-sharpness"), "{tags:?}");
+        assert!(!tags.contains(&"no-gps"), "{tags:?}");
+        // Cluster reason is stated, and existing tags are not
+        // re-suggested.
+        assert!(suggestions
+            .iter()
+            .any(|s| s.tag == "boiler" && s.reason.contains("25 m")));
+        p.captures[3].tags = vec!["boiler".into(), "kitchen".into()];
+        let again = suggest_tags(&p, "t1");
+        assert!(!again
+            .iter()
+            .any(|s| s.tag == "boiler" || s.tag == "kitchen"));
+        assert!(suggest_tags(&p, "missing").is_empty());
+        assert!(suggest_tags_json("bad", "t1") == "[]");
+    }
+
+    #[test]
+    fn summary_counts_highlights_and_text() {
+        let mut p = sample();
+        p.due_date = "2026-01-03".into();
+        p.captures[0].tags = vec!["boiler".into()];
+        p.captures[0].sharpness = Some(10.0);
+        let mut second = capture("c2", "", 1_767_225_600 + 3600);
+        second.tags = vec!["boiler".into()];
+        second.kind = "video".into();
+        second.file_name = "VID_2.mp4".into();
+        p.captures.push(second);
+        let mut third = capture("c3", "", 1_767_225_600 + 7200);
+        third.tags = vec!["boiler".into()];
+        p.captures.push(third);
+        p.checklist.push(ChecklistItem {
+            id: "k2".into(),
+            label: "Second fix".into(),
+            done: false,
+            done_at: None,
+            done_by: String::new(),
+        });
+        let now = 1_767_225_600 + 4 * 86_400; // 2026-01-05: 2 days overdue
+        let s = project_summary_at(&p, now);
+        assert_eq!(s.captures, 3);
+        assert_eq!(s.videos, 1);
+        assert_eq!(s.photos, 2);
+        assert_eq!(s.active_days, 1);
+        assert_eq!(s.checklist_percent, 50);
+        assert_eq!(s.blurry_captures, 1);
+        assert_eq!(s.top_tags[0].tag, "boiler");
+        assert_eq!(s.top_tags[0].count, 3);
+        assert!(
+            s.highlights.iter().any(|h| h.contains("overdue")),
+            "{:?}",
+            s.highlights
+        );
+        assert!(s.highlights.iter().any(|h| h.contains("Busiest day")));
+        assert!(s.text.contains("SiteCam project summary"), "{}", s.text);
+        assert!(s.text.contains("Checklist: 1/2 done (50%)"), "{}", s.text);
+        let json = project_summary_json(&p.to_json().unwrap(), now);
+        assert!(json.contains("\"highlights\""), "{json}");
+        assert!(project_summary_json("bad", now).contains("error"));
+        // Empty project summarises cleanly.
+        let empty = project_summary_at(&Project::new("e", "Empty", 0), now);
+        assert_eq!(empty.captures, 0);
+        assert!(empty.highlights.iter().any(|h| h.contains("No captures")));
+    }
+
+    #[test]
+    fn csv_export_quotes_and_neutralises_formulas() {
+        let mut p = sample();
+        p.due_date = "2026-02-01".into();
+        p.captures[0].note = "=SUM(A1:A9), \"quoted\"\nsecond line".into();
+        p.captures[0].tags = vec!["before".into(), "boiler".into()];
+        p.captures[0].phash = "0123456789abcdef".into();
+        p.captures[0].sharpness = Some(321.25);
+        let csv = captures_csv(&p);
+        assert!(csv.starts_with('\u{feff}'), "{csv:?}");
+        assert!(csv.contains("project_id,project_name"), "{csv}");
+        assert!(csv.contains("2026-02-01"), "{csv}");
+        assert!(csv.contains("before; boiler"), "{csv}");
+        assert!(csv.contains("0123456789abcdef"), "{csv}");
+        assert!(csv.contains("321.3") || csv.contains("321.2"), "{csv}");
+        // Formula-led note is apostrophe-guarded and CSV-quoted.
+        assert!(csv.contains("\"'=SUM(A1:A9), \"\"quoted\"\""), "{csv}");
+        assert!(csv.contains("51.507400,-0.127800"), "{csv}");
+        let projects = projects_csv(&[p.clone()], 1_767_225_600);
+        assert!(projects.contains("Kitchen refit"), "{projects}");
+        assert!(captures_csv_json("bad").is_empty());
+        assert!(projects_csv_json("bad", 0).contains("project_id"));
+    }
+
+    #[test]
+    fn json_export_envelope_round_trips() {
+        let mut p = sample();
+        p.due_date = "2026-02-01".into();
+        let text = export_json(&p, 1_767_225_600);
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["format"], "sitecam-export");
+        assert_eq!(value["version"], 1);
+        assert_eq!(value["project"]["due_date"], "2026-02-01");
+        assert_eq!(value["summary"]["captures"], 1);
+        let reparsed: Project = serde_json::from_value(value["project"].clone()).unwrap();
+        assert_eq!(reparsed.name, p.name);
+        assert!(export_json_from_json("bad", 0).is_empty());
+        // Old project JSON without the new fields still parses.
+        let old = Project::from_json(
+            r#"{"id":"x","name":"Old","captures":[{"id":"c","file_name":"a.jpg"}]}"#,
+        )
+        .unwrap();
+        assert!(old.due_date.is_empty());
+        assert!(old.captures[0].phash.is_empty());
+        assert!(old.captures[0].sharpness.is_none());
+    }
+
+    #[test]
+    fn deadline_ics_all_day_event() {
+        let mut p = sample();
+        assert!(deadline_ics(&p, 1_767_225_600).is_none());
+        p.due_date = "2026-12-31".into();
+        p.address = "1 Example Street, Town; North".into();
+        let ics = deadline_ics(&p, 1_767_225_600).unwrap();
+        assert!(ics.contains("BEGIN:VCALENDAR"), "{ics}");
+        assert!(ics.contains("DTSTART;VALUE=DATE:20261231"), "{ics}");
+        // All-day end is the following day, across the year edge.
+        assert!(ics.contains("DTEND;VALUE=DATE:20270101"), "{ics}");
+        assert!(ics.contains("DTSTAMP:20260101T000000Z"), "{ics}");
+        assert!(
+            ics.contains("LOCATION:1 Example Street\\, Town\\; North"),
+            "{ics}"
+        );
+        assert!(ics.lines().all(|l| l.len() <= 75), "{ics}");
+        p.due_date = "31/12/2026".into();
+        assert!(deadline_ics(&p, 0).is_none());
+        assert!(deadline_ics_from_json("bad", 0).is_empty());
+    }
+
+    #[test]
+    fn webhook_url_validation() {
+        assert_eq!(
+            validate_webhook_url(" https://example.com/hooks/sitecam?x=1 ").unwrap(),
+            "https://example.com/hooks/sitecam?x=1"
+        );
+        assert!(validate_webhook_url("http://nas.example:8080/hook").is_ok());
+        assert!(validate_webhook_url("http://[::1]:9000/hook").is_ok());
+        for bad in [
+            "",
+            "example.com/hook",
+            "ftp://example.com/hook",
+            "https://user:pass@example.com/hook",
+            "https://example.com/hook#frag",
+            "https://exa mple.com/hook",
+            "https://example.com:99999/hook",
+            "https:///hook",
+        ] {
+            assert!(validate_webhook_url(bad).is_err(), "{bad}");
+            assert!(!webhook_url_error(bad).is_empty(), "{bad}");
+        }
+        assert!(webhook_url_error("https://example.com/hook").is_empty());
+    }
+
+    #[test]
+    fn webhook_request_body_headers_and_signature() {
+        let request = build_webhook_request(
+            "https://example.com/hook",
+            "upload_complete",
+            "p1",
+            "Kitchen refit",
+            "Uploaded 3 file(s) to your server",
+            "",
+            1_767_225_600,
+            "s3cret",
+        )
+        .unwrap();
+        assert_eq!(request.method, "POST");
+        let body: serde_json::Value = serde_json::from_str(&request.body).unwrap();
+        assert_eq!(body["source"], "sitecam");
+        assert_eq!(body["event"], "upload_complete");
+        assert_eq!(body["project"]["name"], "Kitchen refit");
+        assert_eq!(body["occurred_at_utc"], "2026-01-01 00:00:00 UTC");
+        let header = |name: &str| {
+            request
+                .headers
+                .iter()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.clone())
+        };
+        assert_eq!(header("Content-Type").unwrap(), "application/json");
+        assert_eq!(header("X-SiteCam-Event").unwrap(), "upload_complete");
+        assert_eq!(header("X-SiteCam-Delivery").unwrap().len(), 32);
+        // Signature is HMAC-SHA256 of the exact body; the secret
+        // itself appears nowhere in the request.
+        let expected = format!(
+            "sha256={}",
+            hex(&hmac_sha256(b"s3cret", request.body.as_bytes()))
+        );
+        assert_eq!(header("X-SiteCam-Signature").unwrap(), expected);
+        assert!(!request.body.contains("s3cret"));
+        assert!(!request.url.contains("s3cret"));
+        // No secret, no signature header; unknown events rejected.
+        let unsigned = build_webhook_request(
+            "https://example.com/hook",
+            "test",
+            "",
+            "",
+            "SiteCam test webhook",
+            "",
+            1,
+            "",
+        )
+        .unwrap();
+        assert!(!unsigned
+            .headers
+            .iter()
+            .any(|(k, _)| k == "X-SiteCam-Signature"));
+        assert!(build_webhook_request(
+            "https://example.com/hook",
+            "explode",
+            "",
+            "",
+            "",
+            "",
+            1,
+            "",
+        )
+        .is_err());
+        let json = webhook_request_json(
+            "https://example.com/hook",
+            "report_generated",
+            "p1",
+            "Job",
+            "PDF report generated",
+            "report.pdf",
+            1_767_225_600,
+            "",
+        );
+        assert!(json.contains("\"ok\":true"), "{json}");
+        assert!(
+            webhook_request_json("nope", "test", "", "", "", "", 1, "").contains("\"ok\":false")
+        );
+    }
+
+    #[test]
+    fn qa2_security_and_robustness_regressions() {
+        // Report filter tag and invoice currency cannot inject HTML.
+        let mut p = sample();
+        p.captures[0].tags = vec!["<script>alert(1)</script>".into()];
+        let options = ReportOptions {
+            tag: "<script>alert(1)</script>".into(),
+            ..Default::default()
+        };
+        let html = report_html_with_options(&p, &options);
+        assert!(!html.contains("<script>alert(1)</script>"), "{html}");
+        assert!(html.contains("&lt;script&gt;"), "{html}");
+        let mut inv = sample_invoice();
+        inv.currency = "<b>".into();
+        let inv_html = invoice_html(&p, &inv, &Branding::default());
+        assert!(!inv_html.contains("<b>"), "{inv_html}");
+        assert!(inv_html.contains("&lt;b&gt;"), "{inv_html}");
+
+        // Report file references stay inside the project folder.
+        p.captures[0].stamped_file = "../other/secret.jpg".into();
+        p.captures[0].voice_file = "..\\..\\voice.m4a".into();
+        let html = report_html(&p);
+        assert!(html.contains("src=\"secret.jpg\""), "{html}");
+        assert!(html.contains("src=\"voice.m4a\""), "{html}");
+        assert!(!html.contains("../other"), "{html}");
+        assert_eq!(report_file_ref(".."), "");
+        assert_eq!(
+            server_file_url(
+                "webdav",
+                "https://user:pass@dav.example.com/files/",
+                "",
+                "Proj/../secret.jpg"
+            ),
+            "https://dav.example.com/files/Proj/secret.jpg"
+        );
+
+        // Expanding-lowercase Unicode before XML tags must not panic
+        // or shift indices (server-controlled listing).
+        let xml = "<d:multistatus><d:response><d:href>/dav/İSTANBUL/project.json</d:href>                   <d:propstat><d:prop><d:getcontentlength>7</d:getcontentlength>                   </d:prop></d:propstat></d:response></d:multistatus>";
+        let entries = parse_webdav_listing(xml);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "project.json");
+        assert_eq!(entries[0].size, 7);
+
+        // Padded zip names are rejected (extraction is verbatim).
+        assert!(validate_zip_entries(
+            &[" project.json".into(), "sitecam-manifest.json".into()],
+            "project"
+        )
+        .is_err());
+
+        // Minor normalisation regressions.
+        assert_eq!(sanitize_segment("photo.jpg..."), "photo.jpg");
+        assert_eq!(initials_of("Jo ßmith"), "JS");
+        assert_eq!(parse_money_minor("-£5.00"), Some(-500));
+        assert_eq!(parse_money_minor("+£5"), Some(500));
+        assert!(!project_matches_filter("active", "bogus"));
+        let mut item = FormItemState {
+            id: "i".into(),
+            label: "Odd".into(),
+            kind: "mystery".into(),
+            required: false,
+            required_photo: false,
+            done: false,
+            done_at: None,
+            value: String::new(),
+            photo_capture_id: String::new(),
+        };
+        assert!(!item.is_satisfied());
+        assert!(item.value_error().is_some());
+        item.kind = "CHECK".into();
+        item.done = true;
+        assert!(item.is_satisfied());
+        // Half-recorded sync state is a conflict, not a guess.
+        assert!(decide_sync_state("a", "b", "a", "", 1, 2).is_conflict());
+        assert!(decide_sync_state("a", "b", "", "b", 1, 2).is_conflict());
+        // Bearing that rounds to 360 displays as 0.
+        let text = distance_bearing_text(0.0, 0.0, 1.0, -0.001, false);
+        assert!(text.contains("(0°)"), "{text}");
     }
 }

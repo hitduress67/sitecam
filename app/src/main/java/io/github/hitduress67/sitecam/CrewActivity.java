@@ -32,7 +32,7 @@ public class CrewActivity extends Activity {
         scroll.setBackgroundColor(Ui.BG);
         root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(48, 48, 48, 48);
+        Ui.pagePadding(this, root);
         scroll.addView(root);
         setContentView(scroll);
         show();
@@ -40,17 +40,15 @@ public class CrewActivity extends Activity {
 
     private void show() {
         root.removeAllViews();
-        root.addView(Ui.text(this, "Crew", 26, Ui.TEXT));
+        Ui.screenHeader(this, root, "Crew & roles", v -> finish());
         root.addView(Ui.text(this,
-                "Profiles are local to this phone — there are no "
-                        + "SiteCam accounts. Your name stamps captures, "
-                        + "comments, forms and invoices, and the crew "
-                        + "list travels inside each project on your "
-                        + "server so teammates sharing the folder see "
-                        + "the same people. Roles gate this phone's "
-                        + "screens (viewer = read-only); they are not "
-                        + "server access control — anyone who can write "
-                        + "to your server folder can write files there.",
+                "Who is using this phone? There are no SiteCam "
+                        + "accounts — pick your name so captures, "
+                        + "comments and forms are stamped with it. "
+                        + "Admin can change everything, crew can "
+                        + "capture and edit, and a client viewer can "
+                        + "only look. Roles only control this phone: "
+                        + "they do not lock your server folder.",
                 14, Ui.MUTED));
         root.addView(Ui.text(this,
                 "You are: " + CrewStore.describeCurrent(this), 16, Ui.ACCENT));
@@ -95,7 +93,7 @@ public class CrewActivity extends Activity {
             }
         }
         if (admin) {
-            root.addView(Ui.button(this, "+ Add crew member",
+            root.addView(Ui.primaryButton(this, "+ Add crew member",
                     v -> editDialog(null)));
         } else {
             root.addView(Ui.text(this,

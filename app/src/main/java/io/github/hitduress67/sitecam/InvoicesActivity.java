@@ -70,7 +70,7 @@ public class InvoicesActivity extends Activity {
         scroll.setBackgroundColor(Ui.BG);
         root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(48, 48, 48, 48);
+        Ui.pagePadding(this, root);
         scroll.addView(root);
         setContentView(scroll);
         showList();
@@ -293,7 +293,7 @@ public class InvoicesActivity extends Activity {
         openInvoiceId = null;
         JSONObject project = loadProject();
         root.removeAllViews();
-        root.addView(Ui.text(this, "Estimates & invoices", 26, Ui.TEXT));
+        Ui.screenHeader(this, root, "Estimates & invoices", v -> finish());
         if (project == null) {
             root.addView(Ui.text(this, "Project not found.", 15, Ui.MUTED));
             return;
@@ -301,11 +301,12 @@ public class InvoicesActivity extends Activity {
         root.addView(Ui.text(this, project.optString("name"), 15, Ui.MUTED));
         JSONArray invoices = project.optJSONArray("invoices");
         if (invoices == null || invoices.length() == 0) {
-            root.addView(Ui.text(this,
-                    "No estimates or invoices yet. Totals, tax/VAT and "
-                            + "discounts are worked out exactly (integer "
-                            + "pence/cents) by the core.",
-                    15, Ui.MUTED));
+            root.addView(Ui.emptyState(this, "🧾",
+                    "No estimates or invoices yet",
+                    "Create one and SiteCam works out the totals, "
+                            + "tax/VAT and discounts for you.",
+                    CrewStore.canWrite(this) ? "+ New invoice" : null,
+                    v -> newDocument("invoice")));
         } else {
             for (int i = invoices.length() - 1; i >= 0; i--) {
                 JSONObject invoice = invoices.optJSONObject(i);
@@ -330,8 +331,10 @@ public class InvoicesActivity extends Activity {
                     "Client viewer is read-only — documents cannot be "
                             + "changed.", 14, Ui.ACCENT));
         } else {
-            root.addView(Ui.button(this, "+ New invoice",
-                    v -> newDocument("invoice")));
+            if (invoices != null && invoices.length() > 0) {
+                root.addView(Ui.primaryButton(this, "+ New invoice",
+                        v -> newDocument("invoice")));
+            }
             root.addView(Ui.button(this, "+ New estimate",
                     v -> newDocument("estimate")));
         }
@@ -451,7 +454,7 @@ public class InvoicesActivity extends Activity {
         discountField.setInputType(InputType.TYPE_CLASS_NUMBER
                 | InputType.TYPE_NUMBER_FLAG_DECIMAL);
 
-        root.addView(Ui.text(this, "Line items", 19, Ui.TEXT));
+        root.addView(Ui.sectionTitle(this, "Line items"));
         linesBox = new LinearLayout(this);
         linesBox.setOrientation(LinearLayout.VERTICAL);
         root.addView(linesBox);
@@ -491,7 +494,7 @@ public class InvoicesActivity extends Activity {
                     + invoice.optString("author_name"), 13, Ui.MUTED));
         }
         if (CrewStore.canWrite(this)) {
-            root.addView(Ui.button(this, "Save", v -> saveEditor(true)));
+            root.addView(Ui.primaryButton(this, "Save", v -> saveEditor(true)));
         } else {
             root.addView(Ui.text(this,
                     "Client viewer is read-only.", 14, Ui.ACCENT));
@@ -500,8 +503,8 @@ public class InvoicesActivity extends Activity {
         if (openInvoiceId != null && !openInvoiceId.isEmpty()
                 && CrewStore.canWrite(this)) {
             String invoiceId = openInvoiceId;
-            root.addView(Ui.text(this, "Share / upload", 19, Ui.TEXT));
-            root.addView(Ui.button(this, "Share PDF",
+            root.addView(Ui.sectionTitle(this, "Share / upload"));
+            root.addView(Ui.primaryButton(this, "Share PDF (best for clients)",
                     v -> exportDocument(invoiceId, true, false)));
             root.addView(Ui.button(this, "Share HTML",
                     v -> exportDocument(invoiceId, false, false)));
@@ -531,7 +534,7 @@ public class InvoicesActivity extends Activity {
                         startActivity(intent);
                     }));
             if (CrewStore.isAdmin(this)) {
-                root.addView(Ui.button(this, "Delete document",
+                root.addView(Ui.destructiveButton(this, "Delete document",
                         v -> confirmDelete(invoiceId)));
             }
         }

@@ -55,6 +55,10 @@ public class MapActivity extends Activity {
     private PlotView plot;
     private String projectId;
     private boolean built;
+    /** Only the newest pin collection may paint (see show()). */
+    private int loadGeneration;
+    /** Location buttons rendered; the plot still shows every pin. */
+    private static final int MAX_LISTED = 200;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -64,7 +68,7 @@ public class MapActivity extends Activity {
         scrollView.setBackgroundColor(Ui.BG);
         root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(48, 48, 48, 48);
+        Ui.pagePadding(this, root);
         scrollView.addView(root);
         setContentView(scrollView);
         AppLock.install(getApplication());
@@ -91,10 +95,36 @@ public class MapActivity extends Activity {
     private void show() {
         root.removeAllViews();
         selected = null;
-        pins.clear();
-        if (projectId != null && !projectId.isEmpty()
-                && ProjectStore.load(this, projectId) == null) {
-            root.addView(Ui.text(this, "Map", 26, Ui.TEXT));
+        Ui.screenHeader(this, root, "Map", v -> finish());
+        root.addView(Ui.text(this, "Loading…", 15, Ui.MUTED));
+        // Collecting pins parses every project.json; that belongs
+        // off the UI thread (it froze opening the map on a phone
+        // with large projects).
+        int generation = ++loadGeneration;
+        String onlyProjectId = projectId;
+        new Thread(() -> {
+            boolean missing = onlyProjectId != null
+                    && !onlyProjectId.isEmpty()
+                    && ProjectStore.load(this, onlyProjectId) == null;
+            List<Pin> collected = missing
+                    ? new ArrayList<>() : collectPins(onlyProjectId);
+            runOnUiThread(() -> {
+                if (generation != loadGeneration
+                        || isFinishing() || isDestroyed()) {
+                    return;
+                }
+                pins.clear();
+                pins.addAll(collected);
+                render(missing);
+            });
+        }).start();
+    }
+
+    private void render(boolean projectMissing) {
+        root.removeAllViews();
+        selected = null;
+        if (projectMissing) {
+            Ui.screenHeader(this, root, "Map", v -> finish());
             root.addView(Ui.text(this,
                     "That project is no longer on this phone.",
                     15, Ui.MUTED));
@@ -105,21 +135,22 @@ public class MapActivity extends Activity {
             root.addView(Ui.button(this, "← Back", v -> finish()));
             return;
         }
-        collectPins(projectId);
-        root.addView(Ui.text(this, "Map", 26, Ui.TEXT));
+        Ui.screenHeader(this, root, "Map", v -> finish());
         root.addView(Ui.text(this,
                 (projectId == null ? "All projects" : "This project")
-                        + " · " + pins.size() + " GPS capture(s). "
-                        + "SiteCam plots coordinates itself and bundles "
-                        + "no map tiles; use “Open in maps” for streets.",
+                        + " · " + pins.size()
+                        + (pins.size() == 1 ? " photo" : " photos")
+                        + " with a location. Tap a numbered pin to "
+                        + "see it, or “Open in maps” for streets.",
                 14, Ui.MUTED));
 
         if (pins.isEmpty()) {
-            root.addView(Ui.text(this,
-                    "No GPS-stamped captures yet. Captures taken with "
-                            + "location permission and a fix will appear "
-                            + "here automatically.",
-                    15, Ui.MUTED));
+            root.addView(Ui.emptyState(this, "📍",
+                    "No located photos yet",
+                    "Photos taken with location allowed appear here "
+                            + "automatically. Check Settings > "
+                            + "Permissions if location is off.",
+                    null, null));
             root.addView(Ui.button(this, "← Back", v -> finish()));
             return;
         }
@@ -129,9 +160,13 @@ public class MapActivity extends Activity {
                 "Plotted map of " + pins.size()
                         + " capture locations, numbered as in the "
                         + "list below:");
-        for (int i = 0; i < pins.size(); i++) {
+        for (int i = 0; i < Math.min(pins.size(), MAX_LISTED); i++) {
             plotDescription.append(" ").append(i + 1).append(" ")
                     .append(pins.get(i).label).append(";");
+        }
+        if (pins.size() > MAX_LISTED) {
+            plotDescription.append(" and ")
+                    .append(pins.size() - MAX_LISTED).append(" more;");
         }
         plot.setContentDescription(plotDescription.toString());
         plot.setImportantForAccessibility(
@@ -145,10 +180,17 @@ public class MapActivity extends Activity {
         root.addView(detail);
         showDetail(null);
 
-        root.addView(Ui.text(this, "Locations", 19, Ui.TEXT));
+        root.addView(Ui.sectionTitle(this, "Locations"));
+        if (pins.size() > MAX_LISTED) {
+            root.addView(Ui.text(this,
+                    "Showing the latest " + MAX_LISTED + " of "
+                            + pins.size() + " locations; every pin is "
+                            + "on the plot above.",
+                    14, Ui.ACCENT));
+        }
         Location here = lastKnownLocation();
         boolean imperial = AppSettings.imperial(this);
-        for (int i = 0; i < pins.size(); i++) {
+        for (int i = 0; i < Math.min(pins.size(), MAX_LISTED); i++) {
             Pin pin = pins.get(i);
             String distance = "";
             if (here != null) {
@@ -198,7 +240,8 @@ public class MapActivity extends Activity {
         root.addView(Ui.button(this, "← Back", v -> finish()));
     }
 
-    private void collectPins(String onlyProjectId) {
+    private List<Pin> collectPins(String onlyProjectId) {
+        List<Pin> collected = new ArrayList<>();
         for (JSONObject project : ProjectStore.allProjects(this)) {
             if (onlyProjectId != null
                     && !onlyProjectId.equals(project.optString("id"))) {
@@ -230,10 +273,11 @@ public class MapActivity extends Activity {
                 pin.label = capture.optString("note").trim().isEmpty()
                         ? capture.optString("file_name")
                         : capture.optString("note").trim();
-                pins.add(pin);
+                collected.add(pin);
             }
         }
-        pins.sort((a, b) -> Long.compare(b.takenAt, a.takenAt));
+        collected.sort((a, b) -> Long.compare(b.takenAt, a.takenAt));
+        return collected;
     }
 
     private void select(Pin pin) {
@@ -270,6 +314,10 @@ public class MapActivity extends Activity {
                 Uri.encode(pin.projectName));
         Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(uri));
         try {
+            if (intent.resolveActivity(getPackageManager()) == null) {
+                throw new Exception("no maps app");
+            }
+            AppLock.beginExternalActivity();
             startActivity(intent);
         } catch (Exception e) {
             Toast.makeText(this, "No maps app found on this device.",

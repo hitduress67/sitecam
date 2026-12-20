@@ -125,16 +125,38 @@ public class MainActivity extends Activity {
     private boolean onboardingShowing;
     private boolean recoveryShowing;
     private boolean recoveryDeferred;
+    private String deferredOpenProjectId;
+    private boolean deferredOpenInvoices;
+    private boolean deferredOpenServer;
+    private boolean deferredOpenBranding;
     private AlertDialog activeDialog;
     private boolean refreshDeferred;
     private String projectQuery = "";
     private boolean keepScroll;        // refresh without losing place
+    // Photo grid pagination: every cell is a live view holding a
+    // decoded thumb, so rendering a 1,000-capture project at once
+    // retained ~390 MB of bitmaps and queued 1,000 decodes. Render
+    // a page at a time; "Show more" extends it. Keyed by project +
+    // filter so a refresh keeps the user's place but switching
+    // project/filter starts again at the first page.
+    private static final int GRID_PAGE = 120;
+    private int photoGridLimit = GRID_PAGE;
+    private String photoGridKey = "";
+    // Project list cache for search-as-you-type: re-parsing every
+    // project.json per keystroke janked with large projects. The
+    // signature is each project.json's mtime+size; any save (this
+    // screen, sync, another activity) changes it. Cached objects
+    // are only read by the list renderer, never mutated.
+    private List<JSONObject> cachedProjectList;
+    private String cachedProjectListSig;
+    private boolean uploadRefreshPending;
     private String openProjectId;      // null = project list
     private String pendingProjectId;   // capture in flight
     private String pendingPhotoName;
     private boolean pendingIsVideo;
     private boolean pendingIsDocument;
     private long pendingTakenAt;
+    private long pendingStartedAt;
 
     // 0.6.0 list/filter state. Capture filters are per project:
     // a filter set in one project must not hide another's captures.
@@ -171,11 +193,19 @@ public class MainActivity extends Activity {
     private final LocationListener liveListener = new LocationListener() {
         @Override
         public void onLocationChanged(Location location) {
+            if (location.getTime()
+                    > System.currentTimeMillis() + 60_000) {
+                return; // future-dated fix: not trustworthy
+            }
             if (pendingLiveLocation == null
                     || location.getTime() >= pendingLiveLocation.getTime()) {
                 pendingLiveLocation = location;
             }
-            if (waitingForFix) completeWaitingFix(location);
+            // A coarse network fix does not end the wait early;
+            // the timeout falls back to the best available.
+            if (waitingForFix && accurateEnough(location)) {
+                completeWaitingFix(location);
+            }
         }
 
         @Override public void onProviderEnabled(String provider) {}
@@ -262,14 +292,47 @@ public class MainActivity extends Activity {
         }
     }
 
+    /** listProjects with an mtime+size signature cache (see fields). */
+    private List<JSONObject> listProjectsCached() {
+        StringBuilder sig = new StringBuilder();
+        File[] dirs = ProjectStore.projectsDir(this).listFiles();
+        if (dirs != null) {
+            java.util.Arrays.sort(dirs,
+                    (a, b) -> a.getName().compareTo(b.getName()));
+            for (File d : dirs) {
+                if (!d.isDirectory()) continue;
+                File json = new File(d, "project.json");
+                sig.append(d.getName()).append(':')
+                        .append(json.lastModified()).append(':')
+                        .append(json.length()).append(';');
+            }
+        }
+        String signature = sig.toString();
+        if (cachedProjectList != null
+                && signature.equals(cachedProjectListSig)) {
+            return cachedProjectList;
+        }
+        cachedProjectList = listProjects();
+        cachedProjectListSig = signature;
+        return cachedProjectList;
+    }
+
     private List<JSONObject> listProjects() {
         List<JSONObject> out = new ArrayList<>();
         File[] dirs = ProjectStore.projectsDir(this).listFiles();
+        java.util.Set<String> seen = new java.util.HashSet<>();
         if (dirs != null) {
             for (File d : dirs) {
-                if (d.isDirectory()) {
-                    JSONObject p = loadProject(d.getName());
-                    if (p != null) out.add(p);
+                // Skip staging folders; a folder whose embedded id
+                // differs would open a different project than the
+                // one listed, so it is not listed at all.
+                if (!d.isDirectory() || d.getName().startsWith(".")) {
+                    continue;
+                }
+                JSONObject p = loadProject(d.getName());
+                if (p != null && d.getName().equals(p.optString("id"))
+                        && seen.add(d.getName())) {
+                    out.add(p);
                 }
             }
         }
@@ -456,10 +519,21 @@ public class MainActivity extends Activity {
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
         row.setMinimumHeight(dp(56));
-        row.setPadding(0, dp(8), 0, dp(8));
-        row.setContentDescription(label);
+        row.setPadding(dp(4), dp(8), dp(4), dp(8));
+        // Pressed feedback + the subtitle read out too, matching
+        // Ui.listRow on the other screens.
+        if (onClick != null) {
+            row.setBackground(Ui.ripple(this, Color.TRANSPARENT, 12,
+                    Color.TRANSPARENT, 0));
+            row.setClickable(true);
+            row.setFocusable(true);
+        }
+        row.setContentDescription(subtitle == null || subtitle.isEmpty()
+                ? label : label + ". " + subtitle);
         if (onClick != null) row.setOnClickListener(onClick);
         TextView iconView = text(icon, 20, TEXT);
+        iconView.setImportantForAccessibility(
+                View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         iconView.setGravity(Gravity.CENTER);
         iconView.setLayoutParams(new LinearLayout.LayoutParams(
                 dp(44), LinearLayout.LayoutParams.WRAP_CONTENT));
@@ -468,7 +542,7 @@ public class MainActivity extends Activity {
         texts.setOrientation(LinearLayout.VERTICAL);
         texts.setLayoutParams(new LinearLayout.LayoutParams(
                 0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-        texts.addView(text(label, 16, TEXT));
+        texts.addView(boldText(label, 16, TEXT));
         if (subtitle != null && !subtitle.isEmpty()) {
             texts.addView(text(subtitle, 13, MUTED));
         }
@@ -476,6 +550,8 @@ public class MainActivity extends Activity {
         if (onClick != null) {
             TextView chevron = text("›", 22, MUTED);
             chevron.setGravity(Gravity.CENTER);
+            chevron.setImportantForAccessibility(
+                    View.IMPORTANT_FOR_ACCESSIBILITY_NO);
             row.addView(chevron);
         }
         return row;
@@ -612,13 +688,23 @@ public class MainActivity extends Activity {
         UploadQueue.setChangeListener(() -> runOnUiThread(() -> {
             // Refresh upload badges in place: same project, same tab,
             // same scroll position — never yank the user elsewhere.
-            if (screen == 1 && openProjectId != null && !isFinishing()
-                    && !dialogShowing()) {
-                keepScroll = true;
-                showProject(openProjectId);
-            }
+            // Coalesced: the queue notifies twice per file, and a
+            // full project rebuild per notification made draining a
+            // large backlog rebuild the grid thousands of times.
+            // At most one rebuild per 1.5 s; the last state still
+            // lands because the pending run reads fresh state.
+            if (uploadRefreshPending) return;
+            uploadRefreshPending = true;
+            mainHandler.postDelayed(() -> {
+                uploadRefreshPending = false;
+                if (screen == 1 && openProjectId != null && !isFinishing()
+                        && !isDestroyed() && !dialogShowing()) {
+                    keepScroll = true;
+                    showProject(openProjectId);
+                }
+            }, 1500);
         }));
-        if (ServerSettings.load(this).autoUpload) {
+        if (ServerSettings.prefFlag(this, "auto_upload", false)) {
             UploadQueue.process(this, false);
         }
     }
@@ -632,6 +718,19 @@ public class MainActivity extends Activity {
                 && !recoveryShowing) {
             recoveryDeferred = false;
             offerPendingRecovery();
+        }
+        if (!AppLock.shouldLock(this)
+                && (deferredOpenProjectId != null || deferredOpenServer
+                        || deferredOpenBranding)) {
+            String projectId = deferredOpenProjectId;
+            boolean invoices = deferredOpenInvoices;
+            boolean server = deferredOpenServer;
+            boolean branding = deferredOpenBranding;
+            deferredOpenProjectId = null;
+            deferredOpenInvoices = false;
+            deferredOpenServer = false;
+            deferredOpenBranding = false;
+            openDeepLink(projectId, invoices, server, branding);
         }
         maybeShowOnboarding();
         maybeStartPermissionFlow();
@@ -760,7 +859,9 @@ public class MainActivity extends Activity {
                 .putBoolean("is_video", pendingIsVideo)
                 .putBoolean("is_document", pendingIsDocument)
                 .putLong("taken_at", pendingTakenAt)
-                .putLong("started_at", System.currentTimeMillis())
+                .putLong("started_at", pendingStartedAt > 0
+                        ? pendingStartedAt
+                        : (pendingStartedAt = System.currentTimeMillis()))
                 .commit();
     }
 
@@ -769,6 +870,7 @@ public class MainActivity extends Activity {
         pendingPhotoName = null;
         pendingIsDocument = false;
         pendingTakenAt = 0;
+        pendingStartedAt = 0;
         getSharedPreferences("pending_capture", MODE_PRIVATE)
                 .edit().clear().commit();
     }
@@ -784,6 +886,7 @@ public class MainActivity extends Activity {
         pendingIsVideo = prefs.getBoolean("is_video", false);
         pendingIsDocument = prefs.getBoolean("is_document", false);
         pendingTakenAt = prefs.getLong("taken_at", 0);
+        pendingStartedAt = prefs.getLong("started_at", 0);
     }
 
     /** Fresh launch with a stranded completed capture: offer it. */
@@ -798,8 +901,7 @@ public class MainActivity extends Activity {
         String photoName = pendingPhotoName;
         boolean isVideo = pendingIsVideo;
         boolean isDocument = pendingIsDocument;
-        File photo = new File(ProjectStore.projectDir(this, projectId),
-                photoName);
+        File photo = ProjectStore.childFile(ProjectStore.projectDir(this, projectId), photoName);
         JSONObject project = loadProject(projectId);
         boolean alreadySaved = false;
         if (project != null) {
@@ -878,8 +980,16 @@ public class MainActivity extends Activity {
     }
 
     @Override
+    public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        ThumbCache.trim(level);
+    }
+
+    @Override
     protected void onDestroy() {
         UploadQueue.setChangeListener(null);
+        mainHandler.removeCallbacksAndMessages(null);
+        uploadRefreshPending = false;
         stopLiveFix();
         super.onDestroy();
     }
@@ -907,6 +1017,20 @@ public class MainActivity extends Activity {
         intent.removeExtra(EXTRA_OPEN_INVOICES);
         intent.removeExtra(EXTRA_OPEN_SERVER);
         intent.removeExtra(EXTRA_OPEN_BRANDING);
+        if (AppLock.shouldLock(this)) {
+            // Never navigate or stack dialogs under the lock
+            // screen; onResume replays this after unlock.
+            deferredOpenProjectId = projectId;
+            deferredOpenInvoices = openInvoices;
+            deferredOpenServer = openServer;
+            deferredOpenBranding = openBranding;
+            return;
+        }
+        openDeepLink(projectId, openInvoices, openServer, openBranding);
+    }
+
+    private void openDeepLink(String projectId, boolean openInvoices,
+                              boolean openServer, boolean openBranding) {
         if (projectId != null && loadProject(projectId) != null) {
             showProject(projectId);
             if (openInvoices) {
@@ -974,8 +1098,18 @@ public class MainActivity extends Activity {
         navBar.setGravity(Gravity.CENTER_VERTICAL);
         navBar.addView(navItem(0, "🗂", "Projects", v -> showProjects()));
         navBar.addView(navItem(1, "🔔", "Activity", v -> activityTab()));
-        View spacer = new View(this);
-        navBar.addView(spacer, new LinearLayout.LayoutParams(
+        // Centre slot carries the word "Camera" under the raised
+        // button: an unlabelled circle is guesswork for a new user.
+        LinearLayout cameraSlot = new LinearLayout(this);
+        cameraSlot.setOrientation(LinearLayout.VERTICAL);
+        cameraSlot.setGravity(Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+        TextView cameraLabel = text("Camera", 12, MUTED);
+        cameraLabel.setGravity(Gravity.CENTER);
+        cameraLabel.setPadding(0, 0, 0, dp(6));
+        cameraLabel.setImportantForAccessibility(
+                View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        cameraSlot.addView(cameraLabel);
+        navBar.addView(cameraSlot, new LinearLayout.LayoutParams(
                 0, LinearLayout.LayoutParams.MATCH_PARENT, 1f));
         navBar.addView(navItem(3, "📋", "Reports", v -> reportsTab()));
         navBar.addView(navItem(4, "☰", "More", v -> showMore()));
@@ -996,7 +1130,9 @@ public class MainActivity extends Activity {
         circle.setColor(ACCENT);
         camera.setBackground(circle);
         camera.setElevation(dp(6));
-        camera.setContentDescription("Capture photo");
+        camera.setContentDescription("Camera — take a photo");
+        camera.setClickable(true);
+        camera.setFocusable(true);
         camera.setOnClickListener(v -> cameraTab());
         FrameLayout.LayoutParams camLp = new FrameLayout.LayoutParams(
                 dp(60), dp(60));
@@ -1014,16 +1150,22 @@ public class MainActivity extends Activity {
         item.setGravity(Gravity.CENTER);
         item.setMinimumHeight(dp(56));
         item.setContentDescription(label);
+        item.setClickable(true);
+        item.setFocusable(true);
         item.setOnClickListener(onClick);
         TextView iconView = new TextView(this);
         iconView.setText(icon);
         iconView.setTextSize(20);
         iconView.setGravity(Gravity.CENTER);
         iconView.setPadding(dp(14), dp(1), dp(14), dp(1));
+        iconView.setImportantForAccessibility(
+                View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         item.addView(iconView);
         TextView labelView = new TextView(this);
         labelView.setText(label);
         labelView.setTextSize(12);
+        labelView.setImportantForAccessibility(
+                View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         labelView.setGravity(Gravity.CENTER);
         item.addView(labelView);
         navIcons[index] = iconView;
@@ -1043,6 +1185,12 @@ public class MainActivity extends Activity {
                     ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
             navIcons[i].setBackground(isSelected
                     ? rounded(Color.rgb(0xE8, 0xF0, 0xFE), 14, 0) : null);
+            View item = (View) navLabels[i].getParent();
+            if (item != null) {
+                item.setContentDescription(navLabels[i].getText()
+                        + (isSelected ? " (selected)" : ""));
+                item.setSelected(isSelected);
+            }
         }
     }
 
@@ -1205,7 +1353,7 @@ public class MainActivity extends Activity {
             LinearLayout bannerRow = new LinearLayout(this);
             bannerRow.setOrientation(LinearLayout.HORIZONTAL);
             bannerRow.setGravity(Gravity.CENTER_VERTICAL);
-            TextView cloud = text("☁", 24, AMBER);
+            TextView cloud = text("☁", 24, Ui.AMBER_TEXT);
             cloud.setGravity(Gravity.CENTER);
             cloud.setLayoutParams(new LinearLayout.LayoutParams(
                     dp(44), LinearLayout.LayoutParams.WRAP_CONTENT));
@@ -1217,8 +1365,9 @@ public class MainActivity extends Activity {
             bannerTexts.addView(boldText(
                     "Connect your server to auto-upload", 16, TEXT));
             bannerTexts.addView(text(CrewStore.isAdmin(this)
-                    ? "Send captures straight to your own WebDAV, S3 "
-                            + "or HTTPS server. Tap to set up."
+                    ? "Optional: back photos up to a server you own "
+                            + "(e.g. Nextcloud). Tap to set up — or "
+                            + "ignore this and keep them on the phone."
                     : "Captures stay on this phone until an admin "
                             + "connects your server.", 13, MUTED));
             bannerRow.addView(bannerTexts);
@@ -1258,7 +1407,9 @@ public class MainActivity extends Activity {
         root.addView(chipScroll);
         renderStatusChips(chipRow, listContainer);
 
-        if (CrewStore.canWrite(this)) {
+        // With no projects yet the empty card carries the single
+        // New Project button; two identical primaries confuse.
+        if (CrewStore.canWrite(this) && !listProjects().isEmpty()) {
             root.addView(primaryButton("+ New Project",
                     v -> newProjectDialog()));
         }
@@ -1287,7 +1438,7 @@ public class MainActivity extends Activity {
     /** Project cards, filtered by the status chip and search text. */
     private void renderProjectList(LinearLayout listContainer) {
         listContainer.removeAllViews();
-        List<JSONObject> projects = listProjects();
+        List<JSONObject> projects = listProjectsCached();
         String query = projectQuery.trim().toLowerCase(java.util.Locale.US);
         List<JSONObject> shown = new ArrayList<>();
         for (JSONObject project : projects) {
@@ -1327,6 +1478,17 @@ public class MainActivity extends Activity {
                             + "status filter above.", 14, MUTED);
             body.setGravity(Gravity.CENTER);
             empty.addView(body);
+            if (projects.isEmpty() && CrewStore.canWrite(this)) {
+                empty.addView(primaryButton("+ New Project",
+                        v -> newProjectDialog()));
+            } else if (!projects.isEmpty()) {
+                empty.addView(secondaryButton("Show all projects",
+                        v -> {
+                            projectQuery = "";
+                            projectFilter = "all";
+                            showProjects();
+                        }));
+            }
             listContainer.addView(empty);
             return;
         }
@@ -1388,7 +1550,8 @@ public class MainActivity extends Activity {
             TextView placeholder = new TextView(this);
             String name = p.optString("name").trim();
             placeholder.setText(name.isEmpty() ? "?"
-                    : name.substring(0, 1).toUpperCase(java.util.Locale.US));
+                    : name.substring(0, name.offsetByCodePoints(0, 1))
+                            .toUpperCase(java.util.Locale.US));
             placeholder.setTextSize(30);
             placeholder.setTypeface(Typeface.DEFAULT_BOLD);
             placeholder.setTextColor(Color.WHITE);
@@ -1444,6 +1607,36 @@ public class MainActivity extends Activity {
         JSONObject open = projectId == null ? null : loadProject(projectId);
         String openName = open == null ? "" : open.optString("name");
 
+        root.addView(sectionTitle("Job tools"));
+        LinearLayout tools = card();
+        addRows(tools,
+                listRow("☑", "Checklists & forms",
+                        projectId == null
+                                ? "Pick a project, then tick off its "
+                                        + "checklist"
+                                : "Checklist and forms for \u201c"
+                                        + openName + "\u201d",
+                        v -> {
+                            if (projectId != null) {
+                                Intent intent = new Intent(
+                                        this, FormsActivity.class);
+                                intent.putExtra(
+                                        FormsActivity.EXTRA_PROJECT_ID,
+                                        projectId);
+                                launchForResult(intent, REQ_VIEWER);
+                            } else {
+                                pickProject("Checklists for…", id -> {
+                                    Intent intent = new Intent(
+                                            this, FormsActivity.class);
+                                    intent.putExtra(
+                                            FormsActivity.EXTRA_PROJECT_ID,
+                                            id);
+                                    launchForResult(intent, REQ_VIEWER);
+                                });
+                            }
+                        }));
+        root.addView(tools);
+
         root.addView(sectionTitle("Server & sync"));
         LinearLayout server = card();
         addRows(server,
@@ -1457,7 +1650,7 @@ public class MainActivity extends Activity {
                             }
                         }),
                 listRow("⬇", "Download shared projects",
-                        "Import projects shared on your server",
+                        "Projects a teammate shared on your server",
                         v -> {
                             if (requireWrite("download shared projects")) {
                                 discoverShared();
@@ -1465,8 +1658,9 @@ public class MainActivity extends Activity {
                         }),
                 listRow("⇅", "Sync now",
                         projectId == null
-                                ? "Pick a project to sync with your server"
-                                : "Sync \u201c" + openName
+                                ? "Pick a project to swap changes "
+                                        + "with your server"
+                                : "Swap changes for \u201c" + openName
                                         + "\u201d with your server",
                         v -> {
                             if (!requireWrite("sync")) return;
@@ -1583,17 +1777,49 @@ public class MainActivity extends Activity {
     }
 
     /**
+     * Generated project summary (on-device equivalent of a cloud
+     * AI digest): the Rust core computes counts, completion,
+     * deadline state and highlights from project data; nothing
+     * leaves the phone unless the user shares the text.
+     */
+    private void summaryDialog(String projectId) {
+        JSONObject project = loadProject(projectId);
+        if (project == null) {
+            toast("Project not found.");
+            return;
+        }
+        String text = Integrations.summaryText(this, project);
+        if (text.isEmpty()) {
+            toast("Could not generate the summary.");
+            return;
+        }
+        trackDialog(new AlertDialog.Builder(this)
+                .setTitle("Project summary")
+                .setMessage(text)
+                .setPositiveButton("Share summary", (d, w) ->
+                        Integrations.shareSummaryText(this, projectId))
+                .setNegativeButton("Close", null)
+                .create()).show();
+    }
+
+    /**
      * Duplicate captures by SHA-256 (0.6.0), across all projects or
      * one project. Tapping a copy opens it; deleting stays the
      * normal long-press/admin flow so nothing is removed by accident.
      */
     private void duplicatesDialog(String onlyProjectId) {
-        toast("Checking capture hashes…");
+        toast("Checking for duplicate captures…");
         new Thread(() -> {
             String json;
+            String nearJson;
             try {
-                json = Native.duplicatesJson(
-                        ProjectStore.allProjectsJson(this));
+                // Backfill perceptual hashes for captures taken
+                // before on-device analysis existed, then group
+                // exact (SHA-256) and near (dHash) duplicates.
+                ImageAnalysis.ensureAnalysedAll(this);
+                String all = ProjectStore.allProjectsJson(this);
+                json = Native.duplicatesJson(all);
+                nearJson = Native.nearDuplicatesJson(all, 6);
             } catch (Exception e) {
                 runOnUiThread(() -> {
                     if (!isFinishing() && !isDestroyed()) {
@@ -1622,11 +1848,34 @@ public class MainActivity extends Activity {
                         }
                         if (!relevant) continue;
                         labels.add("⧉ " + copies.length()
-                                + " identical captures · hash "
-                                + group.optString("sha256").substring(0,
-                                        Math.min(12,
-                                                group.optString("sha256").length()))
-                                + "…");
+                                + " identical captures");
+                        targets.add(null);
+                        for (int j = 0; j < copies.length(); j++) {
+                            JSONObject copy = copies.optJSONObject(j);
+                            if (copy == null) continue;
+                            labels.add("   " + copy.optString("file_name")
+                                    + " · " + copy.optString("project_name"));
+                            targets.add(new String[]{
+                                    copy.optString("project_id"),
+                                    copy.optString("capture_id")});
+                        }
+                    }
+                    JSONArray nearGroups = new JSONArray(nearJson);
+                    for (int i = 0; i < nearGroups.length(); i++) {
+                        JSONObject group = nearGroups.optJSONObject(i);
+                        if (group == null) continue;
+                        JSONArray copies = group.optJSONArray("captures");
+                        if (copies == null) continue;
+                        boolean relevant = onlyProjectId == null;
+                        for (int j = 0; j < copies.length() && !relevant; j++) {
+                            JSONObject copy = copies.optJSONObject(j);
+                            relevant = copy != null && onlyProjectId.equals(
+                                    copy.optString("project_id"));
+                        }
+                        if (!relevant) continue;
+                        labels.add("≈ " + copies.length()
+                                + " similar captures (same scene, "
+                                + "different files)");
                         targets.add(null);
                         for (int j = 0; j < copies.length(); j++) {
                             JSONObject copy = copies.optJSONObject(j);
@@ -1641,8 +1890,8 @@ public class MainActivity extends Activity {
                     if (labels.isEmpty()) {
                         trackDialog(new AlertDialog.Builder(this)
                                 .setTitle("Duplicates")
-                                .setMessage("No duplicate captures found. "
-                                        + "Every hashed capture is unique.")
+                                .setMessage("No duplicate or similar "
+                                        + "captures found.")
                                 .setPositiveButton("Done", null)
                                 .create()).show();
                         return;
@@ -1664,7 +1913,7 @@ public class MainActivity extends Activity {
                                 }
                             };
                     trackDialog(new AlertDialog.Builder(this)
-                            .setTitle("Duplicate captures (same SHA-256)")
+                            .setTitle("Duplicates & similar photos")
                             .setAdapter(adapter, (dialog, which) -> {
                                 String[] target = targets.get(which);
                                 if (target == null) return;
@@ -1698,10 +1947,13 @@ public class MainActivity extends Activity {
         client.setHint("Client (optional)");
         EditText address = styleInput(new EditText(this));
         address.setHint("Site address (optional)");
+        EditText due = styleInput(new EditText(this));
+        due.setHint("Due date YYYY-MM-DD (optional)");
         TextView error = text("", 14, Color.rgb(0xB3, 0x26, 0x1E));
         form.addView(name);
         form.addView(client);
         form.addView(address);
+        form.addView(due);
         form.addView(error);
         AlertDialog dialog = new AlertDialog.Builder(this)
                 .setTitle("New project")
@@ -1716,6 +1968,13 @@ public class MainActivity extends Activity {
             if (projectName.isEmpty()) {
                 error.setText("Give the project a name first.");
                 name.requestFocus();
+                return;
+            }
+            String dueDate = due.getText().toString().trim();
+            if (!dueDate.isEmpty() && !Integrations.validDueDate(dueDate)) {
+                error.setText("Due date must look like YYYY-MM-DD, "
+                        + "or be left empty.");
+                due.requestFocus();
                 return;
             }
             try {
@@ -1736,6 +1995,7 @@ public class MainActivity extends Activity {
                 p.put("crew", new JSONArray());
                 p.put("status", "active");
                 p.put("cover_capture_id", "");
+                p.put("due_date", dueDate);
                 p.put("comments", new JSONArray());
                 p.put("activity", new JSONArray());
                 ActivityLog.append(this, p, "project",
@@ -1775,10 +2035,14 @@ public class MainActivity extends Activity {
         EditText address = styleInput(new EditText(this));
         address.setHint("Site address (optional)");
         address.setText(project.optString("address"));
+        EditText due = styleInput(new EditText(this));
+        due.setHint("Due date YYYY-MM-DD (optional)");
+        due.setText(project.optString("due_date"));
         TextView error = text("", 14, Color.rgb(0xB3, 0x26, 0x1E));
         form.addView(name);
         form.addView(client);
         form.addView(address);
+        form.addView(due);
         form.addView(error);
         AlertDialog dialog = new AlertDialog.Builder(this)
                 .setTitle("Edit project")
@@ -1795,6 +2059,13 @@ public class MainActivity extends Activity {
                 name.requestFocus();
                 return;
             }
+            String dueDate = due.getText().toString().trim();
+            if (!dueDate.isEmpty() && !Integrations.validDueDate(dueDate)) {
+                error.setText("Due date must look like YYYY-MM-DD, "
+                        + "or be left empty.");
+                due.requestFocus();
+                return;
+            }
             JSONObject fresh = loadProject(projectId);
             if (fresh == null) {
                 error.setText("Project not found.");
@@ -1804,6 +2075,7 @@ public class MainActivity extends Activity {
                 fresh.put("name", projectName);
                 fresh.put("client", client.getText().toString().trim());
                 fresh.put("address", address.getText().toString().trim());
+                fresh.put("due_date", dueDate);
                 ActivityLog.append(this, fresh, "project",
                         "Edited project details", "");
             } catch (Exception e) {
@@ -1954,6 +2226,10 @@ public class MainActivity extends Activity {
         if (!p.optString("address").isEmpty()) {
             sub = sub.isEmpty() ? p.optString("address")
                     : sub + " · " + p.optString("address");
+        }
+        if (!p.optString("due_date").trim().isEmpty()) {
+            String dueLine = "Due " + p.optString("due_date").trim();
+            sub = sub.isEmpty() ? dueLine : sub + " · " + dueLine;
         }
         if (!sub.isEmpty()) root.addView(text(sub, 15, MUTED));
         root.addView(text("You are " + CrewStore.describeCurrent(this)
@@ -2108,6 +2384,10 @@ public class MainActivity extends Activity {
                     14, MUTED);
             body.setGravity(Gravity.CENTER);
             empty.addView(body);
+            if (CrewStore.canWrite(this)) {
+                empty.addView(primaryButton("📷 Take first photo",
+                        v -> capturePhoto(id, false)));
+            }
             root.addView(empty);
         } else {
             LinearLayout filterRow = new LinearLayout(this);
@@ -2146,8 +2426,11 @@ public class MainActivity extends Activity {
                         p.toString(),
                         activeFilter == null ? "{}"
                                 : activeFilter.toString()));
+                // Index once: findCapture per id is O(captures^2).
+                java.util.Map<String, JSONObject> byId =
+                        ProjectStore.captureIndex(p);
                 for (int i = 0; i < ids.length(); i++) {
-                    JSONObject c = ProjectStore.findCapture(p, ids.optString(i));
+                    JSONObject c = byId.get(ids.optString(i));
                     if (c != null) ordered.add(c);
                 }
             } catch (Exception e) {
@@ -2156,15 +2439,48 @@ public class MainActivity extends Activity {
                     if (c != null) ordered.add(c);
                 }
             }
-            root.addView(text(ordered.size() + " of " + captures.length()
-                    + " capture(s) · tap to view · long-press for "
-                    + "favourite, cover, edit, markup or delete", 13, MUTED));
+            root.addView(text("Showing " + ordered.size() + " of "
+                    + captures.length()
+                    + (captures.length() == 1 ? " capture" : " captures")
+                    + " · tap one to view it · long-press for more "
+                    + "options", 13, MUTED));
             if (ordered.isEmpty()) {
-                root.addView(text("No captures match this filter. "
-                        + "Clear it to see everything.", 15, MUTED));
+                root.addView(Ui.emptyState(this, "🔍",
+                        "Nothing matches this filter",
+                        "Try different filter choices, or clear the "
+                                + "filter to see every capture.",
+                        "Clear filter", v -> {
+                            captureFilters.remove(id);
+                            captureFilterLabels.remove(id);
+                            showProject(id);
+                        }));
             }
             java.util.Map<String, String> uploadStates =
                     UploadQueue.stateByCapture(this);
+            // Verified-done in one queue pass (see UploadQueue);
+            // per-cell checks re-parsed the queue per capture.
+            java.util.Set<String> verifiedDone =
+                    UploadQueue.verifiedDoneFiles(this, id,
+                            ProjectStore.projectDir(this, id));
+            String stampFormat = AppSettings.stampFormat(this);
+            // One page of cells at a time (see photoGridLimit).
+            String gridKey = id + "|"
+                    + (activeFilter == null ? "" : activeFilter.toString());
+            if (!gridKey.equals(photoGridKey)) {
+                photoGridKey = gridKey;
+                photoGridLimit = GRID_PAGE;
+            }
+            int gridShown = Math.min(ordered.size(), photoGridLimit);
+            List<JSONObject> grid = ordered.subList(0, gridShown);
+            // Day labels once per shown capture: dayLabel builds
+            // three Calendars and a formatter per call, and the
+            // grouping loop used to call it per comparison.
+            List<String> dayLabels = new ArrayList<>(grid.size());
+            for (JSONObject c : grid) {
+                long takenAt = c.optLong("taken_at");
+                dayLabels.add(takenAt > 0
+                        ? dayLabel(takenAt) : "Date unknown");
+            }
             java.util.Map<String, Integer> commentCounts =
                     new java.util.HashMap<>();
             JSONArray projectComments = p.optJSONArray("comments");
@@ -2184,19 +2500,20 @@ public class MainActivity extends Activity {
             boolean favouritesFirst = activeFilter != null
                     && "favourites_first".equals(
                             activeFilter.optString("sort"));
-            if (favouritesFirst && !ordered.isEmpty()) {
+            if (favouritesFirst && !grid.isEmpty()) {
                 TextView favHeader = boldText("★ Favourites first", 15, TEXT);
                 favHeader.setPadding(0, dp(14), 0, dp(4));
                 root.addView(favHeader);
-                for (int rowStart = 0; rowStart < ordered.size();
+                for (int rowStart = 0; rowStart < grid.size();
                         rowStart += 3) {
                     LinearLayout row = new LinearLayout(this);
                     row.setOrientation(LinearLayout.HORIZONTAL);
                     for (int col = 0; col < 3; col++) {
                         int pos = rowStart + col;
-                        if (pos < ordered.size()) {
-                            row.addView(gridCell(id, ordered.get(pos),
-                                    uploadStates, commentCounts));
+                        if (pos < grid.size()) {
+                            row.addView(gridCell(id, grid.get(pos),
+                                    uploadStates, commentCounts,
+                                    verifiedDone, stampFormat));
                         } else {
                             View filler = new View(this);
                             filler.setLayoutParams(
@@ -2209,21 +2526,15 @@ public class MainActivity extends Activity {
                     root.addView(row);
                 }
             }
-            int i = favouritesFirst ? ordered.size() : 0;
-            while (i < ordered.size()) {
-                String day = ordered.get(i).optLong("taken_at") > 0
-                        ? dayLabel(ordered.get(i).optLong("taken_at"))
-                        : "Date unknown";
+            int i = favouritesFirst ? grid.size() : 0;
+            while (i < grid.size()) {
+                String day = dayLabels.get(i);
                 TextView dayHeader = boldText(day, 15, TEXT);
                 dayHeader.setPadding(0, dp(14), 0, dp(4));
                 root.addView(dayHeader);
                 int dayEnd = i;
-                while (dayEnd < ordered.size()
-                        && day.equals(ordered.get(dayEnd)
-                                        .optLong("taken_at") > 0
-                                ? dayLabel(ordered.get(dayEnd)
-                                        .optLong("taken_at"))
-                                : "Date unknown")) {
+                while (dayEnd < grid.size()
+                        && day.equals(dayLabels.get(dayEnd))) {
                     dayEnd++;
                 }
                 for (int rowStart = i; rowStart < dayEnd; rowStart += 3) {
@@ -2232,8 +2543,9 @@ public class MainActivity extends Activity {
                     for (int col = 0; col < 3; col++) {
                         int pos = rowStart + col;
                         if (pos < dayEnd) {
-                            row.addView(gridCell(id, ordered.get(pos),
-                                    uploadStates, commentCounts));
+                            row.addView(gridCell(id, grid.get(pos),
+                                    uploadStates, commentCounts,
+                                    verifiedDone, stampFormat));
                         } else {
                             View filler = new View(this);
                             filler.setLayoutParams(
@@ -2246,6 +2558,17 @@ public class MainActivity extends Activity {
                     root.addView(row);
                 }
                 i = dayEnd;
+            }
+            if (gridShown < ordered.size()) {
+                Button more = secondaryButton(
+                        "Show more captures (" + gridShown + " of "
+                                + ordered.size() + " shown)", v -> {
+                            photoGridLimit += GRID_PAGE;
+                            keepScroll = true;
+                            showProject(id);
+                        });
+                more.setMinHeight(dp(48));
+                root.addView(more);
             }
         }
         addPairSection(id, p);
@@ -2419,7 +2742,14 @@ public class MainActivity extends Activity {
                 .setPositiveButton(itemId == null ? "Add" : "Save", null)
                 .setNegativeButton("Cancel", null);
         if (itemId != null) {
-            builder.setNeutralButton("Delete item", (d, w) -> {
+            builder.setNeutralButton("Delete item", (d, w) ->
+                    trackDialog(new AlertDialog.Builder(this)
+                            .setTitle("Delete this checklist item?")
+                            .setMessage("“" + currentLabel
+                                    + "” will be removed from the "
+                                    + "checklist. Photos and forms "
+                                    + "are not affected.")
+                            .setPositiveButton("Delete", (dd, ww) -> {
                 JSONObject fresh = loadProject(projectId);
                 JSONArray list = fresh == null ? null
                         : fresh.optJSONArray("checklist");
@@ -2441,7 +2771,9 @@ public class MainActivity extends Activity {
                 }
                 keepScroll = true;
                 showProject(projectId);
-            });
+                            })
+                            .setNegativeButton("Keep it", null)
+                            .create()).show());
         }
         AlertDialog dialog = builder.create();
         trackDialog(dialog);
@@ -2499,7 +2831,7 @@ public class MainActivity extends Activity {
     private void addReportsTab(String id, JSONObject p) {
         root.addView(sectionTitle("Reports"));
         if (CrewStore.canWrite(this)) {
-            root.addView(primaryButton("📋 Create report (PDF / HTML)…",
+            root.addView(primaryButton("📋 Create a report…",
                     v -> reportOptionsDialog(id)));
         } else {
             root.addView(text("👁 Read-only — report creation, "
@@ -2508,6 +2840,10 @@ public class MainActivity extends Activity {
         }
         LinearLayout reportsCard = card();
         addRows(reportsCard,
+                listRow("✨", "Project summary",
+                        "Generated on-device: counts, progress, "
+                                + "deadline and highlights",
+                        v -> summaryDialog(id)),
                 listRow("🔗", "Client update & share links",
                         "Upload a client page or report to your server "
                                 + "and share the link",
@@ -2564,9 +2900,33 @@ public class MainActivity extends Activity {
                                     TimelineActivity.EXTRA_PROJECT_ID, id);
                             launchForResult(intent, REQ_VIEWER);
                         }),
-                listRow("⧉", "Duplicates",
-                        "Identical captures in this project",
-                        v -> duplicatesDialog(id)));
+                listRow("⧉", "Duplicates & similar photos",
+                        "Identical files and near-duplicate scenes "
+                                + "(on-device image hashes)",
+                        v -> duplicatesDialog(id)),
+                listRow("✨", "Project summary",
+                        "Generated digest, shareable as text",
+                        v -> summaryDialog(id)),
+                listRow("📅", "Deadline in my calendar",
+                        p.optString("due_date").trim().isEmpty()
+                                ? "Set a due date in Edit project first"
+                                : "Due " + p.optString("due_date").trim()
+                                        + " — add it to your calendar app",
+                        v -> Integrations.addDeadlineToCalendar(this, id)),
+                listRow("🧮", "Share captures CSV",
+                        "Spreadsheet export of every capture",
+                        v -> {
+                            if (requireWrite("export captures")) {
+                                Integrations.shareCapturesCsv(this, id);
+                            }
+                        }),
+                listRow("🗂", "Share project JSON",
+                        "Structured export for other tools",
+                        v -> {
+                            if (requireWrite("export project")) {
+                                Integrations.shareProjectJson(this, id);
+                            }
+                        }));
         root.addView(projectCard);
 
         root.addView(sectionTitle("Server & uploads"));
@@ -2576,12 +2936,14 @@ public class MainActivity extends Activity {
         serverCard.addView(text(ServerSettings.load(this).describe(),
                 13, MUTED));
         int[] counts = UploadQueue.counts(this, id);
-        serverCard.addView(text("Uploads: " + counts[2] + " done · "
-                + counts[0] + " pending · " + counts[1] + " uploading · "
-                + counts[3] + " failed", 13, MUTED));
+        serverCard.addView(text("Uploads: " + counts[2] + " sent · "
+                + counts[0] + " waiting · " + counts[1] + " sending · "
+                + counts[3] + " failed"
+                + (counts[3] > 0 ? " — retry below" : ""), 13, MUTED));
         if (CrewStore.canWrite(this)) {
             View syncRow = listRow("⇅", "Sync with my server now",
-                    "Two-way sync of this project", v -> syncNow(id));
+                    "Swap changes with your server and teammates",
+                    v -> syncNow(id));
             View uploadRow = listRow("⬆", "Upload now",
                     "Send every capture to your server",
                     v -> uploadNow(id));
@@ -2606,8 +2968,9 @@ public class MainActivity extends Activity {
 
         root.addView(sectionTitle("Data & status"));
         LinearLayout dataCard = card();
-        View exportRow = listRow("💾", "Export, integrity & storage",
-                "Export this project and check its files", v -> {
+        View exportRow = listRow("💾", "Export, backup & storage",
+                "Save a copy of this project, check its files, "
+                        + "free up space", v -> {
                     Intent intent = new Intent(this, DataActivity.class);
                     intent.putExtra(DataActivity.EXTRA_PROJECT_ID, id);
                     launchForResult(intent, REQ_VIEWER);
@@ -2827,7 +3190,9 @@ public class MainActivity extends Activity {
 
     private View gridCell(String projectId, JSONObject capture,
                           java.util.Map<String, String> uploadStates,
-                          java.util.Map<String, Integer> commentCounts) {
+                          java.util.Map<String, Integer> commentCounts,
+                          java.util.Set<String> verifiedDone,
+                          String stampFormat) {
         String captureId = capture.optString("id");
         LinearLayout cell = new LinearLayout(this);
         cell.setOrientation(LinearLayout.VERTICAL);
@@ -2844,18 +3209,18 @@ public class MainActivity extends Activity {
         cell.addView(thumb);
 
         boolean hasGps = !capture.isNull("latitude") && !capture.isNull("longitude");
-        String stamp = AppSettings.stamp(this, capture.optLong("taken_at"),
+        String stamp = AppSettings.stampWithFormat(stampFormat,
+                capture.optLong("taken_at"),
                 hasGps ? capture.optDouble("latitude") : 0,
                 hasGps ? capture.optDouble("longitude") : 0,
                 hasGps);
         String uploadState = uploadStates.get(captureId);
         // "Done" only counts for this exact file version on the
-        // currently configured server.
+        // currently configured server (verified in one batch pass
+        // for the whole grid — see verifiedDoneFiles).
         if (UploadQueue.DONE.equals(uploadState)
-                && !UploadQueue.isDoneCurrent(this, projectId,
-                        capture.optString("file_name"),
-                        new File(ProjectStore.projectDir(this, projectId),
-                                capture.optString("file_name")))) {
+                && !capture.optBoolean("original_removed")
+                && !verifiedDone.contains(capture.optString("file_name"))) {
             uploadState = UploadQueue.PENDING;
         }
         String uploadLabel = uploadState == null ? ""
@@ -2915,6 +3280,16 @@ public class MainActivity extends Activity {
                 == PackageManager.PERMISSION_GRANTED;
     }
 
+    private static boolean accurateEnough(Location loc) {
+        return loc != null && (!loc.hasAccuracy()
+                || loc.getAccuracy() <= 100f);
+    }
+
+    private static boolean freshEnough(Location loc) {
+        long age = System.currentTimeMillis() - loc.getTime();
+        return age >= -60_000 && age <= GPS_MAX_AGE_MS;
+    }
+
     private Location lastKnownLocation() {
         if (!hasLocationPermission()) return null;
         try {
@@ -2931,10 +3306,7 @@ public class MainActivity extends Activity {
             // A stale fix stamps somewhere the user was ages ago;
             // no GPS beats wrong GPS (same 10-minute limit as
             // DocumentActivity).
-            if (best != null && System.currentTimeMillis()
-                    - best.getTime() > GPS_MAX_AGE_MS) {
-                return null;
-            }
+            if (best != null && !freshEnough(best)) return null;
             return best;
         } catch (Exception e) {
             return null;
@@ -3001,8 +3373,8 @@ public class MainActivity extends Activity {
                                     String note, String tagsCsv, long takenAt,
                                     boolean isVideo) {
         if (pendingLiveLocation != null
-                && System.currentTimeMillis()
-                        - pendingLiveLocation.getTime() <= GPS_MAX_AGE_MS) {
+                && freshEnough(pendingLiveLocation)
+                && accurateEnough(pendingLiveLocation)) {
             Location loc = pendingLiveLocation;
             stopLiveFix();
             finishCapture(projectId, photoName, note, tagsCsv, takenAt, loc, isVideo);
@@ -3025,11 +3397,19 @@ public class MainActivity extends Activity {
                 .setMessage("Waiting up to 8 seconds for a live fix to stamp "
                         + "this photo. Skip to use the last known location instead.")
                 .setNegativeButton("Skip GPS",
-                        (d, w) -> completeWaitingFix(lastKnownLocation()))
+                        (d, w) -> completeWaitingFix(bestFallbackLocation()))
                 .setCancelable(false)
                 .show();
-        fixTimeout = () -> completeWaitingFix(lastKnownLocation());
+        fixTimeout = () -> completeWaitingFix(bestFallbackLocation());
         mainHandler.postDelayed(fixTimeout, GPS_WAIT_MS);
+    }
+
+    private Location bestFallbackLocation() {
+        Location last = lastKnownLocation();
+        Location live = pendingLiveLocation;
+        if (live == null || !freshEnough(live)) return last;
+        if (last == null) return live;
+        return live.getTime() >= last.getTime() ? live : last;
     }
 
     private void completeWaitingFix(Location loc) {
@@ -3045,6 +3425,29 @@ public class MainActivity extends Activity {
     }
 
     // ---------- capture ----------
+
+    /** Timestamp name that cannot overwrite an existing capture. */
+    private String uniqueCaptureName(JSONObject project,
+                                     String projectId, String prefix,
+                                     String ext) {
+        java.util.Set<String> used = new java.util.HashSet<>();
+        JSONArray captures = project == null ? null
+                : project.optJSONArray("captures");
+        if (captures != null) {
+            for (int i = 0; i < captures.length(); i++) {
+                JSONObject c = captures.optJSONObject(i);
+                if (c != null) used.add(c.optString("file_name"));
+            }
+        }
+        File dir = ProjectStore.projectDir(this, projectId);
+        String stem = prefix + System.currentTimeMillis();
+        String name = stem + ext;
+        for (int n = 1; used.contains(name)
+                || new File(dir, name).exists(); n++) {
+            name = stem + "_" + n + ext;
+        }
+        return name;
+    }
 
     private void captureDocument(String projectId) {
         pendingIsDocument = true;
@@ -3073,12 +3476,12 @@ public class MainActivity extends Activity {
         pendingProjectId = projectId;
         pendingIsVideo = video;
         pendingTakenAt = System.currentTimeMillis() / 1000;
-        if (!pendingIsDocument) {
-            pendingPhotoName = (video ? "VID_" : "IMG_")
-                    + System.currentTimeMillis() + (video ? ".mp4" : ".jpg");
-        } else {
-            pendingPhotoName = "DOC_" + System.currentTimeMillis() + ".jpg";
-        }
+        pendingStartedAt = System.currentTimeMillis();
+        String prefix = pendingIsDocument ? "DOC_"
+                : video ? "VID_" : "IMG_";
+        String ext = video && !pendingIsDocument ? ".mp4" : ".jpg";
+        pendingPhotoName = uniqueCaptureName(project, projectId,
+                prefix, ext);
         persistPendingCapture();
         startLiveFix();
         if (AppSettings.inAppCamera(this)) {
@@ -3213,15 +3616,14 @@ public class MainActivity extends Activity {
         if (pendingTakenAt <= 0) {
             pendingTakenAt = System.currentTimeMillis() / 1000;
         }
-        File photo = new File(ProjectStore.projectDir(this, projectId), photoName);
+        File photo = ProjectStore.childFile(ProjectStore.projectDir(this, projectId), photoName);
         if (resultCode == RESULT_OK
                 && (!photo.exists() || photo.length() == 0)
                 && adoptNewestCaptureFile()) {
             projectId = pendingProjectId;
             photoName = pendingPhotoName;
             isVideo = pendingIsVideo;
-            photo = new File(ProjectStore.projectDir(this, projectId),
-                    photoName);
+            photo = ProjectStore.childFile(ProjectStore.projectDir(this, projectId), photoName);
         }
         if (resultCode != RESULT_OK || !photo.exists() || photo.length() == 0) {
             if (photo.exists()) photo.delete();
@@ -3260,10 +3662,33 @@ public class MainActivity extends Activity {
         File dir = ProjectStore.projectDir(this, pendingProjectId);
         File[] files = dir.listFiles();
         if (files == null) return false;
+        // Only a file written for this capture attempt, and not
+        // one already saved in the project: adopting an older
+        // capture would duplicate it and lose the real shot.
+        long threshold = pendingStartedAt > 0
+                ? pendingStartedAt - 5000 : 0;
+        java.util.Set<String> known = new java.util.HashSet<>();
+        JSONObject project = loadProject(pendingProjectId);
+        JSONArray captures = project == null ? null
+                : project.optJSONArray("captures");
+        if (captures != null) {
+            for (int i = 0; i < captures.length(); i++) {
+                JSONObject c = captures.optJSONObject(i);
+                if (c == null) continue;
+                for (String key : new String[]{"file_name",
+                        "stamped_file", "markup_file", "scan_file",
+                        "voice_file", "thumbnail_file"}) {
+                    known.add(ProjectStore.childFile(dir,
+                            c.optString(key)).getName());
+                }
+            }
+        }
         File newest = null;
         for (File file : files) {
             String name = file.getName();
             if (!file.isFile() || file.length() == 0) continue;
+            if (known.contains(name)
+                    || file.lastModified() < threshold) continue;
             if (!((name.startsWith("IMG_") && name.endsWith(".jpg"))
                     || (name.startsWith("VID_") && name.endsWith(".mp4")))) {
                 continue;
@@ -3319,33 +3744,11 @@ public class MainActivity extends Activity {
         // Hashing and stamping a full-size photo belong off the UI thread.
         new Thread(() -> {
             try {
-                JSONObject p = loadProject(projectId);
-                if (p == null) {
-                    runOnUiThread(() -> toast(
-                            "Project not found — capture file kept "
-                                    + "and will be offered for "
-                                    + "recovery."));
-                    return;
-                }
-                // Duplicate guard (1.0.0): a recovered capture whose
-                // save actually completed before process death must
-                // not be added twice.
-                JSONArray existing = p.optJSONArray("captures");
-                if (existing != null) {
-                    for (int i = 0; i < existing.length(); i++) {
-                        JSONObject c = existing.optJSONObject(i);
-                        if (c != null && photoName.equals(
-                                c.optString("file_name"))) {
-                            runOnUiThread(() -> {
-                                clearPendingCapture();
-                                toast("That capture is already saved.");
-                            });
-                            return;
-                        }
-                    }
-                }
+                // Stamp/hash first (slow), then reload + append +
+                // save under the store lock: edits or a sync during
+                // stamping must not be overwritten by a stale copy.
                 File dir = ProjectStore.projectDir(this, projectId);
-                File photo = new File(dir, photoName);
+                File photo = ProjectStore.childFile(dir, photoName);
                 String stamp = AppSettings.stamp(this, takenAt,
                         loc == null ? 0 : loc.getLatitude(),
                         loc == null ? 0 : loc.getLongitude(),
@@ -3355,7 +3758,7 @@ public class MainActivity extends Activity {
                 // burned-in copy is a photo feature.
                 String stampedName = PhotoFiles.stampedName(photoName);
                 boolean stampedOk = !isVideo && PhotoFiles.burnStamp(
-                        photo, new File(dir, stampedName), stamp);
+                        photo, ProjectStore.childFile(dir, stampedName), stamp);
 
                 JSONObject capture = new JSONObject();
                 capture.put("id", UUID.randomUUID().toString());
@@ -3383,21 +3786,68 @@ public class MainActivity extends Activity {
                 CrewStore.stampAuthor(this, capture);
                 // Hash pins the original; the stamped copy is derived.
                 capture.put("sha256", ProjectStore.sha256File(photo));
-
-                JSONArray captures = p.optJSONArray("captures");
-                if (captures == null) {
-                    captures = new JSONArray();
-                    p.put("captures", captures);
+                // On-device analysis (photos only): sharpness for
+                // the blur warning, perceptual hashes for
+                // near-duplicate detection. Advisory only — a
+                // failure here never loses the capture.
+                JSONObject analysis = isVideo ? null
+                        : ImageAnalysis.analyseFile(photo);
+                String similarTo = null;
+                if (analysis != null) {
+                    capture.put("phash", analysis.optString("phash"));
+                    capture.put("ahash", analysis.optString("ahash"));
+                    capture.put("sharpness",
+                            analysis.optDouble("sharpness"));
                 }
-                captures.put(capture);
-                ActivityLog.append(this, p, "capture",
-                        "Added a " + (isVideo ? "video" : "photo")
-                                + " capture"
-                                + (note.isEmpty() ? "" : ": " + note),
-                        capture.optString("id"));
-                ProjectStore.save(this, p);
-                // Sidecar beside the photo, so metadata travels with the file.
-                ProjectStore.writeSidecar(this, projectId, capture);
+
+                synchronized (ProjectStore.LOCK) {
+                    JSONObject p = loadProject(projectId);
+                    if (p == null) {
+                        runOnUiThread(() -> toast(
+                                "Project not found — capture file "
+                                        + "kept and will be offered "
+                                        + "for recovery."));
+                        return;
+                    }
+                    if (analysis != null) {
+                        similarTo = ImageAnalysis.nearestMatch(p,
+                                analysis.optString("phash"),
+                                capture.optString("id"));
+                    }
+                    // Duplicate guard (1.0.0): a recovered capture
+                    // whose save completed before process death
+                    // must not be added twice.
+                    JSONArray existing = p.optJSONArray("captures");
+                    if (existing != null) {
+                        for (int i = 0; i < existing.length(); i++) {
+                            JSONObject c = existing.optJSONObject(i);
+                            if (c != null && photoName.equals(
+                                    c.optString("file_name"))) {
+                                runOnUiThread(() -> {
+                                    clearPendingCapture();
+                                    toast("That capture is already "
+                                            + "saved.");
+                                });
+                                return;
+                            }
+                        }
+                    }
+                    JSONArray captures = p.optJSONArray("captures");
+                    if (captures == null) {
+                        captures = new JSONArray();
+                        p.put("captures", captures);
+                    }
+                    captures.put(capture);
+                    ActivityLog.append(this, p, "capture",
+                            "Added a " + (isVideo ? "video" : "photo")
+                                    + " capture"
+                                    + (note.isEmpty() ? "" : ": " + note),
+                            capture.optString("id"));
+                    ProjectStore.save(this, p);
+                    // Sidecar beside the photo, so metadata travels
+                    // with the file.
+                    ProjectStore.writeSidecar(this, projectId, capture);
+                }
                 ServerSettings settings = ServerSettings.load(this);
                 if (settings.autoUpload) {
                     UploadQueue.enqueueCapture(this, projectId, capture);
@@ -3406,13 +3856,24 @@ public class MainActivity extends Activity {
                 String accuracy = loc != null && loc.hasAccuracy()
                         ? " · GPS ±" + Math.round(loc.getAccuracy()) + " m"
                         : loc == null ? " · no GPS fix" : "";
+                String quality = "";
+                if (analysis != null && analysis.optBoolean("blurry")) {
+                    quality += " · ⚠ may be blurry / low detail — "
+                            + "consider retaking";
+                }
+                if (similarTo != null && !similarTo.isEmpty()) {
+                    quality += " · ≈ looks like earlier capture "
+                            + similarTo;
+                }
+                String qualityNote = quality;
                 runOnUiThread(() -> {
                     clearPendingCapture();
                     if (isFinishing() || isDestroyed()) return;
                     toast("Saved · " + stamp + accuracy + (isVideo
                             ? " · video"
                             : stampedOk ? " · stamped copy made"
-                            : " · could not stamp, original kept"));
+                            : " · could not stamp, original kept")
+                            + qualityNote);
                     if (projectId.equals(openProjectId)) showProject(projectId);
                 });
             } catch (Exception e) {
@@ -3457,7 +3918,8 @@ public class MainActivity extends Activity {
         }
         UploadQueue.retryFailed(this, projectId);
         UploadQueue.process(this, true);
-        toast("Uploading to " + settings.endpoint + " …");
+        toast("Uploading captures to your server… progress shows "
+                + "on each photo.");
         showProject(projectId);
     }
 
@@ -3468,9 +3930,16 @@ public class MainActivity extends Activity {
         form.setOrientation(LinearLayout.VERTICAL);
         form.setPadding(dp(8), dp(8), dp(8), dp(8));
 
+        form.addView(text("Optional. Connect a server you own and "
+                + "SiteCam backs captures up there automatically. "
+                + "Without one, everything stays safely on this "
+                + "phone. Most people pick the first option.",
+                14, MUTED));
         Spinner typeSpinner = new Spinner(this);
-        String[] labels = {"WebDAV", "S3-compatible (MinIO / Backblaze / AWS)",
-                "HTTPS PUT (bearer token)"};
+        String[] labels = {
+                "WebDAV — Nextcloud, ownCloud and similar",
+                "S3 storage — MinIO, Backblaze, AWS",
+                "HTTPS upload address (advanced)"};
         String[] types = {ServerSettings.TYPE_WEBDAV, ServerSettings.TYPE_S3,
                 ServerSettings.TYPE_HTTPS};
         typeSpinner.setAdapter(new ArrayAdapter<>(this,
@@ -3479,27 +3948,33 @@ public class MainActivity extends Activity {
         for (int i = 0; i < types.length; i++) {
             if (types[i].equals(current.type)) typeSpinner.setSelection(i);
         }
-        form.addView(text("Server type", 14, MUTED));
+        form.addView(boldText("What kind of server is it?", 14, NAVY));
         form.addView(typeSpinner);
+        typeSpinner.setContentDescription("What kind of server is it?");
 
-        EditText endpoint = field(form, "Endpoint URL (https://…)",
+        EditText endpoint = field(form,
+                "Server address (starts with https://)",
                 current.endpoint, false);
-        TextView usernameLabel = text("Username / S3 access key", 14, MUTED);
-        form.addView(usernameLabel);
-        EditText username = field(form, "Username or access key",
+        endpoint.setInputType(InputType.TYPE_CLASS_TEXT
+                | InputType.TYPE_TEXT_VARIATION_URI);
+        EditText username = field(form, "Username",
                 current.username, false);
+        TextView usernameLabel = (TextView) username.getTag();
         EditText secret = field(form,
                 current.secretUnreadable
-                        ? "Password / secret (stored one unreadable — "
+                        ? "Password (saved one can't be read — "
                                 + "type it again)"
-                        : "Password / S3 secret key / bearer token",
+                        : "Password",
                 current.secret, true);
-        TextView bucketLabel = text("Bucket (S3 only)", 14, MUTED);
-        form.addView(bucketLabel);
-        EditText bucket = field(form, "e.g. sitecam-backups", current.bucket, false);
-        TextView regionLabel = text("Region (S3 only)", 14, MUTED);
-        form.addView(regionLabel);
-        EditText region = field(form, "e.g. us-east-1", current.region, false);
+        TextView secretLabel = (TextView) secret.getTag();
+        EditText bucket = field(form,
+                "Bucket — the storage folder name (e.g. sitecam-backups)",
+                current.bucket, false);
+        TextView bucketLabel = (TextView) bucket.getTag();
+        EditText region = field(form,
+                "Region (e.g. us-east-1 — leave blank if unsure)",
+                current.region, false);
+        TextView regionLabel = (TextView) region.getTag();
 
         // Bucket/region only exist for S3; username is unused for
         // HTTPS PUT. Showing them for every type invites nonsense.
@@ -3513,7 +3988,12 @@ public class MainActivity extends Activity {
             region.setVisibility(s3 ? View.VISIBLE : View.GONE);
             usernameLabel.setVisibility(https ? View.GONE : View.VISIBLE);
             username.setVisibility(https ? View.GONE : View.VISIBLE);
-            usernameLabel.setText(s3 ? "S3 access key" : "Username");
+            usernameLabel.setText(s3 ? "Access key" : "Username");
+            username.setContentDescription(
+                    s3 ? "Access key" : "Username");
+            secretLabel.setText(https ? "Access code"
+                    : s3 ? "Secret key" : "Password");
+            secret.setContentDescription(secretLabel.getText());
         };
         typeSpinner.setOnItemSelectedListener(
                 new android.widget.AdapterView.OnItemSelectedListener() {
@@ -3531,58 +4011,72 @@ public class MainActivity extends Activity {
         updateTypeFields.run();
 
         CheckBox autoUpload = new CheckBox(this);
-        autoUpload.setText("Auto-upload after capture");
+        autoUpload.setText("Upload each capture automatically");
         autoUpload.setTextColor(TEXT);
         autoUpload.setMinHeight(dp(48));
         autoUpload.setChecked(current.autoUpload);
         form.addView(autoUpload);
         CheckBox wifiOnly = new CheckBox(this);
-        wifiOnly.setText("Wi-Fi only (auto-upload)");
+        wifiOnly.setText("Only upload on Wi-Fi (saves mobile data)");
         wifiOnly.setTextColor(TEXT);
         wifiOnly.setMinHeight(dp(48));
         wifiOnly.setChecked(current.wifiOnly);
         form.addView(wifiOnly);
         CheckBox autoSync = new CheckBox(this);
-        autoSync.setText("Auto-sync a project when opened "
-                + "(two-way, WebDAV/S3)");
+        autoSync.setText("Check for teammates' changes when I open "
+                + "a project");
         autoSync.setTextColor(TEXT);
         autoSync.setMinHeight(dp(48));
         autoSync.setChecked(current.autoSync);
         form.addView(autoSync);
-        form.addView(text("Two-way sync shares project.json plus "
-                + "capture files through the same folder. Conflicts "
-                + "are last-write-wins and the losing copy is always "
-                + "preserved in conflicts/ — never silently lost.",
+        form.addView(text("Syncing swaps project changes and "
+                + "capture files through your server folder, so "
+                + "teammates see each other's work. If both sides "
+                + "changed, the newer copy wins and the older one "
+                + "is kept as a backup — never silently lost.",
                 13, MUTED));
 
-        TextView status = text("Credentials are encrypted on this phone "
-                + "(AndroidKeyStore) and sent only to your server."
+        TextView status = text("Your password is stored encrypted "
+                + "on this phone and sent only to your server."
                 + (current.secretUnreadable
-                        ? " The stored secret could not be decrypted; "
-                                + "type it again to replace it."
+                        ? " The saved password can't be read any "
+                                + "more; type it again to replace it."
                         : ""), 13, MUTED);
         form.addView(status);
         TextView error = text("", 14, Color.rgb(0xB3, 0x26, 0x1E));
         form.addView(error);
-        form.addView(button("Test connection", v -> {
+        Button testButton = button("Test connection", null);
+        testButton.setOnClickListener(v -> {
             ServerSettings probe = collectSettings(types, typeSpinner, endpoint,
                     username, secret, bucket, region, autoUpload, wifiOnly,
                     autoSync);
-            status.setText("Testing…");
+            String problem = validateServerSettings(probe);
+            if (problem != null) {
+                error.setText(problem);
+                return;
+            }
+            error.setText("");
+            testButton.setEnabled(false);
+            testButton.setText("Testing…");
+            status.setText("Testing the connection — this can take "
+                    + "a few seconds…");
             new Thread(() -> {
                 String result = Uploader.testConnection(probe);
                 runOnUiThread(() -> {
                     if (!isFinishing() && !isDestroyed()) {
                         status.setText(result);
+                        testButton.setEnabled(true);
+                        testButton.setText("Test connection");
                     }
                 });
             }).start();
-        }));
+        });
+        form.addView(testButton);
 
         ScrollView scroll = new ScrollView(this);
         scroll.addView(form);
         AlertDialog dialog = new AlertDialog.Builder(this)
-                .setTitle("Your server")
+                .setTitle("Your server (optional)")
                 .setView(scroll)
                 .setPositiveButton("Save", null)
                 .setNegativeButton("Cancel", null)
@@ -3593,7 +4087,7 @@ public class MainActivity extends Activity {
             ServerSettings settings = collectSettings(types, typeSpinner,
                     endpoint, username, secret, bucket, region,
                     autoUpload, wifiOnly, autoSync);
-            settings.secretUnreadable = current.secretUnreadable;
+            settings.inheritStoredSecret(current);
             String problem = validateServerSettings(settings);
             if (problem != null) {
                 error.setText(problem);
@@ -3622,34 +4116,44 @@ public class MainActivity extends Activity {
 
     private String validateServerSettings(ServerSettings settings) {
         if (settings.endpoint.isEmpty()) {
-            return "Enter the server endpoint URL.";
+            return "Enter your server address first — it starts with "
+                    + "https:// (for example "
+                    + "https://cloud.example.com).";
         }
         if (!settings.endpoint.startsWith("https://")
                 && !settings.endpoint.startsWith("http://")) {
-            return "Endpoint must start with https:// "
-                    + "(or http:// for a LAN server).";
+            return "The server address must start with https:// "
+                    + "(or http:// only for a server on your own "
+                    + "home/office network).";
         }
         String host = settings.endpoint.substring(
                 settings.endpoint.indexOf("://") + 3);
         if (host.isEmpty() || host.startsWith("/")) {
-            return "Endpoint needs a host, e.g. https://server.example.com";
+            return "That address looks incomplete — it should look "
+                    + "like https://cloud.example.com";
         }
         if (settings.secret.isEmpty() && !settings.secretUnreadable) {
             return ServerSettings.TYPE_HTTPS.equals(settings.type)
-                    ? "Enter the bearer token."
-                    : "Enter the password / secret key.";
+                    ? "Enter the access code for this server."
+                    : ServerSettings.TYPE_S3.equals(settings.type)
+                            ? "Enter the secret key."
+                            : "Enter the password for this server.";
         }
         if (ServerSettings.TYPE_WEBDAV.equals(settings.type)) {
-            if (settings.username.isEmpty()) return "Enter the username.";
+            if (settings.username.isEmpty()) {
+                return "Enter the username for this server.";
+            }
             if (settings.username.contains(":")) {
                 return "WebDAV usernames cannot contain a colon.";
             }
         }
         if (ServerSettings.TYPE_S3.equals(settings.type)) {
             if (settings.username.isEmpty()) {
-                return "Enter the S3 access key.";
+                return "Enter the access key.";
             }
-            if (settings.bucket.isEmpty()) return "Enter the bucket.";
+            if (settings.bucket.isEmpty()) {
+                return "Enter the bucket (storage folder) name.";
+            }
             if (!settings.bucket.matches("[A-Za-z0-9][A-Za-z0-9._-]*")) {
                 return "Bucket names use letters, numbers, dots, "
                         + "dashes and underscores.";
@@ -3677,8 +4181,18 @@ public class MainActivity extends Activity {
 
     private EditText field(LinearLayout form, String hint, String value,
                            boolean password) {
+        // Visible label above the box: a hint alone vanishes once
+        // typing starts, leaving a mystery field. The label view
+        // rides in the input's tag so callers can show/hide both.
+        TextView label = boldText(hint, 14, NAVY);
+        label.setPadding(0, dp(8), 0, 0);
+        label.setImportantForAccessibility(
+                View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        form.addView(label);
         EditText input = styleInput(new EditText(this));
         input.setHint(hint);
+        input.setContentDescription(hint);
+        input.setTag(label);
         input.setText(value);
         input.setSingleLine(true);
         if (password) {
@@ -3737,13 +4251,13 @@ public class MainActivity extends Activity {
                 && !canPairManually) return;
         root.addView(sectionTitle("Before / after"));
         if (pairs != null) {
+            java.util.Map<String, JSONObject> byId =
+                    ProjectStore.captureIndex(project);
             for (int i = 0; i < pairs.length(); i++) {
                 JSONObject pair = pairs.optJSONObject(i);
                 if (pair == null) continue;
-                JSONObject before = ProjectStore.findCapture(project,
-                        pair.optString("before_id"));
-                JSONObject after = ProjectStore.findCapture(project,
-                        pair.optString("after_id"));
+                JSONObject before = byId.get(pair.optString("before_id"));
+                JSONObject after = byId.get(pair.optString("after_id"));
                 if (before == null || after == null) continue;
                 String beforeId = pair.optString("before_id");
                 String afterId = pair.optString("after_id");
@@ -4265,11 +4779,23 @@ public class MainActivity extends Activity {
         Spinner templateSpinner = new Spinner(this);
         templateSpinner.setAdapter(new ArrayAdapter<>(this,
                 android.R.layout.simple_spinner_dropdown_item, templateLabels));
-        form.addView(text("Template", 14, MUTED));
+        form.addView(text("Pick a style, choose what goes in, then "
+                + "share it. PDF is best for clients — the photos "
+                + "are inside the file.", 14, MUTED));
+        form.addView(boldText("Report style", 14, NAVY));
         form.addView(templateSpinner);
-        EditText from = field(form, "From date YYYY-MM-DD (optional)", "", false);
-        EditText to = field(form, "To date YYYY-MM-DD (optional)", "", false);
-        EditText tag = field(form, "Only tag (optional, e.g. after)", "", false);
+        templateSpinner.setContentDescription("Report style");
+        form.addView(text("Standard: everything ticked below. "
+                + "Client update: a short summary for the client. "
+                + "Detailed: everything, with full capture details.",
+                13, MUTED));
+        EditText from = field(form,
+                "From date (optional, e.g. 2026-12-01)", "", false);
+        EditText to = field(form,
+                "To date (optional, e.g. 2026-12-31)", "", false);
+        EditText tag = field(form,
+                "Only captures with this tag (optional, e.g. after)",
+                "", false);
         CheckBox checklist = checkBox(form, "Include checklist", true);
         CheckBox pairs = checkBox(form, "Include before/after pairs", true);
         CheckBox transcripts = checkBox(form,
@@ -4279,11 +4805,11 @@ public class MainActivity extends Activity {
         CheckBox comments = checkBox(form, "Include comments", true);
         CheckBox activity = checkBox(form,
                 "Include activity (not in client update)", true);
-        form.addView(text("PDF embeds the photos. HTML references the "
-                + "capture files beside it, so share/upload it with the "
-                + "project folder for images to show.", 13, MUTED));
+        form.addView(text("HTML reports need the capture files "
+                + "alongside them for photos to show — PDF does not.",
+                13, MUTED));
         final AlertDialog[] dialogRef = new AlertDialog[1];
-        form.addView(button("Share PDF report", v -> {
+        form.addView(primaryButton("Share PDF report", v -> {
             JSONObject options = collectReportOptions(templateSpinner,
                     templateValues, from, to, tag, checklist, pairs,
                     transcripts, forms, signoff, comments, activity, false);
@@ -4291,7 +4817,7 @@ public class MainActivity extends Activity {
             if (dialogRef[0] != null) dialogRef[0].dismiss();
             generateReport(projectId, options, true, false);
         }));
-        form.addView(button("Share HTML report", v -> {
+        form.addView(button("Share HTML report (needs capture files)", v -> {
             JSONObject options = collectReportOptions(templateSpinner,
                     templateValues, from, to, tag, checklist, pairs,
                     transcripts, forms, signoff, comments, activity, true);
@@ -4318,7 +4844,7 @@ public class MainActivity extends Activity {
         ScrollView scroll = new ScrollView(this);
         scroll.addView(form);
         dialogRef[0] = new AlertDialog.Builder(this)
-                .setTitle("Report options")
+                .setTitle("Create a report")
                 .setView(scroll)
                 .setNegativeButton("Cancel", null)
                 .create();
@@ -4380,7 +4906,8 @@ public class MainActivity extends Activity {
                     .toJson(this, embedLogo));
             return options;
         } catch (Exception e) {
-            toast("Dates must look like YYYY-MM-DD.");
+            toast("Dates must look like 2026-12-01 (year-month-day), "
+                    + "or leave them blank for all dates.");
             return null;
         }
     }
@@ -4392,7 +4919,11 @@ public class MainActivity extends Activity {
         }
         JSONObject project = loadProject(projectId);
         if (project == null) return;
-        toast("Building " + (pdf ? "PDF" : "HTML") + " report…");
+        AlertDialog progress = trackDialog(Ui.progressDialog(this,
+                "Building your report",
+                "Making the " + (pdf ? "PDF" : "HTML")
+                        + " report — large projects can take a "
+                        + "little while…"));
         new Thread(() -> {
             try {
                 File file;
@@ -4401,6 +4932,7 @@ public class MainActivity extends Activity {
                 } else {
                     String html = Native.reportHtmlOptions(
                             project.toString(), options.toString());
+                    ShareManager.requireHtml(html, "HTML report");
                     file = new File(ProjectStore.projectDir(this, projectId),
                             "report.html");
                     ProjectStore.writeText(file, html);
@@ -4410,7 +4942,15 @@ public class MainActivity extends Activity {
                         (pdf ? "PDF" : "HTML") + " report generated"
                                 + (upload ? " and queued for upload"
                                           : " and shared"), "");
+                Integrations.fireWebhook(this,
+                        Integrations.EVENT_REPORT_GENERATED,
+                        projectId, project.optString("name"),
+                        (pdf ? "PDF" : "HTML") + " report generated"
+                                + (upload ? " and queued for upload"
+                                          : " and shared"),
+                        fileName);
                 runOnUiThread(() -> {
+                    progress.dismiss();
                     if (isFinishing() || isDestroyed()) return;
                     if (upload) {
                         UploadQueue.enqueueFile(this, projectId, fileName);
@@ -4444,9 +4984,12 @@ public class MainActivity extends Activity {
                 });
             } catch (Exception e) {
                 runOnUiThread(() -> {
+                    progress.dismiss();
                     if (!isFinishing() && !isDestroyed()) {
-                        toast("Could not build report: "
-                                + e.getMessage());
+                        toast("Could not build the report: "
+                                + e.getMessage()
+                                + " — try again, or pick fewer "
+                                + "captures with the date/tag options.");
                     }
                 });
             }
@@ -4457,15 +5000,19 @@ public class MainActivity extends Activity {
 
     private void syncNow(String projectId) {
         if (!requireWrite("sync")) return;
-        toast("Syncing with your server…");
+        AlertDialog progress = trackDialog(Ui.progressDialog(this,
+                "Syncing with your server",
+                "Swapping changes with your server…"));
         new Thread(() -> {
             SyncEngine.Result result = SyncEngine.syncProject(this, projectId);
             runOnUiThread(() -> {
+                progress.dismiss();
                 if (isFinishing() || isDestroyed()) return;
                 trackDialog(new AlertDialog.Builder(this)
                         .setTitle(result.conflict
                                 ? "Sync conflict — copy preserved"
-                                : result.ok ? "Sync finished" : "Sync")
+                                : result.ok ? "Sync finished"
+                                : "Sync didn't finish")
                         .setMessage(result.message)
                         .setPositiveButton("OK", null)
                         .create()).show();
@@ -4476,10 +5023,13 @@ public class MainActivity extends Activity {
 
     private void discoverShared() {
         if (!requireWrite("download shared projects")) return;
-        toast("Looking for shared projects on your server…");
+        AlertDialog progress = trackDialog(Ui.progressDialog(this,
+                "Looking for shared projects",
+                "Checking your server for projects shared with you…"));
         new Thread(() -> {
             SyncEngine.Result result = SyncEngine.discoverAndImport(this);
             runOnUiThread(() -> {
+                progress.dismiss();
                 if (isFinishing() || isDestroyed()) return;
                 trackDialog(new AlertDialog.Builder(this)
                         .setTitle("Shared projects")
@@ -4497,11 +5047,14 @@ public class MainActivity extends Activity {
 
     private void shareLinkAsync(String title, LinkWork work) {
         if (!requireWrite("share links")) return;
-        toast("Uploading to your server…");
+        AlertDialog progress = trackDialog(Ui.progressDialog(this,
+                "Creating your share link",
+                "Uploading to your server…"));
         new Thread(() -> {
             try {
                 String link = work.run();
                 runOnUiThread(() -> {
+                    progress.dismiss();
                     if (isFinishing() || isDestroyed()) return;
                     trackDialog(new AlertDialog.Builder(this)
                             .setTitle(title)
@@ -4522,8 +5075,10 @@ public class MainActivity extends Activity {
                 });
             } catch (Exception e) {
                 runOnUiThread(() -> {
+                    progress.dismiss();
                     if (!isFinishing() && !isDestroyed()) {
-                        toast(e.getMessage());
+                        toast("Could not create the link: "
+                                + e.getMessage());
                     }
                 });
             }
@@ -4587,8 +5142,7 @@ public class MainActivity extends Activity {
     }
 
     private boolean reportFileExists(String projectId, String fileName) {
-        File file = new File(ProjectStore.projectDir(this, projectId),
-                fileName);
+        File file = ProjectStore.childFile(ProjectStore.projectDir(this, projectId), fileName);
         return file.isFile() && file.length() > 0;
     }
 }

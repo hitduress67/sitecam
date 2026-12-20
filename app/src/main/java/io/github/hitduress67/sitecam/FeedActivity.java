@@ -44,7 +44,7 @@ public class FeedActivity extends Activity {
         scroll.setBackgroundColor(Ui.BG);
         root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(48, 48, 48, 48);
+        Ui.pagePadding(this, root);
         scroll.addView(root);
         setContentView(scroll);
         AppLock.install(getApplication());
@@ -96,9 +96,9 @@ public class FeedActivity extends Activity {
             root.addView(Ui.button(this, "← Back", v -> finish()));
             return;
         }
-        root.addView(Ui.text(this,
-                captureMode ? "Capture comments" : "Project feed",
-                26, Ui.TEXT));
+        Ui.screenHeader(this, root,
+                captureMode ? "Capture comments" : "Activity & comments",
+                v -> finish());
         root.addView(Ui.text(this, project.optString("name")
                 + " · you are " + CrewStore.describeCurrent(this),
                 14, Ui.MUTED));
@@ -114,11 +114,14 @@ public class FeedActivity extends Activity {
         }
 
         // Comments thread.
-        root.addView(Ui.text(this, "Comments", 19, Ui.TEXT));
+        root.addView(Ui.sectionTitle(this, "Comments"));
         List<JSONObject> comments = commentsFor(project,
                 captureMode ? captureId : "");
         if (comments.isEmpty()) {
-            root.addView(Ui.text(this, "No comments yet.", 15, Ui.MUTED));
+            root.addView(Ui.text(this, CrewStore.canWrite(this)
+                    ? "No comments yet. Add the first one below — "
+                            + "use @name to mention a teammate."
+                    : "No comments yet.", 15, Ui.MUTED));
         }
         for (JSONObject comment : comments) {
             addCommentView(project, comment);
@@ -137,14 +140,32 @@ public class FeedActivity extends Activity {
                 }
             }
             if (anyCaptureComments) {
-                root.addView(Ui.text(this, "On captures", 19, Ui.TEXT));
+                root.addView(Ui.sectionTitle(this, "On captures"));
+                // Group once: commentsFor per capture rescanned
+                // every comment for every capture.
+                java.util.Map<String, List<JSONObject>> byCapture =
+                        new java.util.HashMap<>();
+                for (int i = 0; i < all.length(); i++) {
+                    JSONObject c = all.optJSONObject(i);
+                    if (c != null && !c.optString("capture_id").isEmpty()) {
+                        byCapture.computeIfAbsent(
+                                c.optString("capture_id"),
+                                k -> new ArrayList<>()).add(c);
+                    }
+                }
+                for (List<JSONObject> thread : byCapture.values()) {
+                    thread.sort((a, b) -> Long.compare(
+                            a.optLong("created_at"),
+                            b.optLong("created_at")));
+                }
                 JSONArray captures = project.optJSONArray("captures");
                 if (captures != null) {
                     for (int i = captures.length() - 1; i >= 0; i--) {
                         JSONObject capture = captures.optJSONObject(i);
                         if (capture == null) continue;
-                        List<JSONObject> thread = commentsFor(project,
+                        List<JSONObject> thread = byCapture.get(
                                 capture.optString("id"));
+                        if (thread == null) thread = new ArrayList<>();
                         if (thread.isEmpty()) continue;
                         root.addView(Ui.text(this,
                                 capture.optString("file_name"),
@@ -158,7 +179,7 @@ public class FeedActivity extends Activity {
         }
 
         if (CrewStore.canWrite(this)) {
-            root.addView(Ui.button(this,
+            root.addView(Ui.primaryButton(this,
                     captureMode ? "+ Comment on this capture"
                             : "+ Comment on this project",
                     v -> commentDialog(null,
@@ -174,7 +195,7 @@ public class FeedActivity extends Activity {
         }
 
         if (!captureMode) {
-            root.addView(Ui.text(this, "Activity", 19, Ui.TEXT));
+            root.addView(Ui.sectionTitle(this, "Activity"));
             JSONArray activity = project.optJSONArray("activity");
             if (activity == null || activity.length() == 0) {
                 root.addView(Ui.text(this,
@@ -282,7 +303,8 @@ public class FeedActivity extends Activity {
         JSONArray captures = project == null ? null
                 : project.optJSONArray("captures");
         if (captures == null || captures.length() == 0) {
-            Toast.makeText(this, "No captures yet.", Toast.LENGTH_LONG)
+            Toast.makeText(this, "No captures yet — take a photo first, "
+                            + "then comment on it.", Toast.LENGTH_LONG)
                     .show();
             return;
         }
@@ -313,7 +335,7 @@ public class FeedActivity extends Activity {
         }
         JSONObject project = ProjectStore.load(this, projectId);
         if (project == null) {
-            Toast.makeText(this, "Project not found.",
+            Toast.makeText(this, "That project is no longer on this phone.",
                     Toast.LENGTH_LONG).show();
             return;
         }
@@ -381,7 +403,7 @@ public class FeedActivity extends Activity {
         }
         JSONObject project = ProjectStore.load(this, projectId);
         if (project == null) {
-            Toast.makeText(this, "Project not found.",
+            Toast.makeText(this, "That project is no longer on this phone.",
                     Toast.LENGTH_LONG).show();
             return false;
         }
@@ -471,7 +493,7 @@ public class FeedActivity extends Activity {
                     JSONObject project =
                             ProjectStore.load(this, projectId);
                     if (project == null) {
-                        Toast.makeText(this, "Project not found.",
+                        Toast.makeText(this, "That project is no longer on this phone.",
                                 Toast.LENGTH_LONG).show();
                         return;
                     }
@@ -524,7 +546,7 @@ public class FeedActivity extends Activity {
 
     private String preview(String body) {
         String oneLine = body.replace('\n', ' ');
-        return oneLine.length() > 80
-                ? oneLine.substring(0, 80) + "…" : oneLine;
+        return oneLine.codePointCount(0, oneLine.length()) > 80
+                ? CrewStore.truncate(oneLine, 80) + "…" : oneLine;
     }
 }

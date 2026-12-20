@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Fast static verification: manifest/permissions, FEATURES.md,
+# version consistency, no-secrets. Runs in seconds, no SDK needed.
+# CI runs this as its own job alongside the APK build.
+#
+#   scripts/verify.sh                  # static checks only
+#   scripts/verify.sh path/to/app.apk  # + APK badging check
+set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+
+python3 scripts/check_manifest.py
+python3 scripts/check_features.py
+python3 scripts/check_versions.py
+python3 scripts/check_no_secrets.py
+python3 scripts/check_apk.py --self-test
+if [ $# -ge 1 ]; then
+  python3 scripts/check_apk.py "$1"
+fi
+echo "verify: all checks passed"

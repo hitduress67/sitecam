@@ -7,6 +7,7 @@ import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.Toast;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.util.ArrayList;
@@ -51,6 +52,7 @@ final class CaptureActions {
         if (CrewStore.canWrite(activity)) {
             items.add("Edit note / tags");
             if (!isVideo) items.add("Markup / measure");
+            if (!isVideo) items.add("🔍 Photo check (sharpness & similar)");
         }
         if (CrewStore.isAdmin(activity)) {
             items.add("Delete capture");
@@ -71,6 +73,9 @@ final class CaptureActions {
                         openInMaps(activity, capture);
                     } else if (chosen.startsWith("Edit")) {
                         editDialog(activity, projectId, capture, onChanged);
+                    } else if (chosen.startsWith("🔍")) {
+                        photoCheck(activity, projectId, capture,
+                                onChanged);
                     } else if (chosen.startsWith("Markup")) {
                         Intent intent = new Intent(activity,
                                 MarkupActivity.class);
@@ -158,6 +163,60 @@ final class CaptureActions {
         tags.setText(ProjectStore.tagsCsv(capture));
         form.addView(note);
         form.addView(tags);
+        // On-device tag suggestions (GPS cluster, same-day tags,
+        // trade words, quality flags) with reasons. Tapping the
+        // button only fills the field — Save still decides.
+        JSONObject project = ProjectStore.load(activity, projectId);
+        JSONArray suggestions = new JSONArray();
+        if (project != null) {
+            try {
+                suggestions = new JSONArray(Native.suggestTagsJson(
+                        project.toString(), capture.optString("id")));
+            } catch (Exception ignored) {
+            }
+        }
+        if (suggestions.length() > 0) {
+            StringBuilder label = new StringBuilder("Suggested tags: ");
+            List<String> suggestedTags = new ArrayList<>();
+            for (int i = 0; i < suggestions.length(); i++) {
+                JSONObject suggestion = suggestions.optJSONObject(i);
+                if (suggestion == null) continue;
+                if (!suggestedTags.isEmpty()) label.append(", ");
+                label.append(suggestion.optString("tag"))
+                        .append(" (")
+                        .append(suggestion.optString("reason"))
+                        .append(")");
+                suggestedTags.add(suggestion.optString("tag"));
+            }
+            android.widget.TextView suggestionText =
+                    new android.widget.TextView(activity);
+            suggestionText.setText(label.toString());
+            suggestionText.setPadding(0, 16, 0, 8);
+            form.addView(suggestionText);
+            android.widget.Button addSuggested =
+                    new android.widget.Button(activity);
+            addSuggested.setText("Add suggested tags");
+            addSuggested.setAllCaps(false);
+            addSuggested.setMinHeight(48);
+            addSuggested.setOnClickListener(v -> {
+                String current = tags.getText().toString().trim();
+                java.util.Set<String> present = new java.util.HashSet<>();
+                for (String t : current.split(",")) {
+                    present.add(t.trim().toLowerCase(
+                            java.util.Locale.US));
+                }
+                StringBuilder merged = new StringBuilder(current);
+                for (String tag : suggestedTags) {
+                    if (present.add(tag.toLowerCase(
+                            java.util.Locale.US))) {
+                        if (merged.length() > 0) merged.append(", ");
+                        merged.append(tag);
+                    }
+                }
+                tags.setText(merged.toString());
+            });
+            form.addView(addSuggested);
+        }
         new AlertDialog.Builder(activity)
                 .setTitle("Edit capture")
                 .setView(form)
@@ -172,6 +231,53 @@ final class CaptureActions {
                 })
                 .setNegativeButton("Cancel", null)
                 .show();
+    }
+
+    /**
+     * On-device photo check: sharpness/exposure verdict plus the
+     * closest similar capture in the project, if any. Analysis
+     * runs off the UI thread and is stored on the capture.
+     */
+    static void photoCheck(Activity activity, String projectId,
+                           JSONObject capture, Runnable onChanged) {
+        if (!CrewStore.canWrite(activity)) {
+            Toast.makeText(activity, "Client viewer is read-only.",
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
+        Toast.makeText(activity, "Analysing on this phone…",
+                Toast.LENGTH_SHORT).show();
+        new Thread(() -> {
+            JSONObject analysis = ImageAnalysis.analyseAndStore(
+                    activity, projectId, capture);
+            String similarTo = null;
+            if (analysis != null) {
+                JSONObject project = ProjectStore.load(
+                        activity, projectId);
+                similarTo = ImageAnalysis.nearestMatch(project,
+                        analysis.optString("phash"),
+                        capture.optString("id"));
+            }
+            String message = ImageAnalysis.describe(analysis)
+                    + (similarTo == null ? ""
+                            : "\n\n≈ Looks like earlier capture "
+                                    + similarTo
+                                    + " (near-duplicate check).");
+            activity.runOnUiThread(() -> {
+                if (activity.isFinishing() || activity.isDestroyed()) {
+                    return;
+                }
+                new AlertDialog.Builder(activity)
+                        .setTitle("Photo check — "
+                                + capture.optString("file_name"))
+                        .setMessage(message)
+                        .setPositiveButton("Done", null)
+                        .show();
+                if (analysis != null && onChanged != null) {
+                    onChanged.run();
+                }
+            });
+        }).start();
     }
 
     static void confirmDelete(Activity activity, String projectId,

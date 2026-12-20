@@ -34,19 +34,20 @@ final class Onboarding {
             "Reports & checklists",
     };
     private static final String[] BODIES = {
-            "Create a project for each job, then take stamped, "
-                    + "GPS-tagged photos, video and documents. "
-                    + "Everything works offline and stays on this phone.",
-            "There is no SiteCam account, cloud or subscription. "
-                    + "Point SiteCam at a server you control — WebDAV "
-                    + "(e.g. Nextcloud), S3-compatible storage (e.g. "
-                    + "MinIO, Backblaze B2) or a plain HTTPS endpoint — "
-                    + "to back up, sync with your crew and share client "
-                    + "links. Credentials are encrypted on this phone "
-                    + "and sent only to that server.",
-            "Turn captures into reports, fill in forms and "
-                    + "checklists, mark up photos and add comments — "
-                    + "all on this phone, ready to share when you are.",
+            "Make a project for each job, then tap the big camera "
+                    + "button at the bottom to take photos and video. "
+                    + "Each one is stamped with the time and place. "
+                    + "No signal needed — everything stays on this "
+                    + "phone.",
+            "Optional, and you can do it later. There is no SiteCam "
+                    + "account or subscription: connect a server you "
+                    + "already own (Nextcloud and similar) and photos "
+                    + "back up there automatically. Until then, "
+                    + "everything simply stays on this phone.",
+            "Open a project to tick off its checklist, fill in "
+                    + "forms and make a client report. The bottom "
+                    + "buttons take you straight to Activity, the "
+                    + "camera and Reports from anywhere.",
     };
     private static final String[] DESCRIPTIONS = {
             "Illustration of a camera",
@@ -94,6 +95,7 @@ final class Onboarding {
         private final Runnable onSetUpServer;
         private final Dialog dialog;
         private final IllustrationView illustration;
+        private final TextView stepLabel;
         private final TextView title;
         private final TextView body;
         private final LinearLayout dots;
@@ -172,6 +174,11 @@ final class Onboarding {
             illustration.setLayoutParams(artLp);
             content.addView(illustration);
 
+            stepLabel = Ui.text(activity, "", 14, Ui.ACCENT);
+            stepLabel.setGravity(Gravity.CENTER);
+            stepLabel.setTypeface(
+                    Typeface.create("sans-serif-medium", Typeface.BOLD));
+            content.addView(stepLabel);
             title = Ui.text(activity, "", 28, Ui.NAVY);
             title.setTypeface(
                     Typeface.create("sans-serif-medium", Typeface.BOLD));
@@ -228,9 +235,11 @@ final class Onboarding {
             boolean last = page == TITLES.length - 1;
             illustration.setPage(page);
             illustration.setContentDescription(DESCRIPTIONS[page]);
+            stepLabel.setText("Step " + (page + 1) + " of "
+                    + TITLES.length);
             title.setText(TITLES[page]);
             body.setText(BODIES[page]);
-            primary.setText(last ? "Get started" : "Next");
+            primary.setText(last ? "Get started — my projects" : "Next");
             primary.setContentDescription(last
                     ? "Get started" : "Next page");
             // Server setup is offered on the last page. With no

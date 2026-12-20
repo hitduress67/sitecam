@@ -115,6 +115,8 @@ public class ProofProvider extends ContentProvider {
         if (lower.endsWith(".pdf")) return "application/pdf";
         if (lower.endsWith(".png")) return "image/png";
         if (lower.endsWith(".json")) return "application/json";
+        if (lower.endsWith(".csv")) return "text/csv";
+        if (lower.endsWith(".ics")) return "text/calendar";
         if (lower.endsWith(".mp4")) return "video/mp4";
         if (lower.endsWith(".m4a")) return "audio/mp4";
         if (lower.endsWith(".mov")) return "video/quicktime";

@@ -210,22 +210,23 @@ public class SignatureActivity extends Activity {
         scroll.setBackgroundColor(Ui.BG);
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(48, 48, 48, 48);
+        Ui.pagePadding(this, root);
         scroll.addView(root);
         setContentView(scroll);
 
-        root.addView(Ui.text(this, "Sign-off", 26, Ui.TEXT));
+        Ui.screenHeader(this, root, "Sign-off", v -> finish());
         if (!contextLabel.isEmpty()) {
             root.addView(Ui.text(this, contextLabel, 15, Ui.MUTED));
         }
-        root.addView(Ui.text(this, "Sign in the box below.", 14, Ui.MUTED));
+        root.addView(Ui.text(this, "Ask the client to sign in the box "
+                + "below with a finger, then tap Save sign-off.", 14, Ui.MUTED));
         drawView = new DrawView(this);
         drawView.setLayoutParams(new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, Ui.dp(this, 220)));
         root.addView(drawView);
         nameField = Ui.field(this, root, "Signer's name", "");
         root.addView(Ui.button(this, "Clear signature", v -> drawView.clear()));
-        root.addView(Ui.button(this, "Save sign-off", v -> save()));
+        root.addView(Ui.primaryButton(this, "Save sign-off", v -> save()));
         root.addView(Ui.button(this, "Cancel", v -> finish()));
         if (savedInstanceState != null) {
             nameField.setText(savedInstanceState.getString(
@@ -321,8 +322,7 @@ public class SignatureActivity extends Activity {
         try {
             String fileName = "signature_"
                     + UUID.randomUUID() + ".png";
-            file = new File(ProjectStore.projectDir(this, projectId),
-                    fileName);
+            file = ProjectStore.childFile(ProjectStore.projectDir(this, projectId), fileName);
             Bitmap bitmap = drawView.render();
             boolean ok;
             try (FileOutputStream out = new FileOutputStream(file)) {

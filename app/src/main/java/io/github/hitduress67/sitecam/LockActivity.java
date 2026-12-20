@@ -98,7 +98,8 @@ public class LockActivity extends Activity {
         scroll.setBackgroundColor(Ui.BG);
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(48, 96, 48, 48);
+        root.setPadding(Ui.dp(this, 24), Ui.dp(this, 48),
+                Ui.dp(this, 24), Ui.dp(this, 32));
         root.setGravity(Gravity.CENTER_HORIZONTAL);
         scroll.addView(root);
 
@@ -132,7 +133,7 @@ public class LockActivity extends Activity {
         status = Ui.text(this, "", 14, Ui.ACCENT);
         root.addView(status);
 
-        unlockButton = Ui.button(this, "Unlock", v -> tryPin());
+        unlockButton = Ui.primaryButton(this, "Unlock", v -> tryPin());
         root.addView(unlockButton);
         if (AppLock.biometricEnabled(this) && biometricsAvailable(this)) {
             root.addView(Ui.button(this, "Use fingerprint / face",

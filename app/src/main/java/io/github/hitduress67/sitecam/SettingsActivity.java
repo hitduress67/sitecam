@@ -42,7 +42,7 @@ public class SettingsActivity extends Activity {
         scroll.setBackgroundColor(Ui.BG);
         root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(48, 48, 48, 48);
+        Ui.pagePadding(this, root);
         scroll.addView(root);
         setContentView(scroll);
         AppLock.install(getApplication());
@@ -99,13 +99,13 @@ public class SettingsActivity extends Activity {
     private void show() {
         initialising = true;
         root.removeAllViews();
-        root.addView(Ui.text(this, "Settings", 26, Ui.TEXT));
+        Ui.screenHeader(this, root, "Settings", v -> finish());
         root.addView(Ui.text(this,
                 "You are " + CrewStore.describeCurrent(this),
                 14, Ui.ACCENT));
 
         // Capture
-        root.addView(Ui.text(this, "Capture", 19, Ui.TEXT));
+        root.addView(Ui.sectionTitle(this, "Capture"));
         root.addView(Ui.text(this, "Stamp format on new captures",
                 14, Ui.MUTED));
         int stampIndex = 0;
@@ -175,7 +175,7 @@ public class SettingsActivity extends Activity {
                 13, Ui.MUTED));
 
         // Permissions: status, grant, and the system settings route.
-        root.addView(Ui.text(this, "Permissions", 19, Ui.TEXT));
+        root.addView(Ui.sectionTitle(this, "Permissions"));
         permissionRow("Location (GPS stamp)",
                 Manifest.permission.ACCESS_FINE_LOCATION);
         permissionRow("Camera", Manifest.permission.CAMERA);
@@ -196,7 +196,7 @@ public class SettingsActivity extends Activity {
         }));
 
         // Own server / branding / crew / data
-        root.addView(Ui.text(this, "Your server & company", 19, Ui.TEXT));
+        root.addView(Ui.sectionTitle(this, "Your server & company"));
         root.addView(Ui.text(this, ServerSettings.load(this).describe(),
                 13, Ui.MUTED));
         if (CrewStore.isAdmin(this)) {
@@ -217,8 +217,85 @@ public class SettingsActivity extends Activity {
         root.addView(Ui.button(this, "💾 Data, backup & storage", v ->
                 startActivity(new Intent(this, DataActivity.class))));
 
+        // Integrations: webhook to the user's own server. Export
+        // formats (CSV/JSON/.ics) live on each project's Info tab
+        // and in Data & storage; there is no marketplace/account.
+        root.addView(Ui.text(this, "Integrations", 19, Ui.TEXT));
+        root.addView(Ui.text(this,
+                "SiteCam can POST a small JSON notification to a "
+                        + "webhook URL on your own server when an "
+                        + "upload completes or a report is generated "
+                        + "— for your own scripts, home automation or "
+                        + "job system. Nothing is sent anywhere else, "
+                        + "and leaving the URL empty turns it off.",
+                14, Ui.MUTED));
+        if (CrewStore.isAdmin(this)) {
+            EditText webhookUrl = Ui.field(this, root,
+                    "Webhook URL (https://… on your server)",
+                    Integrations.webhookUrl(this));
+            webhookUrl.setInputType(InputType.TYPE_CLASS_TEXT
+                    | InputType.TYPE_TEXT_VARIATION_URI);
+            EditText webhookSecret = Ui.field(this, root,
+                    Integrations.webhookSecretSet(this)
+                            ? "Signing secret (stored — leave blank "
+                                    + "to keep it)"
+                            : "Signing secret (optional)",
+                    "");
+            webhookSecret.setInputType(InputType.TYPE_CLASS_TEXT
+                    | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+            root.addView(Ui.text(this,
+                    "With a secret, each POST carries an "
+                            + "X-SiteCam-Signature HMAC header your "
+                            + "server can verify. The secret itself "
+                            + "is encrypted on this phone and never "
+                            + "sent. Plain http:// is allowed for a "
+                            + "LAN server but is unencrypted.",
+                    13, Ui.MUTED));
+            root.addView(Ui.button(this, "Save webhook", v -> {
+                String secret = webhookSecret.getText().toString();
+                String error = Integrations.saveWebhook(this,
+                        webhookUrl.getText().toString(),
+                        // Blank means "keep the stored secret"
+                        // unless the URL was cleared (turning off
+                        // clears both, handled in Integrations).
+                        secret.isEmpty() ? null : secret);
+                toast(error == null
+                        ? (Integrations.webhookConfigured(this)
+                                ? "Webhook saved."
+                                : "Webhook off.")
+                        : error);
+                if (error == null) show();
+            }));
+            if (Integrations.webhookSecretSet(this)) {
+                root.addView(Ui.button(this, "Clear signing secret", v -> {
+                    String error = Integrations.saveWebhook(this,
+                            Integrations.webhookUrl(this), "");
+                    toast(error == null
+                            ? "Signing secret cleared." : error);
+                    if (error == null) show();
+                }));
+            }
+            root.addView(Ui.button(this, "Send test webhook", v -> {
+                toast("Sending test webhook…");
+                new Thread(() -> {
+                    String error = Integrations.sendTestWebhook(this);
+                    runOnUiThread(() -> toast(error == null
+                            ? "Test webhook delivered (HTTP 2xx)."
+                            : "Test webhook failed: " + error));
+                }).start();
+            }));
+        } else {
+            root.addView(Ui.text(this,
+                    Integrations.webhookConfigured(this)
+                            ? "A webhook is configured. Only an admin "
+                                    + "profile can change it."
+                            : "No webhook configured. Only an admin "
+                                    + "profile can set one up.",
+                    13, Ui.MUTED));
+        }
+
         // App lock
-        root.addView(Ui.text(this, "App lock", 19, Ui.TEXT));
+        root.addView(Ui.sectionTitle(this, "App lock"));
         boolean lockOn = AppLock.isEnabled(this);
         root.addView(Ui.text(this, lockOn
                 ? "On — a PIN is required"
@@ -229,9 +306,18 @@ public class SettingsActivity extends Activity {
                         + "SiteCam when you leave it. It is a privacy "
                         + "screen for the app, not device encryption.",
                 14, Ui.MUTED));
-        root.addView(Ui.button(this,
-                lockOn ? "Change PIN" : "Set a PIN",
-                v -> pinDialog(lockOn)));
+        if (lockOn || CrewStore.isAdmin(this)) {
+            root.addView(Ui.button(this,
+                    lockOn ? "Change PIN" : "Set a PIN",
+                    v -> pinDialog(lockOn)));
+        } else {
+            // A viewer/crew profile must not set the first PIN and
+            // lock the admin out of their own phone.
+            root.addView(Ui.text(this,
+                    "Setting the app-lock PIN is admin-only for "
+                            + "your current crew profile.",
+                    13, Ui.MUTED));
+        }
         if (lockOn) {
             if (LockActivity.biometricsAvailable(this)) {
                 CheckBox biometric = new CheckBox(this);
@@ -298,7 +384,7 @@ public class SettingsActivity extends Activity {
         }
 
         // Help / about / onboarding
-        root.addView(Ui.text(this, "Help & about", 19, Ui.TEXT));
+        root.addView(Ui.sectionTitle(this, "Help & about"));
         root.addView(Ui.button(this, "▶ Replay the welcome tour",
                 v -> Onboarding.showReplay(this, () -> {
                     if (CrewStore.isAdmin(this)) {
@@ -403,6 +489,10 @@ public class SettingsActivity extends Activity {
     }
 
     private void pinDialog(boolean changing) {
+        if (!changing && !CrewStore.isAdmin(this)) {
+            toast("Setting the app-lock PIN is admin-only.");
+            return;
+        }
         LinearLayout form = new LinearLayout(this);
         form.setOrientation(LinearLayout.VERTICAL);
         EditText current = changing ? pinField("Current PIN") : null;
@@ -416,7 +506,7 @@ public class SettingsActivity extends Activity {
         AlertDialog dialog = new AlertDialog.Builder(this)
                 .setTitle(changing ? "Change PIN" : "Set a PIN")
                 .setMessage("The PIN is never stored — only a salted "
-                        + "hash, encrypted with this phone's keystore. "
+                        + "scrambled copy, kept encrypted on this phone. "
                         + "If you forget it, the lock cannot be opened "
                         + "from inside SiteCam.")
                 .setView(form)
@@ -431,7 +521,7 @@ public class SettingsActivity extends Activity {
                 AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
             String wanted = pin.getText().toString().trim();
             if (wanted.length() < 4 || wanted.length() > 8
-                    || !wanted.chars().allMatch(Character::isDigit)) {
+                    || !wanted.chars().allMatch(c -> c >= '0' && c <= '9')) {
                 error.setText("PIN must be 4-8 digits.");
                 return;
             }

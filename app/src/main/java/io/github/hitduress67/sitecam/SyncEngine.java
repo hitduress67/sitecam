@@ -50,7 +50,8 @@ final class SyncEngine {
         }
     }
 
-    private static final Set<String> AUTO_SYNCED = new HashSet<>();
+    private static final java.util.Map<String, Long> AUTO_SYNCED =
+            new java.util.HashMap<>();
     private static final java.util.Map<String, Object> PROJECT_LOCKS =
             new java.util.concurrent.ConcurrentHashMap<>();
 
@@ -108,6 +109,16 @@ final class SyncEngine {
         String value = prefs.getString(
                 hashKey(settings, projectId, which), null);
         if (value != null) return value;
+        // Legacy (pre-fingerprint) hashes only migrate when no
+        // fingerprint-keyed state exists for this project at all;
+        // otherwise they may belong to a different server.
+        for (String key : prefs.getAll().keySet()) {
+            if (key.contains("_hash_") && key.endsWith("_" + projectId)
+                    && !key.equals("local_hash_" + projectId)
+                    && !key.equals("remote_hash_" + projectId)) {
+                return "";
+            }
+        }
         return prefs.getString(which + "_hash_" + projectId, "");
     }
 
@@ -124,13 +135,16 @@ final class SyncEngine {
                 .putLong("at_" + projectId,
                         System.currentTimeMillis() / 1000)
                 .putString("status_" + projectId, status)
+                .remove("local_hash_" + projectId)
+                .remove("remote_hash_" + projectId)
                 .commit();
     }
 
     // ---------- capture file inventory ----------
 
     /** file name -> taken_at (for its server date folder). */
-    private static Map<String, Long> captureFiles(JSONObject project) {
+    private static Map<String, Long> captureFiles(Context context,
+                                                  JSONObject project) {
         Map<String, Long> out = new HashMap<>();
         JSONArray captures = project.optJSONArray("captures");
         if (captures != null) {
@@ -141,29 +155,38 @@ final class SyncEngine {
                 String original = ProjectStore.childFile(
                         new File("."), c.optString("file_name"))
                         .getName();
-                if (!original.isEmpty()) {
-                    out.put(original, takenAt);
-                    out.put(original + ".json", takenAt);
+                if (!original.isEmpty() && !"__invalid__".equals(original)) {
+                    out.putIfAbsent(original, takenAt);
+                    out.putIfAbsent(original + ".json", takenAt);
                 }
                 for (String key : new String[]{"stamped_file", "markup_file",
                         "scan_file", "voice_file", "thumbnail_file"}) {
-                    String name = c.optString(key);
-                    if (!name.trim().isEmpty()) out.put(name, takenAt);
+                    String name = ProjectStore.childFile(
+                            new File("."), c.optString(key)).getName();
+                    if (!name.isEmpty() && !"__invalid__".equals(name)) {
+                        out.putIfAbsent(name, takenAt);
+                    }
                 }
             }
         }
         // Generated documents sync too, so a second phone (and the
         // server folder) has the same report/invoice files.
-        out.put("report.html", 0L);
-        out.put("report.pdf", 0L);
+        File projectDir = ProjectStore.projectDir(context,
+                project.optString("id"));
+        out.putIfAbsent("report.html", mtimeSeconds(projectDir,
+                "report.html"));
+        out.putIfAbsent("report.pdf", mtimeSeconds(projectDir,
+                "report.pdf"));
         JSONArray invoices = project.optJSONArray("invoices");
         if (invoices != null) {
             for (int i = 0; i < invoices.length(); i++) {
                 JSONObject inv = invoices.optJSONObject(i);
                 if (inv == null) continue;
                 String stem = PdfReports.invoiceFileStem(inv);
-                out.put(stem + ".html", 0L);
-                out.put(stem + ".pdf", 0L);
+                out.putIfAbsent(stem + ".html",
+                        mtimeSeconds(projectDir, stem + ".html"));
+                out.putIfAbsent(stem + ".pdf",
+                        mtimeSeconds(projectDir, stem + ".pdf"));
             }
         }
         JSONArray signoffs = project.optJSONArray("signoffs");
@@ -171,12 +194,21 @@ final class SyncEngine {
             for (int i = 0; i < signoffs.length(); i++) {
                 JSONObject s = signoffs.optJSONObject(i);
                 if (s != null && !s.optString("signature_file").isEmpty()) {
-                    out.put(s.optString("signature_file"),
-                            s.optLong("signed_at"));
+                    String name = ProjectStore.childFile(new File("."),
+                            s.optString("signature_file")).getName();
+                    if (!"__invalid__".equals(name)) {
+                        out.putIfAbsent(name, s.optLong("signed_at"));
+                    }
                 }
             }
         }
         return out;
+    }
+
+    private static long mtimeSeconds(File dir, String name) {
+        File f = new File(dir, name);
+        long mtime = f.isFile() ? f.lastModified() / 1000 : 0;
+        return mtime > 0 ? mtime : System.currentTimeMillis() / 1000;
     }
 
     // ---------- remote listing ----------
@@ -279,7 +311,8 @@ final class SyncEngine {
             String endpointPath = new java.net.URI(settings.endpoint)
                     .getPath();
             if (endpointPath != null && !endpointPath.isEmpty()
-                    && key.startsWith(endpointPath)) {
+                    && (key.equals(endpointPath)
+                            || key.startsWith(endpointPath + "/"))) {
                 key = key.substring(endpointPath.length());
             }
         } catch (Exception ignored) {
@@ -305,12 +338,14 @@ final class SyncEngine {
             if (e == null || e.optBoolean("is_dir")) continue;
             String path = e.optString("path");
             String key = path;
-            if (!endpointPath.isEmpty() && key.startsWith(endpointPath)) {
+            if (!endpointPath.isEmpty()
+                    && (key.equals(endpointPath)
+                            || key.startsWith(endpointPath + "/"))) {
                 key = key.substring(endpointPath.length());
             }
             while (key.startsWith("/")) key = key.substring(1);
-            int segAt = key.indexOf(segment + "/");
-            if (segAt > 0) key = key.substring(segAt);
+            int segAt = key.indexOf("/" + segment + "/");
+            if (segAt >= 0) key = key.substring(segAt + 1);
             if (!key.startsWith(segment + "/")
                     || key.startsWith(segment + "/conflicts/")) {
                 continue;
@@ -326,6 +361,64 @@ final class SyncEngine {
 
     /** Download capture files that are missing (or, when pulling,
      *  changed) locally. Returns how many were downloaded. */
+    /** Files that can be regenerated in place (same name, new bytes). */
+    private static java.util.Set<String> mutableNames(JSONObject project,
+                                                      File dir) {
+        java.util.Set<String> out = new HashSet<>();
+        JSONArray caps = project.optJSONArray("captures");
+        if (caps != null) {
+            for (int i = 0; i < caps.length(); i++) {
+                JSONObject c = caps.optJSONObject(i);
+                if (c == null) continue;
+                for (String key : new String[]{"markup_file",
+                        "scan_file", "voice_file", "thumbnail_file"}) {
+                    out.add(ProjectStore.childFile(dir,
+                            c.optString(key)).getName());
+                }
+            }
+        }
+        out.add("report.html");
+        out.add("report.pdf");
+        out.add("client-update.html");
+        JSONArray invoices = project.optJSONArray("invoices");
+        if (invoices != null) {
+            for (int i = 0; i < invoices.length(); i++) {
+                JSONObject invoice = invoices.optJSONObject(i);
+                if (invoice == null) continue;
+                String stem = PdfReports.invoiceFileStem(invoice);
+                out.add(stem + ".html");
+                out.add(stem + ".pdf");
+            }
+        }
+        JSONArray signoffs = project.optJSONArray("signoffs");
+        if (signoffs != null) {
+            for (int i = 0; i < signoffs.length(); i++) {
+                JSONObject signoff = signoffs.optJSONObject(i);
+                if (signoff != null) {
+                    out.add(ProjectStore.childFile(dir,
+                            signoff.optString("signature_file"))
+                            .getName());
+                }
+            }
+        }
+        out.remove("__invalid__");
+        return out;
+    }
+
+    /**
+     * Same-size content check for mutable files. Downloads the
+     * remote copy (bounded); oversized files report "different"
+     * so they are re-sent rather than silently stale.
+     */
+    private static boolean sameContent(ServerSettings settings,
+                                       RemoteFile remoteFile,
+                                       File local) throws Exception {
+        if (remoteFile.size > 32L * 1024 * 1024) return false;
+        byte[] remoteBytes = Uploader.getBytes(settings, remoteFile.key);
+        return remoteBytes != null && Native.sha256Hex(remoteBytes)
+                .equals(ProjectStore.sha256File(local));
+    }
+
     private static int downloadMissing(Context context, ServerSettings settings,
                                        JSONObject project,
                                        Map<String, RemoteFile> remote,
@@ -335,16 +428,31 @@ final class SyncEngine {
         File dir = ProjectStore.projectDir(context, projectId);
         int downloaded = 0;
         java.util.Set<String> removedOriginals = new HashSet<>();
+        // Captures whose original was cleaned up, by file name, so
+        // clearing the flag after a download is O(1) — scanning
+        // every capture per downloaded file is O(captures^2) when
+        // restoring a large project.
+        java.util.Map<String, List<JSONObject>> removedByName =
+                new HashMap<>();
+        java.util.Map<String, String> recordedHashes = new HashMap<>();
         JSONArray caps = project.optJSONArray("captures");
         if (caps != null) {
             for (int i = 0; i < caps.length(); i++) {
                 JSONObject c = caps.optJSONObject(i);
-                if (c != null && c.optBoolean("original_removed")) {
-                    removedOriginals.add(c.optString("file_name"));
+                if (c == null) continue;
+                String base = ProjectStore.childFile(dir,
+                        c.optString("file_name")).getName();
+                if (c.optBoolean("original_removed")) {
+                    removedOriginals.add(base);
+                    removedByName.computeIfAbsent(base,
+                            k -> new ArrayList<>()).add(c);
                 }
+                String hash = c.optString("sha256").trim();
+                if (!hash.isEmpty()) recordedHashes.put(base, hash);
             }
         }
-        for (String name : captureFiles(project).keySet()) {
+        java.util.Set<String> mutable = mutableNames(project, dir);
+        for (String name : captureFiles(context, project).keySet()) {
             // Storage cleanup is deliberate: sync must not silently
             // resurrect deleted originals. restoreOriginals() is
             // the explicit way back.
@@ -355,41 +463,39 @@ final class SyncEngine {
             boolean want = !local.isFile()
                     || (overwriteChanged && remoteFile.size >= 0
                             && local.length() != remoteFile.size);
-            if (!want && overwriteChanged && name.endsWith(".json")
-                    && local.isFile()) {
-                // Same-size sidecar edits are invisible to a size
-                // check; sidecars are small, so compare content.
-                byte[] remoteBytes = Uploader.getBytes(settings,
-                        remoteFile.key);
-                if (remoteBytes != null && !Native.sha256Hex(
-                        remoteBytes).equals(
-                        ProjectStore.sha256File(local))) {
+            if (!want && overwriteChanged && local.isFile()
+                    && (name.endsWith(".json") || mutable.contains(name))
+                    && remoteFile.size == local.length()) {
+                // Same-size edits to sidecars and regenerated
+                // copies are invisible to a size check.
+                if (!sameContent(settings, remoteFile, local)) {
                     want = true;
                 }
             }
             if (!want) continue;
             if (Uploader.downloadToFile(settings, remoteFile.key, local)) {
+                String recorded = recordedHashes.get(name);
+                if (recorded != null && !recorded.equalsIgnoreCase(
+                        ProjectStore.sha256File(local))) {
+                    local.delete();
+                    throw new Exception("Downloaded " + name
+                            + " did not match its recorded SHA-256 "
+                            + "— sync stopped, nothing applied.");
+                }
                 downloaded++;
                 // A downloaded original undoes storage cleanup.
-                markOriginalPresent(project, name);
-            }
-        }
-        return downloaded;
-    }
-
-    private static void markOriginalPresent(JSONObject project, String name) {
-        JSONArray captures = project.optJSONArray("captures");
-        if (captures == null) return;
-        for (int i = 0; i < captures.length(); i++) {
-            JSONObject c = captures.optJSONObject(i);
-            if (c != null && name.equals(c.optString("file_name"))
-                    && c.optBoolean("original_removed")) {
-                try {
-                    c.put("original_removed", false);
-                } catch (Exception ignored) {
+                List<JSONObject> restored = removedByName.get(name);
+                if (restored != null) {
+                    for (JSONObject c : restored) {
+                        try {
+                            c.put("original_removed", false);
+                        } catch (Exception ignored) {
+                        }
+                    }
                 }
             }
         }
+        return downloaded;
     }
 
     /** Upload capture files missing/changed on the server. */
@@ -400,19 +506,17 @@ final class SyncEngine {
         String projectId = project.optString("id");
         String projectName = project.optString("name");
         File dir = ProjectStore.projectDir(context, projectId);
+        java.util.Set<String> mutable = mutableNames(project, dir);
         int uploaded = 0;
-        for (Map.Entry<String, Long> entry : captureFiles(project).entrySet()) {
+        for (Map.Entry<String, Long> entry : captureFiles(context, project).entrySet()) {
             String name = entry.getKey();
             File local = ProjectStore.childFile(dir, name);
             if (!local.isFile()) continue;
             RemoteFile remoteFile = remote.get(name);
             if (remoteFile != null && remoteFile.size == local.length()) {
-                if (!name.endsWith(".json")) continue;
-                byte[] remoteBytes = Uploader.getBytes(settings,
-                        remoteFile.key);
-                if (remoteBytes != null && Native.sha256Hex(
-                        remoteBytes).equals(
-                        ProjectStore.sha256File(local))) {
+                if (!name.endsWith(".json")
+                        && !mutable.contains(name)) continue;
+                if (sameContent(settings, remoteFile, local)) {
                     continue;
                 }
             }
@@ -423,8 +527,8 @@ final class SyncEngine {
         return uploaded;
     }
 
-    /** True when the copy also reached the server conflicts/. */
-    private static boolean preserveConflictCopy(Context context,
+    /** 0 = local preservation failed, 1 = local only, 2 = local + server. */
+    private static int preserveConflictCopy(Context context,
             ServerSettings settings, String projectId, String projectName,
             byte[] loserBytes, String loserLabel) {
         String name = Native.conflictFileName("project.json",
@@ -448,15 +552,15 @@ final class SyncEngine {
         } catch (Exception e) {
             android.util.Log.e("SiteCam",
                     "conflict copy local save failed", e);
-            return false;
+            return 0;
         }
         try {
             Uploader.putBytes(settings,
                     projectSegment(projectName) + "/conflicts/" + name,
                     loserBytes, context.getCacheDir());
-            return true;
+            return 2;
         } catch (Exception e) {
-            return false;
+            return 1;
         }
     }
 
@@ -551,18 +655,32 @@ final class SyncEngine {
             if ("pull".equals(decision)
                     || "conflict_pull_wins".equals(decision)) {
                 if (conflict) {
-                    boolean preserved = preserveConflictCopy(context,
+                    int preserved = preserveConflictCopy(context,
                             settings, projectId, projectName,
                             localBytes, "local");
+                    if (preserved == 0) {
+                        return new Result(false, true,
+                                "Sync conflict, but your local copy "
+                                        + "could not be preserved, so "
+                                        + "nothing was overwritten. "
+                                        + "Check storage and sync again.");
+                    }
                     message.append("Conflict: the server copy was newer, "
                             + "so it won. Your local copy was preserved "
                             + "as a conflict file in the project"
-                            + (preserved
+                            + (preserved == 2
                                     ? " and in conflicts/ on the server. "
                                     : " (the server copy of it could "
                                             + "not be uploaded). "));
                 }
                 remoteProject.put("id", projectId);
+                if (localChanged.getAsBoolean()) {
+                    return new Result(false, conflict,
+                            "The project changed on this phone during "
+                                    + "sync, so the server copy was "
+                                    + "not applied. Sync again to "
+                                    + "resolve it.");
+                }
                 // Files first, project.json last: a failed download
                 // must not leave a project referencing missing
                 // files with sync state claiming success.
@@ -591,13 +709,21 @@ final class SyncEngine {
             } else if ("push".equals(decision)
                     || "conflict_push_wins".equals(decision)) {
                 if (conflict && remoteBytes != null) {
-                    boolean preserved = preserveConflictCopy(context,
+                    int preserved = preserveConflictCopy(context,
                             settings, projectId, projectName,
                             remoteBytes, "server");
+                    if (preserved == 0) {
+                        return new Result(false, true,
+                                "Sync conflict, but the server copy "
+                                        + "could not be preserved "
+                                        + "locally, so nothing was "
+                                        + "overwritten. Check storage "
+                                        + "and sync again.");
+                    }
                     message.append("Conflict: your copy was newer, so it "
                             + "won. The server copy was preserved as a "
                             + "conflict file in the project"
-                            + (preserved
+                            + (preserved == 2
                                     ? " and in conflicts/ on the server. "
                                     : " (the server copy of it could "
                                             + "not be uploaded). "));
@@ -618,9 +744,33 @@ final class SyncEngine {
                 // save() bumps updated_at + crew snapshot; push the
                 // exact bytes that land on disk.
                 ProjectStore.save(context, project);
-                int uploaded = uploadChanged(context, settings, project, remote);
-                byte[] pushBytes = ProjectStore.projectJsonBytes(
-                        context, projectId);
+                int uploaded = 0;
+                byte[] pushBytes = null;
+                // Edits during the file upload must not publish a
+                // project.json referencing files never sent: reload
+                // and upload the new inventory, bounded.
+                for (int attempt = 0; attempt < 3; attempt++) {
+                    String savedHash = Native.sha256Hex(
+                            ProjectStore.projectJsonBytes(
+                                    context, projectId));
+                    uploaded += uploadChanged(context, settings,
+                            project, remote);
+                    pushBytes = ProjectStore.projectJsonBytes(
+                            context, projectId);
+                    if (Native.sha256Hex(pushBytes).equals(savedHash)) {
+                        break;
+                    }
+                    JSONObject fresh = ProjectStore.load(context,
+                            projectId);
+                    if (fresh == null || attempt == 2) {
+                        return new Result(false, conflict,
+                                "The project kept changing on this "
+                                        + "phone during sync, so "
+                                        + "project.json was not "
+                                        + "pushed. Sync again.");
+                    }
+                    project = fresh;
+                }
                 Uploader.putBytes(settings, projectJsonKey(projectName),
                         pushBytes, context.getCacheDir());
                 String hash = Native.sha256Hex(pushBytes);
@@ -714,7 +864,16 @@ final class SyncEngine {
             File[] dirs = ProjectStore.projectsDir(context).listFiles();
             if (dirs != null) {
                 for (File d : dirs) {
-                    if (d.isDirectory()) knownIds.add(d.getName());
+                    if (!d.isDirectory()
+                            || d.getName().startsWith(".")) continue;
+                    JSONObject known = ProjectStore.load(context,
+                            d.getName());
+                    // An orphan folder from a failed import must
+                    // not block retrying discovery forever.
+                    if (known != null && d.getName().equals(
+                            known.optString("id"))) {
+                        knownIds.add(d.getName());
+                    }
                 }
             }
             int imported = 0;
@@ -837,8 +996,20 @@ final class SyncEngine {
                         missing++;
                         continue;
                     }
-                    if (Uploader.downloadToFile(settings, remoteFile.key,
-                            ProjectStore.childFile(dir, name))) {
+                    File target = ProjectStore.childFile(dir, name);
+                    boolean downloaded = Uploader.downloadToFile(
+                            settings, remoteFile.key, target);
+                    String recorded = c.optString("sha256").trim();
+                    if (downloaded && !recorded.isEmpty()) {
+                        try {
+                            downloaded = recorded.equalsIgnoreCase(
+                                    ProjectStore.sha256File(target));
+                        } catch (Exception e) {
+                            downloaded = false;
+                        }
+                        if (!downloaded) target.delete();
+                    }
+                    if (downloaded) {
                         c.put("original_removed", false);
                         ProjectStore.writeSidecar(context, projectId, c);
                         restored++;
@@ -847,10 +1018,15 @@ final class SyncEngine {
                     }
                 }
             }
-            ActivityLog.append(context, project, "sync",
-                    "Re-downloaded " + restored
-                            + " deleted original(s) from your server", "");
-            ProjectStore.save(context, project);
+            if (restored > 0) {
+                ActivityLog.append(context, project, "sync",
+                        "Re-downloaded " + restored
+                                + " deleted original(s) from your "
+                                + "server", "");
+                // saveRaw: restoring files is not an edit and must
+                // not win a later sync conflict by updated_at.
+                ProjectStore.saveRaw(context, project);
+            }
             return new Result(true, false,
                     "Re-downloaded " + restored + " original(s)"
                             + (missing > 0 ? "; " + missing
@@ -867,21 +1043,30 @@ final class SyncEngine {
      */
     static void maybeAutoSync(Context context, String projectId,
                               Runnable onDone) {
+        // Called on every project-screen build (UI thread): the
+        // common auto-sync-off case must not decrypt the secret.
+        if (!ServerSettings.prefFlag(context, "auto_sync", false)) return;
         ServerSettings settings = ServerSettings.load(context);
         if (!settings.autoSync || !settings.isConfigured()) return;
         if (settings.wifiOnly && !UploadQueue.onWifi(context)) return;
         synchronized (AUTO_SYNCED) {
-            if (!AUTO_SYNCED.add(projectId)) return;
+            Long last = AUTO_SYNCED.get(projectId);
+            long now = System.currentTimeMillis();
+            // Success: once per session. Failure: retry on a later
+            // open, but not on the rebuild this attempt triggers
+            // (that looped forever while offline).
+            if (last != null && (last == Long.MAX_VALUE
+                    || now - last < 5 * 60 * 1000L)) {
+                return;
+            }
+            AUTO_SYNCED.put(projectId, now);
         }
         Context app = context.getApplicationContext();
         new Thread(() -> {
             Result result = syncProject(app, projectId);
-            if (!result.ok) {
-                // Let a later open retry instead of marking the
-                // project done for the whole session after one
-                // offline failure.
+            if (result.ok) {
                 synchronized (AUTO_SYNCED) {
-                    AUTO_SYNCED.remove(projectId);
+                    AUTO_SYNCED.put(projectId, Long.MAX_VALUE);
                 }
             }
             if (onDone != null) {

@@ -38,12 +38,12 @@ public class SearchActivity extends Activity {
         scroll.setBackgroundColor(Ui.BG);
         root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(48, 48, 48, 48);
+        Ui.pagePadding(this, root);
         scroll.addView(root);
         setContentView(scroll);
         AppLock.install(getApplication());
 
-        root.addView(Ui.text(this, "Search", 26, Ui.TEXT));
+        Ui.screenHeader(this, root, "Search", v -> finish());
         root.addView(Ui.text(this,
                 "Projects, clients, addresses, notes, tags, codes, "
                         + "transcripts, comments and invoices — on this "
@@ -60,7 +60,7 @@ public class SearchActivity extends Activity {
             }
             return false;
         });
-        root.addView(Ui.button(this, "🔍 Search", v -> runSearch()));
+        root.addView(Ui.primaryButton(this, "🔍 Search", v -> runSearch()));
         root.addView(Ui.button(this, "✕ Clear search", v -> {
             searchGeneration++;
             searched = false;
@@ -188,7 +188,8 @@ public class SearchActivity extends Activity {
             shown++;
         }
         results.addView(Ui.text(this,
-                shown + " match(es) for “" + query + "”",
+                shown + (shown == 1 ? " match" : " matches")
+                            + " for “" + query + "”",
                 15, Ui.ACCENT));
         addGroup("Projects", grouped.get("project"));
         addGroup("Captures", grouped.get("capture"));
@@ -199,7 +200,7 @@ public class SearchActivity extends Activity {
 
     private void addGroup(String heading, List<JSONObject> hits) {
         if (hits == null || hits.isEmpty()) return;
-        results.addView(Ui.text(this, heading, 19, Ui.TEXT));
+        results.addView(Ui.sectionTitle(this, heading));
         for (JSONObject hit : hits) {
             String label = hit.optString("title")
                     + "\n" + hit.optString("project_name")

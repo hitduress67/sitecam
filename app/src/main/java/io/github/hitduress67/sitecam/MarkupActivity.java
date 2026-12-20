@@ -95,14 +95,15 @@ public class MarkupActivity extends Activity {
         capture = project == null || captureId == null ? null
                 : ProjectStore.findCapture(project, captureId);
         if (capture == null) {
-            toast("Capture not found.");
+            toast("That capture is no longer on this phone.");
             finish();
             return;
         }
         File baseFile = ProjectStore.markupBaseFile(this, projectId, capture);
         base = PhotoFiles.decodeDownsampled(baseFile, 2560);
         if (base == null) {
-            toast("Could not decode photo for markup.");
+            toast("Could not open this photo for markup. Go back and "
+                    + "try another capture.");
             finish();
             return;
         }
@@ -115,7 +116,7 @@ public class MarkupActivity extends Activity {
         tools.setOrientation(LinearLayout.HORIZONTAL);
         tools.addView(toolButton("Pen", Tool.PEN));
         tools.addView(toolButton("Arrow", Tool.ARROW));
-        tools.addView(toolButton("Rect", Tool.RECT));
+        tools.addView(toolButton("Box", Tool.RECT));
         tools.addView(toolButton("Circle", Tool.CIRCLE));
         tools.addView(toolButton("Text", Tool.TEXT));
         tools.addView(toolButton("Measure", Tool.MEASURE));
@@ -155,7 +156,9 @@ public class MarkupActivity extends Activity {
 
         status = new TextView(this);
         status.setTextColor(MUTED);
-        status.setPadding(24, 8, 24, 8);
+        status.setPadding(Ui.dp(this, 16), Ui.dp(this, 8),
+                Ui.dp(this, 16), Ui.dp(this, 8));
+        status.setTextSize(14);
         root.addView(status);
 
         LinearLayout actions = new LinearLayout(this);
@@ -181,6 +184,10 @@ public class MarkupActivity extends Activity {
             if (shapes.isEmpty()) return;
             new AlertDialog.Builder(this)
                     .setTitle("Clear all markup?")
+                    .setMessage("Your drawing is removed from this "
+                            + "screen. Undo can bring it back; the "
+                            + "saved photo is not changed until you "
+                            + "tap Save markup.")
                     .setPositiveButton("Clear", (d, w) -> {
                         redoStack.clear();
                         redoStack.addAll(shapes);
@@ -283,12 +290,17 @@ public class MarkupActivity extends Activity {
     private Button smallButton(String label) {
         Button b = new Button(this);
         b.setText(label);
-        b.setTextSize(13);
+        b.setAllCaps(false);
+        b.setTextSize(14);
         b.setTextColor(TEXT);
         b.setBackgroundColor(CARD);
+        b.setMinHeight(Ui.dp(this, 48));
+        b.setMinimumHeight(Ui.dp(this, 48));
+        b.setContentDescription(label);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
-        lp.setMargins(3, 6, 3, 6);
+        lp.setMargins(Ui.dp(this, 2), Ui.dp(this, 4),
+                Ui.dp(this, 2), Ui.dp(this, 4));
         b.setLayoutParams(lp);
         return b;
     }
@@ -303,7 +315,13 @@ public class MarkupActivity extends Activity {
     private File draftFile() {
         File dir = new File(getFilesDir(), "drafts");
         dir.mkdirs();
-        return new File(dir, "markup-" + captureId + ".json");
+        // Hashed: captureId can come from imported metadata and
+        // must never become a path.
+        String key = Native.sha256Hex(
+                String.valueOf(captureId).getBytes(
+                        java.nio.charset.StandardCharsets.UTF_8))
+                .substring(0, 32);
+        return new File(dir, "markup-" + key + ".json");
     }
 
     private void saveDraft() {
@@ -537,7 +555,7 @@ public class MarkupActivity extends Activity {
         // what is rendered or recorded.
         List<Shape> snapshot = new ArrayList<>(shapes);
         String markupName = PhotoFiles.markupName(capture.optString("file_name"));
-        File out = new File(ProjectStore.projectDir(this, projectId), markupName);
+        File out = ProjectStore.childFile(ProjectStore.projectDir(this, projectId), markupName);
         new Thread(() -> {
             boolean ok = false;
             try {

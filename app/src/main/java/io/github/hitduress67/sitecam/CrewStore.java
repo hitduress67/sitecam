@@ -115,7 +115,7 @@ final class CrewStore {
                 clean.put("id", id);
                 String name = m.optString("name").trim();
                 clean.put("name", name.isEmpty() ? "Crew member"
-                        : name.substring(0, Math.min(name.length(), 80)));
+                        : truncate(name, 80));
                 clean.put("role", normaliseRole(m.optString("role")));
                 String colour = m.optString("colour", COLOURS[0]).trim();
                 clean.put("colour",
@@ -129,13 +129,23 @@ final class CrewStore {
         return out;
     }
 
+    /** Code-point-safe truncation (never splits a surrogate pair). */
+    static String truncate(String text, int maxCodePoints) {
+        if (text == null) return "";
+        if (text.codePointCount(0, text.length()) <= maxCodePoints) {
+            return text;
+        }
+        return text.substring(0,
+                text.offsetByCodePoints(0, maxCodePoints));
+    }
+
     static JSONObject newMember(String name, String role, String colour)
             throws Exception {
         JSONObject member = new JSONObject();
         member.put("id", UUID.randomUUID().toString());
         String cleanName = name == null ? "" : name.trim();
         member.put("name", cleanName.isEmpty() ? "Crew member"
-                : cleanName.substring(0, Math.min(cleanName.length(), 80)));
+                : truncate(cleanName, 80));
         member.put("role", normaliseRole(role));
         member.put("colour", colour != null
                 && colour.trim().matches("#[0-9A-Fa-f]{6}")
@@ -325,8 +335,26 @@ final class CrewStore {
                     }
                 }
                 if (byId.isEmpty()) return;
+                // Cap the union at MAX_MEMBERS, keeping the current
+                // user, local members and admins first so the next
+                // load's sanitise cannot drop them.
+                java.util.List<JSONObject> ordered =
+                        new ArrayList<>(byId.values());
+                java.util.Set<String> localIds =
+                        new java.util.HashSet<>();
+                for (int i = 0; i < local.length(); i++) {
+                    JSONObject m = local.optJSONObject(i);
+                    if (m != null) localIds.add(m.optString("id"));
+                }
+                ordered.sort((a, b) -> Integer.compare(
+                        mergePriority(b, currentId, localIds),
+                        mergePriority(a, currentId, localIds)));
                 JSONArray merged = new JSONArray();
-                for (JSONObject m : byId.values()) merged.put(m);
+                for (JSONObject m : ordered) {
+                    if (merged.length() >= MAX_MEMBERS) break;
+                    merged.put(m);
+                }
+                byId.keySet().retainAll(collectIds(merged));
                 JSONArray deleted = new JSONArray();
                 for (String id : tombstones) deleted.put(id);
                 root.put("members", merged);
@@ -354,6 +382,27 @@ final class CrewStore {
         }
     }
 
+    private static int mergePriority(JSONObject member,
+                                     String currentId,
+                                     java.util.Set<String> localIds) {
+        int priority = 0;
+        if (member.optString("id").equals(currentId)) priority += 4;
+        if (localIds.contains(member.optString("id"))) priority += 2;
+        if (ROLE_ADMIN.equals(normaliseRole(member.optString("role")))) {
+            priority += 1;
+        }
+        return priority;
+    }
+
+    private static java.util.Set<String> collectIds(JSONArray members) {
+        java.util.Set<String> ids = new java.util.HashSet<>();
+        for (int i = 0; i < members.length(); i++) {
+            JSONObject m = members.optJSONObject(i);
+            if (m != null) ids.add(m.optString("id"));
+        }
+        return ids;
+    }
+
     /** Record a deleted profile id so snapshots cannot revive it. */
     static void tombstone(Context context, String memberId) {
         if (memberId == null || memberId.isEmpty()) return;
@@ -365,7 +414,10 @@ final class CrewStore {
             for (int i = 0; i < deleted.length(); i++) {
                 if (memberId.equals(deleted.optString(i))) present = true;
             }
-            if (!present) deleted.put(memberId);
+            if (!present) {
+                while (deleted.length() >= 1000) deleted.remove(0);
+                deleted.put(memberId);
+            }
             root.put("deleted_ids", deleted);
             save(context, root);
         } catch (Exception ignored) {

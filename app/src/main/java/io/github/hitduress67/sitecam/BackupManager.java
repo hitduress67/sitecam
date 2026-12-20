@@ -249,10 +249,12 @@ final class BackupManager {
             throws Exception {
         JSONArray names = new JSONArray();
         java.util.Enumeration<? extends ZipEntry> entries = zip.entries();
+        int totalEntries = 0;
         while (entries.hasMoreElements()) {
             ZipEntry entry = entries.nextElement();
+            totalEntries++;
             if (!entry.isDirectory()) names.put(entry.getName());
-            if (names.length() > MAX_ZIP_ENTRIES) {
+            if (totalEntries > MAX_ZIP_ENTRIES) {
                 throw new Exception("That zip has too many entries "
                         + "to be a SiteCam export.");
             }
@@ -287,6 +289,23 @@ final class BackupManager {
         }
     }
 
+    private static byte[] readRequiredEntry(ZipFile zip, String name)
+            throws Exception {
+        byte[] bytes = readEntry(zip, name);
+        if (bytes == null) {
+            throw new Exception("That zip is missing " + name
+                    + " — not importing it.");
+        }
+        return bytes;
+    }
+
+    private static long extractBudget(Context context) {
+        long usable = context.getFilesDir().getUsableSpace();
+        long reserve = 32L * 1024 * 1024;
+        return Math.min(MAX_EXTRACT_BYTES,
+                Math.max(0L, usable - reserve));
+    }
+
     /** Extract one entry under dir, refusing anything escaping it. */
     private static long extractEntry(ZipFile zip, ZipEntry entry, File dir,
                                      String relativeName, long budget)
@@ -309,9 +328,10 @@ final class BackupManager {
                 if (written > budget) {
                     out.close();
                     target.delete();
-                    throw new Exception("That zip expands to more than "
-                            + Native.formatBytes(MAX_EXTRACT_BYTES)
-                            + " — refusing to extract it.");
+                    throw new Exception("That zip expands beyond "
+                            + "the extraction limit or the free "
+                            + "space on this phone — refusing to "
+                            + "extract it.");
                 }
                 out.write(chunk, 0, n);
             }
@@ -325,7 +345,7 @@ final class BackupManager {
         try (ZipFile zip = new ZipFile(staged)) {
             validate(context, zip, "project");
             JSONObject manifest = new JSONObject(new String(
-                    readEntry(zip, "sitecam-manifest.json"),
+                    readRequiredEntry(zip, "sitecam-manifest.json"),
                     StandardCharsets.UTF_8));
             if (!"sitecam-project".equals(manifest.optString("format"))
                     || manifest.optInt("version", 0) < 1
@@ -334,7 +354,7 @@ final class BackupManager {
                         + "SiteCam project export this version can read.");
             }
             JSONObject project = new JSONObject(new String(
-                    readEntry(zip, "project.json"), StandardCharsets.UTF_8));
+                    readRequiredEntry(zip, "project.json"), StandardCharsets.UTF_8));
             String originalId = project.optString("id");
             if (originalId.isEmpty()
                     || project.optString("name").isEmpty()) {
@@ -352,8 +372,9 @@ final class BackupManager {
             // no loadable project.json: never overwrite either.
             File existingDir = ProjectStore.projectDir(context,
                     originalId);
-            boolean collision = ProjectStore.load(context, originalId)
-                    != null
+            boolean collision = !ProjectStore.safeProjectId(originalId)
+                            .equals(originalId)
+                    || ProjectStore.load(context, originalId) != null
                     || (existingDir.isDirectory()
                             && existingDir.list() != null
                             && existingDir.list().length > 0);
@@ -365,7 +386,7 @@ final class BackupManager {
             File staging = new File(ProjectStore.projectsDir(context),
                     ".import-" + System.nanoTime());
             try {
-                long budget = MAX_EXTRACT_BYTES;
+                long budget = extractBudget(context);
                 java.util.Enumeration<? extends ZipEntry> entries =
                         zip.entries();
                 while (entries.hasMoreElements()) {
@@ -411,7 +432,7 @@ final class BackupManager {
         try (ZipFile zip = new ZipFile(staged)) {
             validate(context, zip, "backup");
             JSONObject manifest = new JSONObject(new String(
-                    readEntry(zip, "sitecam-backup.json"),
+                    readRequiredEntry(zip, "sitecam-backup.json"),
                     StandardCharsets.UTF_8));
             if (!"sitecam-backup".equals(manifest.optString("format"))
                     || manifest.optInt("version", 0) < 1
@@ -430,8 +451,9 @@ final class BackupManager {
                     String oldId = parts[1];
                     File existing = ProjectStore.projectDir(context,
                             oldId);
-                    boolean collision = ProjectStore.load(context,
-                            oldId) != null
+                    boolean collision = !ProjectStore
+                                    .safeProjectId(oldId).equals(oldId)
+                            || ProjectStore.load(context, oldId) != null
                             || (existing.isDirectory()
                                     && existing.list() != null
                                     && existing.list().length > 0);
@@ -439,7 +461,7 @@ final class BackupManager {
                             ? UUID.randomUUID().toString() : oldId);
                 }
             }
-            long budget = MAX_EXTRACT_BYTES;
+            long budget = extractBudget(context);
             int projects = 0;
             java.util.Map<String, File> stagingDirs =
                     new java.util.HashMap<>();
@@ -449,12 +471,20 @@ final class BackupManager {
                         ".restore-" + newId + "-" + System.nanoTime()));
             }
             try {
+            java.util.List<ZipEntry> sideEntries = new ArrayList<>();
             java.util.Enumeration<? extends ZipEntry> entries = zip.entries();
             while (entries.hasMoreElements()) {
                 ZipEntry entry = entries.nextElement();
                 if (entry.isDirectory()) continue;
                 String name = entry.getName();
                 if ("sitecam-backup.json".equals(name)) continue;
+                if (!name.startsWith("projects/")) {
+                    // Crew/templates/branding apply only after every
+                    // project restored, so a failed restore does
+                    // not half-apply them.
+                    sideEntries.add(entry);
+                    continue;
+                }
                 if (name.startsWith("projects/")) {
                     String[] parts = name.split("/", 3);
                     if (parts.length < 3) continue;
@@ -463,7 +493,50 @@ final class BackupManager {
                     if ("project.json".equals(parts[2])) continue;
                     budget -= extractEntry(zip, entry,
                             stagingDirs.get(newId), parts[2], budget);
-                } else if ("crew.json".equals(name)
+                }
+            }
+            for (java.util.Map.Entry<String, String> mapping
+                    : idMap.entrySet()) {
+                File staging = stagingDirs.get(mapping.getValue());
+                File dir = ProjectStore.projectDir(context,
+                        mapping.getValue());
+                if (staging != null && staging.isDirectory()
+                        && !staging.renameTo(dir)) {
+                    throw new Exception("Could not finish restoring "
+                            + "a project (storage error).");
+                }
+                // project.json comes from the zip entry itself,
+                // written last via the normal atomic save below.
+                byte[] projectBytes = readEntry(zip,
+                        "projects/" + mapping.getKey()
+                                + "/project.json");
+                if (projectBytes == null) {
+                    throw new Exception("Backup is missing "
+                            + "project.json for a project — "
+                            + "restore stopped.");
+                }
+                JSONObject restoredProject = new JSONObject(new String(
+                        projectBytes, StandardCharsets.UTF_8));
+                restoredProject.put("id", mapping.getValue());
+                ProjectStore.saveRaw(context, restoredProject);
+            }
+            for (java.util.Map.Entry<String, String> mapping
+                    : idMap.entrySet()) {
+                JSONObject project = ProjectStore.load(
+                        context, mapping.getValue());
+                if (project == null) continue;
+                project.put("id", mapping.getValue());
+                CrewStore.mergeWithProject(context, project);
+                ActivityLog.append(context, project, "backup",
+                        "Restored from a SiteCam backup"
+                                + (mapping.getKey().equals(mapping.getValue())
+                                        ? "" : " (as a copy)"), "");
+                ProjectStore.saveRaw(context, project);
+                projects++;
+            }
+            for (ZipEntry entry : sideEntries) {
+                String name = entry.getName();
+                if ("crew.json".equals(name)
                         || "form_templates.json".equals(name)) {
                     // Only restore these when missing locally (or,
                     // for crew, when only the untouched default
@@ -504,41 +577,6 @@ final class BackupManager {
                         }
                     }
                 }
-            }
-            for (java.util.Map.Entry<String, String> mapping
-                    : idMap.entrySet()) {
-                File staging = stagingDirs.get(mapping.getValue());
-                File dir = ProjectStore.projectDir(context,
-                        mapping.getValue());
-                if (staging != null && staging.isDirectory()
-                        && !staging.renameTo(dir)) {
-                    throw new Exception("Could not finish restoring "
-                            + "a project (storage error).");
-                }
-                // project.json comes from the zip entry itself,
-                // written last via the normal atomic save below.
-                byte[] projectBytes = readEntry(zip,
-                        "projects/" + mapping.getKey()
-                                + "/project.json");
-                if (projectBytes == null) continue;
-                JSONObject restoredProject = new JSONObject(new String(
-                        projectBytes, StandardCharsets.UTF_8));
-                restoredProject.put("id", mapping.getValue());
-                ProjectStore.saveRaw(context, restoredProject);
-            }
-            for (java.util.Map.Entry<String, String> mapping
-                    : idMap.entrySet()) {
-                JSONObject project = ProjectStore.load(
-                        context, mapping.getValue());
-                if (project == null) continue;
-                project.put("id", mapping.getValue());
-                CrewStore.mergeWithProject(context, project);
-                ActivityLog.append(context, project, "backup",
-                        "Restored from a SiteCam backup"
-                                + (mapping.getKey().equals(mapping.getValue())
-                                        ? "" : " (as a copy)"), "");
-                ProjectStore.saveRaw(context, project);
-                projects++;
             }
             } catch (Exception e) {
                 for (File staging : stagingDirs.values()) {
@@ -695,7 +733,12 @@ final class BackupManager {
             info.bytes = ProjectStore.projectBytes(context, d.getName());
             JSONArray captures = project.optJSONArray("captures");
             info.captures = captures == null ? 0 : captures.length();
+            // One queue pass per project; isDoneCurrent per capture
+            // re-parsed the whole queue per file.
+            java.util.Set<String> verifiedDone =
+                    UploadQueue.verifiedDoneFiles(context, d.getName(), d);
             if (captures != null) {
+                java.util.Set<String> counted = new java.util.HashSet<>();
                 for (int i = 0; i < captures.length(); i++) {
                     JSONObject c = captures.optJSONObject(i);
                     if (c == null || c.optBoolean("original_removed")) {
@@ -703,11 +746,10 @@ final class BackupManager {
                     }
                     File original = ProjectStore.childFile(d,
                             c.optString("file_name"));
+                    if (!counted.add(original.getName())) continue;
                     if (original.isFile()
-                            && UploadQueue.isDoneCurrent(context,
-                                    d.getName(),
-                                    c.optString("file_name"),
-                                    original)
+                            && verifiedDone.contains(
+                                    c.optString("file_name"))
                             && hashMatches(c, original)) {
                         info.deletableOriginals++;
                         info.deletableBytes += original.length();
@@ -734,6 +776,8 @@ final class BackupManager {
         JSONArray captures = project.optJSONArray("captures");
         int deleted = 0;
         long freed = 0;
+        java.util.Set<String> verifiedDone =
+                UploadQueue.verifiedDoneFiles(context, projectId, dir);
         if (captures != null) {
             for (int i = 0; i < captures.length(); i++) {
                 JSONObject c = captures.optJSONObject(i);
@@ -741,17 +785,18 @@ final class BackupManager {
                 String name = c.optString("file_name");
                 File original = ProjectStore.childFile(dir, name);
                 if (!original.isFile()
-                        || !UploadQueue.isDoneCurrent(context, projectId,
-                                name, original)
+                        || !verifiedDone.contains(name)
                         || !hashMatches(c, original)) {
                     continue;
                 }
                 boolean hasCopy = false;
+                String originalBase = original.getName();
                 for (String key : new String[]{"markup_file", "scan_file",
                         "stamped_file", "thumbnail_file"}) {
                     String copy = c.optString(key);
                     if (!copy.trim().isEmpty()
-                            && !copy.equals(name)
+                            && !ProjectStore.childFile(dir, copy)
+                                    .getName().equals(originalBase)
                             && ProjectStore.childFile(dir, copy)
                                     .isFile()) {
                         hasCopy = true;
@@ -760,7 +805,7 @@ final class BackupManager {
                 }
                 if (!hasCopy) {
                     String thumbName = thumbName(name);
-                    File thumb = new File(dir, thumbName);
+                    File thumb = ProjectStore.childFile(dir, thumbName);
                     boolean isVideo = "video".equals(c.optString("kind"))
                             || name.toLowerCase(java.util.Locale.US)
                                     .endsWith(".mp4");
@@ -783,6 +828,17 @@ final class BackupManager {
                 long length = original.length();
                 if (original.delete()) {
                     c.put("original_removed", true);
+                    // Duplicate captures sharing this file are now
+                    // equally without a local original.
+                    for (int j = 0; j < captures.length(); j++) {
+                        JSONObject other = captures.optJSONObject(j);
+                        if (other != null && originalBase.equals(
+                                ProjectStore.childFile(dir,
+                                        other.optString("file_name"))
+                                        .getName())) {
+                            other.put("original_removed", true);
+                        }
+                    }
                     try {
                         ProjectStore.writeSidecar(context, projectId, c);
                     } catch (Exception ignored) {
@@ -816,7 +872,7 @@ final class BackupManager {
      */
     private static boolean hashMatches(JSONObject capture, File file) {
         String recorded = capture.optString("sha256").trim();
-        if (recorded.isEmpty()) return true;
+        if (recorded.isEmpty()) return false;
         try {
             return recorded.equalsIgnoreCase(sha256File(file));
         } catch (Exception e) {

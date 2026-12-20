@@ -33,8 +33,10 @@ final class ActivityLog {
             event.put("actor_id", CrewStore.currentId(context));
             event.put("actor_name", CrewStore.currentName(context));
             String cleanDetail = detail == null ? "" : detail.trim();
-            if (cleanDetail.length() > 500) {
-                cleanDetail = cleanDetail.substring(0, 500) + "…";
+            if (cleanDetail.codePointCount(0, cleanDetail.length())
+                    > 500) {
+                cleanDetail = CrewStore.truncate(cleanDetail, 500)
+                        + "…";
             }
             event.put("detail", cleanDetail);
             event.put("capture_id", captureId == null ? "" : captureId);

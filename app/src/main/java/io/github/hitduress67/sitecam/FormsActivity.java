@@ -46,7 +46,8 @@ public class FormsActivity extends Activity {
     private String pendingFormId;
     private String pendingItemId;
     private String pendingPhotoName;
-    /** Unsaved text/yes-no edits, keyed by item id. */
+    /** Unsaved edits, keyed by form id + item id: two forms from
+     *  one template share item ids and must not share drafts. */
     private final java.util.Map<String, String> drafts =
             new java.util.HashMap<>();
     private boolean suppressCheckListener;
@@ -60,7 +61,7 @@ public class FormsActivity extends Activity {
         scroll.setBackgroundColor(Ui.BG);
         root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(48, 48, 48, 48);
+        Ui.pagePadding(this, root);
         scroll.addView(root);
         setContentView(scroll);
         if (savedInstanceState != null) {
@@ -153,7 +154,7 @@ public class FormsActivity extends Activity {
         openFormId = null;
         JSONObject project = loadProject();
         root.removeAllViews();
-        root.addView(Ui.text(this, "Forms & checklists", 26, Ui.TEXT));
+        Ui.screenHeader(this, root, "Forms & checklists", v -> finish());
         if (project == null) {
             root.addView(Ui.text(this, "Project not found.", 15, Ui.MUTED));
             return;
@@ -166,10 +167,13 @@ public class FormsActivity extends Activity {
         }
         JSONArray forms = project.optJSONArray("forms");
         if (forms == null || forms.length() == 0) {
-            root.addView(Ui.text(this,
-                    "No forms yet. Start one from a template — first fix, "
-                            + "second fix, snagging, or your own.",
-                    15, Ui.MUTED));
+            root.addView(Ui.emptyState(this, "☑", "No forms yet",
+                    "Start one from a ready-made template — first "
+                            + "fix, second fix, snagging — or make "
+                            + "your own below.",
+                    CrewStore.canWrite(this)
+                            ? "+ New form from template" : null,
+                    v -> pickTemplate()));
         } else {
             for (int i = 0; i < forms.length(); i++) {
                 JSONObject form = forms.optJSONObject(i);
@@ -184,8 +188,11 @@ public class FormsActivity extends Activity {
             }
         }
         if (CrewStore.canWrite(this)) {
-            root.addView(Ui.button(this, "+ New form from template",
-                    v -> pickTemplate()));
+            if (forms != null && forms.length() > 0) {
+                root.addView(Ui.primaryButton(this,
+                        "+ New form from template",
+                        v -> pickTemplate()));
+            }
             root.addView(Ui.button(this, "+ New custom template",
                     v -> customTemplateDialog()));
         }
@@ -201,7 +208,7 @@ public class FormsActivity extends Activity {
     private void pickTemplate() {
         List<JSONObject> templates = FormTemplates.all(this);
         if (templates.isEmpty()) {
-            toast("No templates available.");
+            toast("No templates yet — make a custom one below.");
             return;
         }
         String[] labels = new String[templates.size()];
@@ -212,7 +219,7 @@ public class FormsActivity extends Activity {
             labels[i] = t.optString("name") + " (" + count + " items)";
         }
         new AlertDialog.Builder(this)
-                .setTitle("Form template")
+                .setTitle("Choose a template")
                 .setItems(labels, (d, which) -> createForm(templates.get(which)))
                 .setNegativeButton("Cancel", null)
                 .show();
@@ -419,7 +426,7 @@ public class FormsActivity extends Activity {
                     view -> saveFormAsTemplate(formId)));
         }
         if (CrewStore.isAdmin(this)) {
-            root.addView(Ui.button(this, "Delete form",
+            root.addView(Ui.destructiveButton(this, "Delete form",
                     view -> confirmDeleteForm(formId)));
         }
         root.addView(Ui.button(this, "← All forms", view -> showList()));
@@ -468,8 +475,8 @@ public class FormsActivity extends Activity {
                 String[] options = {"", "Yes", "No"};
                 spinner.setAdapter(new ArrayAdapter<>(this,
                         android.R.layout.simple_spinner_dropdown_item, options));
-                String value = drafts.containsKey(itemId)
-                        ? drafts.get(itemId) : item.optString("value");
+                String value = drafts.containsKey(formId + "\u0001" + itemId)
+                        ? drafts.get(formId + "\u0001" + itemId) : item.optString("value");
                 spinner.setSelection("Yes".equalsIgnoreCase(value) ? 1
                         : "No".equalsIgnoreCase(value) ? 2 : 0);
                 spinner.setEnabled(CrewStore.canWrite(this));
@@ -480,7 +487,7 @@ public class FormsActivity extends Activity {
                             public void onItemSelected(
                                     android.widget.AdapterView<?> parent,
                                     View view, int position, long id) {
-                                drafts.put(itemId, options[position]);
+                                drafts.put(formId + "\u0001" + itemId, options[position]);
                             }
 
                             @Override
@@ -493,7 +500,7 @@ public class FormsActivity extends Activity {
                     root.addView(Ui.button(this, "Save answer", view -> {
                         String chosen = options[
                                 spinner.getSelectedItemPosition()];
-                        drafts.remove(itemId);
+                        drafts.remove(formId + "\u0001" + itemId);
                         mutateItem(formId, itemId,
                                 fresh -> fresh.put("value", chosen));
                         showForm(formId);
@@ -501,8 +508,8 @@ public class FormsActivity extends Activity {
                 }
             } else {
                 EditText input = new EditText(this);
-                input.setText(drafts.containsKey(itemId)
-                        ? drafts.get(itemId)
+                input.setText(drafts.containsKey(formId + "\u0001" + itemId)
+                        ? drafts.get(formId + "\u0001" + itemId)
                         : item.optString("value"));
                 input.setEnabled(CrewStore.canWrite(this));
                 input.addTextChangedListener(
@@ -515,7 +522,7 @@ public class FormsActivity extends Activity {
                             @Override
                             public void onTextChanged(CharSequence s,
                                     int start, int before, int count) {
-                                drafts.put(itemId, s.toString());
+                                drafts.put(formId + "\u0001" + itemId, s.toString());
                             }
 
                             @Override
@@ -535,7 +542,7 @@ public class FormsActivity extends Activity {
                 if (CrewStore.canWrite(this)) root.addView(
                         Ui.button(this, "Save value", view -> {
                     String value = input.getText().toString().trim();
-                    drafts.remove(itemId);
+                    drafts.remove(formId + "\u0001" + itemId);
                     mutateItem(formId, itemId,
                             fresh -> fresh.put("value", value));
                     JSONObject freshForm = findForm(loadProject(), formId);
@@ -752,8 +759,7 @@ public class FormsActivity extends Activity {
         pendingFormId = null;
         pendingItemId = null;
         pendingPhotoName = null;
-        File photo = new File(ProjectStore.projectDir(this, projectId),
-                photoName);
+        File photo = ProjectStore.childFile(ProjectStore.projectDir(this, projectId), photoName);
         android.graphics.BitmapFactory.Options bounds =
                 new android.graphics.BitmapFactory.Options();
         bounds.inJustDecodeBounds = true;
@@ -785,8 +791,7 @@ public class FormsActivity extends Activity {
                         loc == null ? 0 : loc.getLongitude(), loc != null);
                 String stampedName = PhotoFiles.stampedName(photoName);
                 boolean stampedOk = PhotoFiles.burnStamp(photo,
-                        new File(ProjectStore.projectDir(this, projectId),
-                                stampedName), stamp);
+                        ProjectStore.childFile(ProjectStore.projectDir(this, projectId), stampedName), stamp);
                 JSONObject capture = new JSONObject();
                 String captureId = UUID.randomUUID().toString();
                 capture.put("id", captureId);
@@ -811,6 +816,8 @@ public class FormsActivity extends Activity {
                 capture.put("original_removed", false);
                 CrewStore.stampAuthor(this, capture);
                 capture.put("sha256", ProjectStore.sha256File(photo));
+                JSONObject analysis = ImageAnalysis.analyseFile(photo);
+                ImageAnalysis.putAnalysis(capture, analysis);
                 JSONArray captures = project.optJSONArray("captures");
                 if (captures == null) {
                     captures = new JSONArray();
@@ -850,7 +857,11 @@ public class FormsActivity extends Activity {
                 }
                 runOnUiThread(() -> {
                     if (isFinishing() || isDestroyed()) return;
-                    toast("Photo attached · " + stamp);
+                    toast("Photo attached · " + stamp
+                            + (analysis != null
+                                    && analysis.optBoolean("blurry")
+                                    ? " · ⚠ may be blurry / low detail"
+                                    : ""));
                     showForm(formId);
                 });
             } catch (Exception e) {

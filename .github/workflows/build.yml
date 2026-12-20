@@ -5,17 +5,57 @@ on:
     branches: [main]
   pull_request:
 
+# Least privilege: nothing here writes to the repo. Signing uses
+# Actions secrets only; the artifact upload needs no write scope.
+permissions:
+  contents: read
+
+# A newer push to the same PR supersedes the old run; pushes to
+# main always run to completion (they may be the release build).
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
+  # Fast static verification (seconds, no SDK): manifest/permissions,
+  # FEATURES.md, version consistency, no-secrets. Runs alongside
+  # the build; require it in branch protection so a red verify
+  # blocks merge even though the APK job runs in parallel.
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Static verification scripts
+        run: bash scripts/verify.sh
+
   core-tests:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - name: Cache cargo registry and build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            core/target
+          key: cargo-host-${{ hashFiles('core/Cargo.lock') }}
+          restore-keys: cargo-host-
+      - name: Format check
+        run: cargo fmt --manifest-path core/Cargo.toml -- --check
+      - name: Clippy (warnings are errors)
+        run: cargo clippy --manifest-path core/Cargo.toml --all-targets -- -D warnings
       - name: Core unit tests
         run: cargo test --manifest-path core/Cargo.toml
 
   apk:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
@@ -25,6 +65,15 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android
+      - name: Cache cargo registry and Android build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            core/target
+          key: cargo-android-${{ hashFiles('core/Cargo.lock') }}
+          restore-keys: cargo-android-
       - name: Build APK (permanent release signing when secrets present)
         env:
           SITECAM_KEYSTORE_B64: ${{ secrets.SITECAM_KEYSTORE_B64 }}
@@ -42,6 +91,11 @@ jobs:
           fi
           set -o pipefail
           ./build.sh 2>&1 | tee build.log || { grep -iE 'error|failed|exception|cannot|undefined|no such' build.log | tail -n 9 | while IFS= read -r line; do echo "::error::$line"; done; exit 1; }
+      - name: Verify APK badging, permissions and contents
+        run: |
+          for apk in dist/*.apk; do
+            python3 scripts/check_apk.py "$apk"
+          done
       - uses: actions/upload-artifact@v4
         with:
           name: sitecam-apk

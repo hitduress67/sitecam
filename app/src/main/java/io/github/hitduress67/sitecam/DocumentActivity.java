@@ -80,7 +80,7 @@ public class DocumentActivity extends Activity {
             finish();
             return;
         }
-        File file = new File(ProjectStore.projectDir(this, projectId), fileName);
+        File file = ProjectStore.childFile(ProjectStore.projectDir(this, projectId), fileName);
         bitmap = PhotoFiles.decodeDownsampled(file, 2560);
         if (bitmap == null) {
             Toast.makeText(this, "Could not decode document photo.",
@@ -92,7 +92,7 @@ public class DocumentActivity extends Activity {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(BG);
-        root.setPadding(24, 16, 24, 16);
+        Ui.pagePadding(this, root);
 
         TextView title = new TextView(this);
         title.setText("Scan document");
@@ -100,8 +100,8 @@ public class DocumentActivity extends Activity {
         title.setTextSize(20);
         root.addView(title);
         TextView hint = new TextView(this);
-        hint.setText("Drag the corners to the page edges. The crop is "
-                + "rectangular (no perspective correction).");
+        hint.setText("Drag the corners to the edges of the page, "
+                + "then tap Save document at the bottom.");
         hint.setTextColor(MUTED);
         root.addView(hint);
 
@@ -120,7 +120,8 @@ public class DocumentActivity extends Activity {
         root.addView(row);
 
         enhanceBox = new CheckBox(this);
-        enhanceBox.setText("Enhance (grayscale + contrast)");
+        enhanceBox.setText("Make text clearer (black & white)");
+        enhanceBox.setMinHeight(Ui.dp(this, 48));
         enhanceBox.setTextColor(TEXT);
         enhanceBox.setChecked(true);
         root.addView(enhanceBox);
@@ -129,8 +130,8 @@ public class DocumentActivity extends Activity {
         noteInput.setId(android.view.View.generateViewId());
         tagsInput = field("Tags, comma separated (e.g. document, invoice)");
         tagsInput.setId(android.view.View.generateViewId());
-        documentTextInput = field("Document text — type/paste it here "
-                + "(no on-device OCR is bundled; SiteCam does not fake it)");
+        documentTextInput = field("Document text (optional) — type "
+                + "or paste the words so search can find them");
         documentTextInput.setId(android.view.View.generateViewId());
         documentTextInput.setInputType(
                 android.text.InputType.TYPE_CLASS_TEXT
@@ -153,7 +154,10 @@ public class DocumentActivity extends Activity {
             finish();
         });
         saveButton = button("Save document");
-        saveButton.setTextColor(ACCENT);
+        saveButton.setTextColor(android.graphics.Color.WHITE);
+        saveButton.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        saveButton.setBackground(Ui.ripple(this, Ui.ACCENT, 12,
+                android.graphics.Color.TRANSPARENT, 0));
         saveButton.setOnClickListener(v -> saveDocument());
         actions.addView(cancelButton);
         actions.addView(saveButton);
@@ -207,11 +211,17 @@ public class DocumentActivity extends Activity {
     private Button button(String label) {
         Button b = new Button(this);
         b.setText(label);
+        b.setAllCaps(false);
+        b.setTextSize(15);
         b.setTextColor(TEXT);
         b.setBackgroundColor(CARD);
+        b.setMinHeight(Ui.dp(this, 52));
+        b.setMinimumHeight(Ui.dp(this, 52));
+        b.setContentDescription(label);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
-        lp.setMargins(4, 8, 4, 8);
+        lp.setMargins(Ui.dp(this, 4), Ui.dp(this, 6),
+                Ui.dp(this, 4), Ui.dp(this, 6));
         b.setLayoutParams(lp);
         return b;
     }
@@ -219,8 +229,20 @@ public class DocumentActivity extends Activity {
     private EditText field(String hint) {
         EditText input = new EditText(this);
         input.setHint(hint);
+        input.setTextSize(16);
         input.setTextColor(TEXT);
         input.setHintTextColor(MUTED);
+        input.setMinHeight(Ui.dp(this, 52));
+        input.setContentDescription(hint);
+        input.setBackground(Ui.rounded(this, Ui.CARD, 12,
+                Ui.DIVIDER, 1));
+        input.setPadding(Ui.dp(this, 14), Ui.dp(this, 10),
+                Ui.dp(this, 14), Ui.dp(this, 10));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        lp.setMargins(0, Ui.dp(this, 4), 0, Ui.dp(this, 4));
+        input.setLayoutParams(lp);
         return input;
     }
 
@@ -244,7 +266,7 @@ public class DocumentActivity extends Activity {
 
     private void discardOriginal() {
         if (saved) return;
-        File file = new File(ProjectStore.projectDir(this, projectId), fileName);
+        File file = ProjectStore.childFile(ProjectStore.projectDir(this, projectId), fileName);
         if (file.exists()) file.delete();
     }
 
@@ -296,7 +318,8 @@ public class DocumentActivity extends Activity {
         int w = Math.min(bitmap.getWidth() - x, Math.round(crop.width()));
         int h = Math.min(bitmap.getHeight() - y, Math.round(crop.height()));
         if (w < 16 || h < 16) {
-            Toast.makeText(this, "Crop area is too small.", Toast.LENGTH_LONG).show();
+            Toast.makeText(this, "Crop area is too small — drag the "
+                    + "corners further apart.", Toast.LENGTH_LONG).show();
             return;
         }
         saving = true;
@@ -315,7 +338,7 @@ public class DocumentActivity extends Activity {
                 String scanName = PhotoFiles.scanName(fileName);
                 File dir = ProjectStore.projectDir(this, projectId);
                 boolean ok = output != null && PhotoFiles.writeJpeg(
-                        output, new File(dir, scanName), 92);
+                        output, ProjectStore.childFile(dir, scanName), 92);
                 if (output != null && output != cropped) output.recycle();
                 if (cropped != bitmap) cropped.recycle();
                 if (!ok) {
@@ -358,7 +381,13 @@ public class DocumentActivity extends Activity {
                 if (!hasDocumentTag) tagArray.put("document");
                 capture.put("tags", tagArray);
                 capture.put("sha256",
-                        ProjectStore.sha256File(new File(dir, fileName)));
+                        ProjectStore.sha256File(
+                                ProjectStore.childFile(dir, fileName)));
+                // On-device sharpness/hash of the scan copy, so a
+                // blurry document is flagged while retaking is easy.
+                JSONObject analysis = ImageAnalysis.analyseFile(
+                        ProjectStore.childFile(dir, scanName));
+                ImageAnalysis.putAnalysis(capture, analysis);
                 JSONArray captures = project.optJSONArray("captures");
                 if (captures == null) {
                     captures = new JSONArray();
@@ -380,7 +409,14 @@ public class DocumentActivity extends Activity {
                 runOnUiThread(() -> {
                     setResult(RESULT_OK);
                     Toast.makeText(this, "Document saved as " + scanName
-                            + " (original kept).", Toast.LENGTH_LONG).show();
+                            + " (original kept)."
+                            + (analysis != null
+                                    && analysis.optBoolean("blurry")
+                                    ? " ⚠ It may be blurry / low "
+                                            + "detail — check it is "
+                                            + "readable."
+                                    : ""),
+                            Toast.LENGTH_LONG).show();
                     finish();
                 });
             } catch (Throwable e) {

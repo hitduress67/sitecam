@@ -47,6 +47,16 @@ final class AppSettings {
         return Native.stampFormat(takenAt, lat, lon, hasGps, stampFormat(context));
     }
 
+    /**
+     * Stamp with a format the caller already read. The photo grid
+     * stamps every cell; re-reading the preference per cell was
+     * pointless work on the UI thread.
+     */
+    static String stampWithFormat(String format, long takenAt, double lat,
+                                  double lon, boolean hasGps) {
+        return Native.stampFormat(takenAt, lat, lon, hasGps, format);
+    }
+
     static boolean imperial(Context context) {
         return prefs(context).getBoolean("imperial", false);
     }

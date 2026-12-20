@@ -46,7 +46,7 @@ public class TimelineActivity extends Activity {
         scroll.setBackgroundColor(Ui.BG);
         root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(48, 48, 48, 48);
+        Ui.pagePadding(this, root);
         scroll.addView(root);
         setContentView(scroll);
         AppLock.install(getApplication());
@@ -62,7 +62,7 @@ public class TimelineActivity extends Activity {
 
     private void show() {
         root.removeAllViews();
-        root.addView(Ui.text(this, "Timeline", 26, Ui.TEXT));
+        Ui.screenHeader(this, root, "Timeline", v -> finish());
         if (onlyProjectId != null && !onlyProjectId.isEmpty()
                 && ProjectStore.load(this, onlyProjectId) == null) {
             root.addView(Ui.text(this,
@@ -104,7 +104,7 @@ public class TimelineActivity extends Activity {
 
     private void render(List<Entry> entries, int total) {
         root.removeAllViews();
-        root.addView(Ui.text(this, "Timeline", 26, Ui.TEXT));
+        Ui.screenHeader(this, root, "Timeline", v -> finish());
         root.addView(Ui.text(this,
                 onlyProjectId == null
                         ? "Captures and activity across all projects."
@@ -117,10 +117,10 @@ public class TimelineActivity extends Activity {
                     14, Ui.ACCENT));
         }
         if (entries.isEmpty()) {
-            root.addView(Ui.text(this,
-                    "Nothing yet. Captures, comments, forms, invoices, "
-                            + "uploads and syncs will land here by day.",
-                    15, Ui.MUTED));
+            root.addView(Ui.emptyState(this, "🕘", "Nothing yet",
+                    "Take a photo in a project and it will show up "
+                            + "here, newest first, with comments, "
+                            + "forms and uploads.", null, null));
         }
         String currentDay = null;
         SimpleDateFormat dayFormat =
@@ -171,10 +171,14 @@ public class TimelineActivity extends Activity {
                 continue;
             }
             JSONArray captures = project.optJSONArray("captures");
+            // Id set built with the entries: findCapture per
+            // activity event below is O(activity x captures).
+            java.util.Set<String> captureIds = new java.util.HashSet<>();
             if (captures != null) {
                 for (int i = 0; i < captures.length(); i++) {
                     JSONObject capture = captures.optJSONObject(i);
                     if (capture == null) continue;
+                    captureIds.add(capture.optString("id"));
                     Entry entry = new Entry();
                     entry.at = capture.optLong("taken_at");
                     entry.projectId = project.optString("id");
@@ -210,8 +214,7 @@ public class TimelineActivity extends Activity {
                     // the project, not a dead viewer.
                     String eventCaptureId = event.optString("capture_id");
                     entry.captureId = !eventCaptureId.isEmpty()
-                            && ProjectStore.findCapture(project,
-                                    eventCaptureId) != null
+                            && captureIds.contains(eventCaptureId)
                             ? eventCaptureId : "";
                     String actor = event.optString("actor_name");
                     entry.label = "• " + event.optString("detail")

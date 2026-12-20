@@ -128,4 +128,50 @@ public final class Native {
     public static native String syncDecisionState(String localHash, String remoteHash,
             String lastLocalHash, String lastRemoteHash,
             long localUpdatedAt, long remoteUpdatedAt);
+
+    // ----- integrations & on-device analysis -----
+
+    /** Captures of one project as CSV ("" on bad project JSON). */
+    public static native String capturesCsv(String projectJson);
+
+    /** One row per project as CSV. */
+    public static native String projectsCsv(String projectsJson, long nowSeconds);
+
+    /** Versioned JSON export envelope for one project ("" on error). */
+    public static native String exportJson(String projectJson, long exportedAtSeconds);
+
+    /** All-day .ics deadline event, or "" when no valid due date. */
+    public static native String deadlineIcs(String projectJson, long dtstampSeconds);
+
+    /** "" when the webhook URL is usable, else the problem. */
+    public static native String webhookUrlError(String url);
+
+    /**
+     * Fully built webhook POST as JSON: {ok,url,method,headers,body}
+     * or {ok:false,error}. The secret only signs the body
+     * (HMAC-SHA256 header); it is never sent.
+     */
+    public static native String webhookRequestJson(String url, String event,
+            String projectId, String projectName, String detail,
+            String fileName, long occurredAtSeconds, String secret);
+
+    /**
+     * Analyse downscaled grayscale pixels (row-major luminance
+     * bytes): {sharpness,blurry,exposure,phash,ahash,...} JSON or
+     * {"error":...}. Computed on-device in the core.
+     */
+    public static native String analyseImageJson(byte[] pixels,
+            long width, long height);
+
+    /** Near-duplicate groups (dHash) across projects JSON. */
+    public static native String nearDuplicatesJson(String projectsJson,
+            long maxDistance);
+
+    /** [{tag,reason}] auto-tag suggestions for one capture. */
+    public static native String suggestTagsJson(String projectJson,
+            String captureId);
+
+    /** Generated project summary JSON, including shareable text. */
+    public static native String projectSummaryJson(String projectJson,
+            long nowSeconds);
 }

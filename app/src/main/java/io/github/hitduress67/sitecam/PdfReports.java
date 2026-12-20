@@ -306,10 +306,31 @@ final class PdfReports {
         // Rust order (chronological), matching the HTML report —
         // not raw project order.
         java.util.Set<String> seenIds = new HashSet<>();
+        // Index once: findCapture per id (and per form photo, pair
+        // and sequence entry below) is O(captures^2) on a large
+        // report. Comments grouped once for the same reason — the
+        // capture loop used to rescan every comment per capture.
+        java.util.Map<String, JSONObject> byId =
+                ProjectStore.captureIndex(project);
+        java.util.Map<String, List<JSONObject>> commentsByCapture =
+                new java.util.HashMap<>();
+        JSONArray allComments = project.optJSONArray("comments");
+        if (allComments != null) {
+            for (int i = 0; i < allComments.length(); i++) {
+                JSONObject comment = allComments.optJSONObject(i);
+                if (comment != null) {
+                    commentsByCapture
+                            .computeIfAbsent(
+                                    comment.optString("capture_id"),
+                                    k -> new ArrayList<>())
+                            .add(comment);
+                }
+            }
+        }
         for (int i = 0; i < ids.length(); i++) {
             String id = ids.optString(i);
             if (!seenIds.add(id)) continue;
-            JSONObject c = ProjectStore.findCapture(project, id);
+            JSONObject c = byId.get(id);
             if (c != null) captures.add(c);
         }
 
@@ -366,7 +387,7 @@ final class PdfReports {
                             line.append(" — photo required, none attached");
                         }
                         pager.para(line.toString());
-                        JSONObject photo = ProjectStore.findCapture(project,
+                        JSONObject photo = byId.get(
                                 item.optString("photo_capture_id"));
                         if (photo != null) {
                             Bitmap bitmap = captureBitmap(
@@ -392,10 +413,10 @@ final class PdfReports {
                             || !included.contains(pair.optString("after_id"))) {
                         continue;
                     }
-                    JSONObject before = ProjectStore.findCapture(
-                            project, pair.optString("before_id"));
-                    JSONObject after = ProjectStore.findCapture(
-                            project, pair.optString("after_id"));
+                    JSONObject before = byId.get(
+                            pair.optString("before_id"));
+                    JSONObject after = byId.get(
+                            pair.optString("after_id"));
                     if (before == null || after == null) continue;
                     if (!headingDone) {
                         pager.heading("Before / after");
@@ -435,8 +456,7 @@ final class PdfReports {
                     pager.heading("Walkthrough: " + seq.optString("name"));
                     int n = 0;
                     for (int j = 0; j < seqIds.length(); j++) {
-                        JSONObject c = ProjectStore.findCapture(
-                                project, seqIds.optString(j));
+                        JSONObject c = byId.get(seqIds.optString(j));
                         if (c == null || !included.contains(c.optString("id"))) {
                             continue;
                         }
@@ -468,17 +488,14 @@ final class PdfReports {
             pager.text(stampOf(c), 11, false, branding.colourInt());
             if (!c.optString("note").isEmpty()) pager.para(c.optString("note"));
             if (options.optBoolean("include_comments", true)) {
-                JSONArray comments = project.optJSONArray("comments");
+                List<JSONObject> comments =
+                        commentsByCapture.get(c.optString("id"));
                 if (comments != null) {
-                    for (int i = 0; i < comments.length(); i++) {
-                        JSONObject comment = comments.optJSONObject(i);
-                        if (comment != null && c.optString("id").equals(
-                                comment.optString("capture_id"))) {
-                            pager.small(comment.optString("author_name")
-                                    + " · " + dateOf(comment
-                                            .optLong("created_at")));
-                            pager.para(comment.optString("body"));
-                        }
+                    for (JSONObject comment : comments) {
+                        pager.small(comment.optString("author_name")
+                                + " · " + dateOf(comment
+                                        .optLong("created_at")));
+                        pager.para(comment.optString("body"));
                     }
                 }
             }

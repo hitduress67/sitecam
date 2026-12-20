@@ -13,8 +13,37 @@ going forward (the initial 0.1.0 build used versionCode 1).
   long-lived release key (cert SHA-256
   `d29099ba…e4b034`, full fingerprint in README "Signing"); CI
   signs with the same key via Actions secrets. 1.1.0-and-earlier
-  users: export backup (More → Data), uninstall, install
+  users: export backup (More → Data, backup &
+  storage), uninstall, install
   re-signed 1.2.0, import — the last uninstall transition.
+
+## [1.3.0 "Hive"] - 2026-12-20
+
+Swarm release: six parallel workstreams integrated.
+
+### Added
+- CSV/JSON export, deadline due dates with calendar intent and
+  .ics sharing, signed webhook to your own server on upload/report
+  events, on-device blur warning, near-duplicate detection,
+  auto-tag suggestions and smart project summary (all computed
+  locally, no cloud).
+- Server setup guide (Nextcloud/WebDAV/MinIO/S3/HTTPS), FAQ and
+  PRIVACY.md; verification scripts and a CI verify job.
+
+### Fixed
+- Second adversarial fault hunt: ~60 more faults fixed across
+  security (auth redirect leakage, path traversal, role/PIN
+  lockout), crashes, sync/upload/backup data-loss paths and UX.
+- Large projects: photo grid pagination, single-parse JSON,
+  batched upload-state checks, WebDAV folder caching, thumbnail
+  negative cache — 1,000-capture projects no longer build 1,000
+  live cells or re-parse the queue per cell.
+
+### Changed
+- Plain-English UX pass: labelled camera button, top back
+  headers, empty states with one clear action, progress dialogs,
+  de-jargoned server setup, accessibility descriptions.
+- 93 Rust core tests (was 58); native library ~10% smaller.
 
 ## [1.2.0 "Fixes"] - 2026-12-20
 
