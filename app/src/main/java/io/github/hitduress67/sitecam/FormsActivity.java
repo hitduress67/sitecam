@@ -121,6 +121,11 @@ public class FormsActivity extends Activity {
             return;
         }
         root.addView(Ui.text(this, project.optString("name"), 15, Ui.MUTED));
+        if (!CrewStore.canWrite(this)) {
+            root.addView(Ui.text(this,
+                    "Client viewer is read-only — forms cannot be "
+                            + "changed.", 14, Ui.ACCENT));
+        }
         JSONArray forms = project.optJSONArray("forms");
         if (forms == null || forms.length() == 0) {
             root.addView(Ui.text(this,
@@ -140,10 +145,12 @@ public class FormsActivity extends Activity {
                         view -> showForm(formId)));
             }
         }
-        root.addView(Ui.button(this, "+ New form from template",
-                v -> pickTemplate()));
-        root.addView(Ui.button(this, "+ New custom template",
-                v -> customTemplateDialog()));
+        if (CrewStore.canWrite(this)) {
+            root.addView(Ui.button(this, "+ New form from template",
+                    v -> pickTemplate()));
+            root.addView(Ui.button(this, "+ New custom template",
+                    v -> customTemplateDialog()));
+        }
         JSONArray checklist = project.optJSONArray("checklist");
         if (checklist != null && checklist.length() > 0) {
             root.addView(Ui.button(this, "Save project checklist as template",
@@ -182,7 +189,10 @@ public class FormsActivity extends Activity {
                 forms = new JSONArray();
                 project.put("forms", forms);
             }
+            CrewStore.stampAuthor(this, form);
             forms.put(form);
+            ActivityLog.append(this, project, "form",
+                    "Started form: " + form.optString("name"), "");
             saveProject(project);
             toast("Form started: " + form.optString("name"));
             showForm(form.optString("id"));
@@ -321,6 +331,14 @@ public class FormsActivity extends Activity {
             JSONObject result = validation(fresh);
             JSONArray errs = result.optJSONArray("errors");
             if (result.optBoolean("complete")) {
+                JSONObject freshProject = loadProject();
+                if (freshProject != null) {
+                    ActivityLog.append(this, freshProject, "form",
+                            "Form completed: " + fresh.optString("name")
+                                    + " (" + result.optInt("percent")
+                                    + "%)", "");
+                    saveProject(freshProject);
+                }
                 toast("Form complete ✓ (" + result.optInt("percent") + "%)");
             } else if (errs != null && errs.length() > 0) {
                 StringBuilder sb = new StringBuilder();
@@ -338,10 +356,14 @@ public class FormsActivity extends Activity {
             }
             showForm(formId);
         }));
-        root.addView(Ui.button(this, "Save as template",
-                view -> saveFormAsTemplate(formId)));
-        root.addView(Ui.button(this, "Delete form",
-                view -> confirmDeleteForm(formId)));
+        if (CrewStore.canWrite(this)) {
+            root.addView(Ui.button(this, "Save as template",
+                    view -> saveFormAsTemplate(formId)));
+        }
+        if (CrewStore.isAdmin(this)) {
+            root.addView(Ui.button(this, "Delete form",
+                    view -> confirmDeleteForm(formId)));
+        }
         root.addView(Ui.button(this, "← All forms", view -> showList()));
     }
 
@@ -360,6 +382,7 @@ public class FormsActivity extends Activity {
             box.setTextColor(Ui.TEXT);
             box.setTextSize(16);
             box.setChecked(item.optBoolean("done"));
+            box.setEnabled(CrewStore.canWrite(this));
             box.setOnCheckedChangeListener((btn, checked) -> {
                 if (checked && requiredPhoto
                         && item.optString("photo_capture_id").trim().isEmpty()) {
@@ -472,11 +495,17 @@ public class FormsActivity extends Activity {
     }
 
     private void mutateItem(String formId, String itemId, ItemMutation mutation) {
+        if (!CrewStore.canWrite(this)) {
+            toast("Client viewer is read-only.");
+            return;
+        }
         JSONObject project = loadProject();
         JSONObject item = findItem(findForm(project, formId), itemId);
         if (project == null || item == null) return;
         try {
             mutation.apply(item);
+            JSONObject form = findForm(project, formId);
+            if (form != null) CrewStore.stampAuthor(this, form);
             saveProject(project);
         } catch (Exception e) {
             toast("Could not update item.");
@@ -607,6 +636,9 @@ public class FormsActivity extends Activity {
                 capture.put("document_text", "");
                 capture.put("codes", new JSONArray());
                 capture.put("measurements", new JSONArray());
+                capture.put("thumbnail_file", "");
+                capture.put("original_removed", false);
+                CrewStore.stampAuthor(this, capture);
                 capture.put("sha256",
                         Native.sha256Hex(ProjectStore.readBytes(photo)));
                 JSONArray captures = project.optJSONArray("captures");
@@ -615,6 +647,9 @@ public class FormsActivity extends Activity {
                     project.put("captures", captures);
                 }
                 captures.put(capture);
+                ActivityLog.append(this, project, "capture",
+                        "Added a form photo: " + item.optString("label"),
+                        captureId);
                 item.put("photo_capture_id", captureId);
                 if ("check".equals(item.optString("kind"))) {
                     item.put("done", true);

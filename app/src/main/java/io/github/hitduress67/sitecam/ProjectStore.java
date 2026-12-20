@@ -39,9 +39,48 @@ final class ProjectStore {
         }
     }
 
+    /**
+     * Save a locally-modified project: bumps updated_at (sync's
+     * last-write-wins clock) and refreshes the crew snapshot.
+     */
     static void save(Context context, JSONObject project) throws Exception {
+        try {
+            project.put("updated_at", System.currentTimeMillis() / 1000);
+        } catch (Exception ignored) {
+        }
+        CrewStore.mergeWithProject(context, project);
+        saveRaw(context, project);
+    }
+
+    /**
+     * Save without touching updated_at or the crew snapshot — for
+     * sync pulls and imports, where the file must stay byte-close
+     * to what the server/other phone produced.
+     */
+    static void saveRaw(Context context, JSONObject project) throws Exception {
         File f = new File(projectDir(context, project.getString("id")), "project.json");
         writeText(f, project.toString(2));
+    }
+
+    /** Canonical bytes of project.json as stored (sync hashing). */
+    static byte[] projectJsonBytes(Context context, String id) {
+        try {
+            return readBytes(new File(projectDir(context, id), "project.json"));
+        } catch (Exception e) {
+            return new byte[0];
+        }
+    }
+
+    /** Total bytes of every file in a project folder. */
+    static long projectBytes(Context context, String id) {
+        long total = 0;
+        File[] files = projectDir(context, id).listFiles();
+        if (files != null) {
+            for (File f : files) {
+                if (f.isFile()) total += f.length();
+            }
+        }
+        return total;
     }
 
     static String readText(File f) throws Exception {
@@ -76,7 +115,8 @@ final class ProjectStore {
      */
     static File displayFile(Context context, String projectId, JSONObject capture) {
         File dir = projectDir(context, projectId);
-        for (String key : new String[]{"markup_file", "scan_file", "stamped_file"}) {
+        for (String key : new String[]{"markup_file", "scan_file", "stamped_file",
+                "thumbnail_file"}) {
             String name = capture.optString(key);
             if (!name.trim().isEmpty()) {
                 File f = new File(dir, name);
@@ -254,6 +294,16 @@ final class ProjectStore {
                         }
                     }
                 }
+                JSONArray comments = project.optJSONArray("comments");
+                if (comments != null) {
+                    for (int j = comments.length() - 1; j >= 0; j--) {
+                        JSONObject comment = comments.optJSONObject(j);
+                        if (comment != null && captureId.equals(
+                                comment.optString("capture_id"))) {
+                            comments.remove(j);
+                        }
+                    }
+                }
                 save(context, project);
             } catch (Exception ignored) {
                 // Capture entry is already removed; pruning is best effort.
@@ -261,7 +311,7 @@ final class ProjectStore {
             File dir = projectDir(context, projectId);
             deleteQuietly(new File(dir, c.optString("file_name")));
             for (String key : new String[]{"stamped_file", "markup_file",
-                    "scan_file", "voice_file"}) {
+                    "scan_file", "voice_file", "thumbnail_file"}) {
                 String name = c.optString(key);
                 if (!name.trim().isEmpty()) deleteQuietly(new File(dir, name));
             }

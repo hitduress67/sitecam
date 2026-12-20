@@ -8,7 +8,7 @@ import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
-/** Shared dark-UI helpers for the 0.4.0 activities. */
+/** Shared dark-UI helpers for the programmatic-UI activities. */
 final class Ui {
     static final int BG = Color.rgb(0x11, 0x13, 0x16);
     static final int CARD = Color.rgb(0x1C, 0x20, 0x26);

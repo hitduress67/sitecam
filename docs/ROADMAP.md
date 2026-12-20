@@ -14,7 +14,8 @@ Codenames are assigned when a release is cut.
 - [x] Video capture with metadata, report embedding and upload.
 
 ## 0.2.x — Upload hardening
-- Background upload service so the queue drains with the app closed.
+- [x] Background upload service (shipped in 0.5.0 as a dataSync
+      foreground service with in-process fallback).
 - Stream large files on the S3 path instead of loading them in memory.
 - Real-device pass over camera intents, GPS and server types.
 
@@ -45,14 +46,19 @@ Codenames are assigned when a release is cut.
       integer-minor-unit totals, branded PDF/HTML, share/upload
       (no card payments — documented in FEATURES.md).
 
-## 0.5 — Team, share & sync
-- Crew profiles + roles (local; shared via the same WebDAV/S3
-  folder), comments/@mentions, activity log.
-- Client updates: shareable report page on your own server;
-  share links to your server's files; local notifications.
-- Two-way sync/download of shared projects, last-write-wins with
-  conflict copies, optional cleanup after confirmed upload.
-- Export/import project zip, backup/restore.
+## 0.5 — Crew ✓ done (0.5.0, 2026-12-20)
+- [x] Crew profiles + roles (local; snapshot shared via the same
+      WebDAV/S3 folder, viewer read-only), comments/@mentions,
+      activity log/feed.
+- [x] Client updates: shareable page on your own server; share
+      links to captures/reports/invoices/project folder; local
+      notifications.
+- [x] Two-way sync/download of shared projects (WebDAV + S3),
+      hash-detected last-write-wins with conflict copies preserved,
+      manual + auto-on-open, per-project status.
+- [x] Background upload foreground service.
+- [x] Export/import project zip, backup/restore, integrity check,
+      storage usage + optional cleanup after confirmed upload.
 
 ## 0.6 — Search, map, timeline & polish
 - Search across projects/captures/notes/tags; filters; timeline;
@@ -62,7 +68,8 @@ Codenames are assigned when a release is cut.
 - In-app camera controls: torch, zoom, front/back, grid overlay
   (deferred from 0.3).
 - Project status/cover, settings (stamp, units, storage),
-  onboarding, help/about, accessibility, integrity verify, app lock.
+  onboarding, help/about, accessibility, app lock. (Integrity
+verify shipped early in 0.5.0.)
 
 ## 1.0 — Parity-complete
 - Every FEATURES.md row Done or honestly Equivalent/Not-equivalent,

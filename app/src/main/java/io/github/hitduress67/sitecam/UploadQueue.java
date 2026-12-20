@@ -21,9 +21,11 @@ import java.util.UUID;
  * survive process death; an entry left "uploading" by a dead process
  * is reset to "pending" on load. Failures retry with exponential
  * backoff (30s doubling, capped at 30 minutes) whenever the queue is
- * processed — after a capture, on app start, or manually. There is no
- * background service in 0.2.0, so uploads run while the app process
- * is alive; the queue itself is never lost.
+ * processed — after a capture, on app start, or manually. Since
+ * 0.5.0 draining runs in a foreground service (dataSync type, with
+ * a notification) so uploads survive leaving the app; if the
+ * service cannot start, draining falls back to an in-process
+ * thread. The queue itself is never lost either way.
  */
 final class UploadQueue {
     static final String PENDING = "pending";
@@ -244,6 +246,28 @@ final class UploadQueue {
         notifyChanged();
     }
 
+    /** True when this exact file's upload is confirmed done. */
+    static boolean isDone(Context context, String projectId, String fileName) {
+        synchronized (LOCK) {
+            JSONObject e = find(load(context), projectId, fileName);
+            return e != null && DONE.equals(e.optString("state"));
+        }
+    }
+
+    /** True when any entry is waiting or failed (service worth running). */
+    static boolean hasOutstanding(Context context) {
+        synchronized (LOCK) {
+            JSONArray entries = load(context);
+            for (int i = 0; i < entries.length(); i++) {
+                JSONObject e = entries.optJSONObject(i);
+                if (e != null && !DONE.equals(e.optString("state"))) {
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+
     static boolean onWifi(Context context) {
         try {
             ConnectivityManager cm = (ConnectivityManager)
@@ -259,32 +283,59 @@ final class UploadQueue {
     }
 
     /**
-     * Drain due entries on a worker thread. {@code force} (manual
-     * "upload now" / retry) ignores the Wi-Fi-only setting; the
-     * auto-upload toggle is the caller's concern.
+     * Drain due entries. {@code force} (manual "upload now" / retry)
+     * ignores the Wi-Fi-only setting; the auto-upload toggle is the
+     * caller's concern. Prefers the foreground service so the queue
+     * keeps draining after the user leaves the app; falls back to an
+     * in-process thread when the service cannot start (background
+     * start restrictions, permission problems).
      */
     static void process(Context context, boolean force) {
         Context app = context.getApplicationContext();
+        ServerSettings settings = ServerSettings.load(app);
+        if (!settings.isConfigured() || !hasOutstanding(app)
+                || (!force && settings.wifiOnly && !onWifi(app))) {
+            return;
+        }
+        if (UploadService.start(app, force)) return;
         synchronized (LOCK) {
             if (workerRunning) return;
-            workerRunning = true;
         }
-        new Thread(() -> {
-            try {
-                drain(app, force);
-            } finally {
-                synchronized (LOCK) {
-                    workerRunning = false;
-                }
-                notifyChanged();
-            }
-        }).start();
+        new Thread(() -> drainBlocking(app, force)).start();
     }
 
-    private static void drain(Context context, boolean force) {
+    /**
+     * Drain synchronously on the calling thread (foreground service
+     * worker, sync engine). Returns {done, failed} for this run.
+     * Only one drain runs at a time; a concurrent call is a no-op.
+     */
+    static int[] drainBlocking(Context context, boolean force) {
+        Context app = context.getApplicationContext();
+        synchronized (LOCK) {
+            if (workerRunning) return new int[]{0, 0};
+            workerRunning = true;
+        }
+        int[] result = new int[]{0, 0};
+        try {
+            result = drain(app, force);
+        } finally {
+            synchronized (LOCK) {
+                workerRunning = false;
+            }
+            notifyChanged();
+        }
+        if (result[0] > 0 || result[1] > 0) {
+            Notifications.uploadComplete(app, result[0], result[1]);
+        }
+        return result;
+    }
+
+    private static int[] drain(Context context, boolean force) {
+        int[] result = new int[]{0, 0};
+        java.util.Map<String, Integer> doneByProject = new HashMap<>();
         ServerSettings settings = ServerSettings.load(context);
-        if (!settings.isConfigured()) return;
-        if (!force && settings.wifiOnly && !onWifi(context)) return;
+        if (!settings.isConfigured()) return result;
+        if (!force && settings.wifiOnly && !onWifi(context)) return result;
         while (true) {
             JSONObject next = null;
             synchronized (LOCK) {
@@ -308,16 +359,31 @@ final class UploadQueue {
                     save(context, entries);
                 }
             }
-            if (next == null) return;
+            if (next == null) break;
             notifyChanged();
-            uploadOne(context, settings, next);
+            boolean ok = uploadOne(context, settings, next);
+            if (ok) {
+                result[0]++;
+                String pid = next.optString("project_id");
+                Integer count = doneByProject.get(pid);
+                doneByProject.put(pid, count == null ? 1 : count + 1);
+            } else {
+                result[1]++;
+            }
             notifyChanged();
             // Re-check Wi-Fi between files for long queues.
-            if (!force && settings.wifiOnly && !onWifi(context)) return;
+            if (!force && settings.wifiOnly && !onWifi(context)) break;
         }
+        for (java.util.Map.Entry<String, Integer> e
+                : doneByProject.entrySet()) {
+            ActivityLog.log(context, e.getKey(), "upload",
+                    "Uploaded " + e.getValue()
+                            + " file(s) to your server", "");
+        }
+        return result;
     }
 
-    private static void uploadOne(Context context, ServerSettings settings,
+    private static boolean uploadOne(Context context, ServerSettings settings,
                                   JSONObject entry) {
         String projectId = entry.optString("project_id");
         String fileName = entry.optString("file_name");
@@ -339,7 +405,7 @@ final class UploadQueue {
         synchronized (LOCK) {
             JSONArray entries = load(context);
             JSONObject stored = find(entries, projectId, fileName);
-            if (stored == null) return;
+            if (stored == null) return error == null;
             try {
                 if (error == null) {
                     stored.put("state", DONE);
@@ -357,6 +423,7 @@ final class UploadQueue {
             }
             save(context, entries);
         }
+        return error == null;
     }
 
     private static void notifyChanged() {

@@ -2,13 +2,22 @@ package io.github.hitduress67.sitecam;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.Intent;
 import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.Toast;
 
 import org.json.JSONObject;
 
-/** Edit / delete dialogs for a capture, shared by the grid and viewer. */
+import java.util.ArrayList;
+import java.util.List;
+
+/**
+ * Capture actions shared by the grid and viewer: comments, share
+ * link, edit, markup and delete — gated by crew role (0.5.0):
+ * viewers get comments (read-only) and share links, crew can edit
+ * and mark up, only admins can delete.
+ */
 final class CaptureActions {
     private CaptureActions() {}
 
@@ -16,31 +25,85 @@ final class CaptureActions {
                               JSONObject capture, Runnable onChanged) {
         boolean isVideo = capture.optString("file_name")
                 .toLowerCase(java.util.Locale.US).endsWith(".mp4");
-        String[] items = isVideo
-                ? new String[]{"Edit note / tags", "Delete capture"}
-                : new String[]{"Edit note / tags", "Markup / measure",
-                        "Delete capture"};
+        List<String> items = new ArrayList<>();
+        items.add("💬 Comments");
+        items.add("🔗 Share link (my server)");
+        if (CrewStore.canWrite(activity)) {
+            items.add("Edit note / tags");
+            if (!isVideo) items.add("Markup / measure");
+        }
+        if (CrewStore.isAdmin(activity)) {
+            items.add("Delete capture");
+        }
         new AlertDialog.Builder(activity)
                 .setTitle(capture.optString("file_name"))
-                .setItems(items, (dialog, which) -> {
-                    if (which == 0) {
+                .setItems(items.toArray(new String[0]), (dialog, which) -> {
+                    String chosen = items.get(which);
+                    if (chosen.startsWith("💬")) {
+                        openComments(activity, projectId, capture);
+                    } else if (chosen.startsWith("🔗")) {
+                        shareLink(activity, projectId, capture);
+                    } else if (chosen.startsWith("Edit")) {
                         editDialog(activity, projectId, capture, onChanged);
-                    } else if (!isVideo && which == 1) {
-                        android.content.Intent intent = new android.content.Intent(
-                                activity, MarkupActivity.class);
-                        intent.putExtra(MarkupActivity.EXTRA_PROJECT_ID, projectId);
+                    } else if (chosen.startsWith("Markup")) {
+                        Intent intent = new Intent(activity,
+                                MarkupActivity.class);
+                        intent.putExtra(MarkupActivity.EXTRA_PROJECT_ID,
+                                projectId);
                         intent.putExtra(MarkupActivity.EXTRA_CAPTURE_ID,
                                 capture.optString("id"));
                         activity.startActivityForResult(intent, 3);
                     } else {
-                        confirmDelete(activity, projectId, capture, onChanged);
+                        confirmDelete(activity, projectId, capture,
+                                onChanged);
                     }
                 })
                 .show();
     }
 
+    static void openComments(Activity activity, String projectId,
+                             JSONObject capture) {
+        Intent intent = new Intent(activity, FeedActivity.class);
+        intent.putExtra(FeedActivity.EXTRA_PROJECT_ID, projectId);
+        intent.putExtra(FeedActivity.EXTRA_CAPTURE_ID,
+                capture.optString("id"));
+        activity.startActivityForResult(intent, 3);
+    }
+
+    /** Upload (if needed) and share the capture's server URL. */
+    static void shareLink(Activity activity, String projectId,
+                          JSONObject capture) {
+        Toast.makeText(activity, "Uploading to your server…",
+                Toast.LENGTH_SHORT).show();
+        new Thread(() -> {
+            try {
+                String link = ShareManager.captureLink(
+                        activity, projectId, capture);
+                activity.runOnUiThread(() -> new AlertDialog.Builder(activity)
+                        .setTitle("Share link")
+                        .setMessage(link + "\n\n" + ShareManager.HONESTY)
+                        .setPositiveButton("Share link", (d, w) ->
+                                activity.startActivity(
+                                        ShareManager.shareIntent(
+                                                capture.optString("file_name")
+                                                        + " — SiteCam",
+                                                link)))
+                        .setNegativeButton("Close", null)
+                        .show());
+            } catch (Exception e) {
+                activity.runOnUiThread(() -> Toast.makeText(activity,
+                        e.getMessage(), Toast.LENGTH_LONG).show());
+            }
+        }).start();
+    }
+
     static void editDialog(Activity activity, String projectId,
                            JSONObject capture, Runnable onChanged) {
+        if (!CrewStore.canWrite(activity)) {
+            Toast.makeText(activity, "Client viewer is read-only.",
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
         LinearLayout form = new LinearLayout(activity);
         form.setOrientation(LinearLayout.VERTICAL);
         EditText note = new EditText(activity);
@@ -69,16 +132,27 @@ final class CaptureActions {
 
     static void confirmDelete(Activity activity, String projectId,
                               JSONObject capture, Runnable onChanged) {
+        if (!CrewStore.isAdmin(activity)) {
+            Toast.makeText(activity,
+                    "Only an admin profile can delete captures.",
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
         new AlertDialog.Builder(activity)
                 .setTitle("Delete this capture?")
                 .setMessage(capture.optString("file_name")
                         + "\n\nThe photo, its stamped/markup/scan copies, "
-                        + "voice note and metadata "
+                        + "voice note, comments and metadata "
                         + "will be removed from this project. "
                         + "This cannot be undone.")
                 .setPositiveButton("Delete", (dialog, which) -> {
                     boolean ok = ProjectStore.deleteCapture(activity, projectId,
                             capture.optString("id"));
+                    if (ok) {
+                        ActivityLog.log(activity, projectId, "capture",
+                                "Deleted capture "
+                                        + capture.optString("file_name"), "");
+                    }
                     Toast.makeText(activity,
                             ok ? "Capture deleted." : "Could not delete capture.",
                             Toast.LENGTH_LONG).show();

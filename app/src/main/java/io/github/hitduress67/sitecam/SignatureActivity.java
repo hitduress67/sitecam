@@ -198,6 +198,10 @@ public class SignatureActivity extends Activity {
                     }
                 }
             }
+            ActivityLog.append(this, project, "project",
+                    "Sign-off recorded for " + name
+                            + (contextLabel.isEmpty() ? ""
+                                    : " (" + contextLabel + ")"), "");
             ProjectStore.save(this, project);
             if (ServerSettings.load(this).autoUpload) {
                 UploadQueue.enqueueFile(this, projectId, fileName);

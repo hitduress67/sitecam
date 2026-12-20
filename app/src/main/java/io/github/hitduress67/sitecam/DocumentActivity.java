@@ -279,7 +279,14 @@ public class DocumentActivity extends Activity {
                     captures = new JSONArray();
                     project.put("captures", captures);
                 }
+                capture.put("thumbnail_file", "");
+                capture.put("original_removed", false);
+                CrewStore.stampAuthor(this, capture);
                 captures.put(capture);
+                ActivityLog.append(this, project, "capture",
+                        "Added a document capture"
+                                + (note.isEmpty() ? "" : ": " + note),
+                        capture.optString("id"));
                 ProjectStore.save(this, project);
                 ProjectStore.writeSidecar(this, projectId, capture);
                 ProjectStore.maybeAutoUpload(this, projectId, capture);

@@ -6,6 +6,9 @@ import android.util.Base64;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.IOException;
+import java.io.ByteArrayOutputStream;
+import java.io.FileOutputStream;
+import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
@@ -249,6 +252,242 @@ final class Uploader {
         if (lower.endsWith(".mov")) return "video/quicktime";
         if (lower.endsWith(".json")) return "application/json";
         if (lower.endsWith(".html")) return "text/html";
+        if (lower.endsWith(".pdf")) return "application/pdf";
+        if (lower.endsWith(".png")) return "image/png";
         return "application/octet-stream";
+    }
+
+    // ---------- two-way sync transport (0.5.0) ----------
+    // Same rule as uploads: only the user's configured endpoint is
+    // ever contacted, credentials only in Authorization headers.
+
+    /** PUT one file to an explicit server key (sync/share paths). */
+    static void putKey(ServerSettings settings, String key, File file)
+            throws IOException {
+        switch (settings.type) {
+            case ServerSettings.TYPE_S3:
+                putS3(settings, key, file);
+                break;
+            case ServerSettings.TYPE_HTTPS:
+                putHttps(settings, key, file);
+                break;
+            default:
+                putWebDav(settings, key, file);
+                break;
+        }
+    }
+
+    /** PUT bytes to an explicit server key via a temp staging file. */
+    static void putBytes(ServerSettings settings, String key, byte[] bytes,
+                         java.io.File stagingDir) throws IOException {
+        String base = key.substring(key.lastIndexOf('/') + 1);
+        if (base.isEmpty()) base = "upload.bin";
+        java.io.File staging = new java.io.File(stagingDir,
+                "sync-staging-" + Math.abs(key.hashCode()) + "-" + base);
+        try (FileOutputStream out = new FileOutputStream(staging)) {
+            out.write(bytes);
+        }
+        try {
+            // putKey names content type from the file; the key is what
+            // the server stores, so staging name does not leak.
+            putKey(settings, key, staging);
+        } finally {
+            staging.delete();
+        }
+    }
+
+    /**
+     * GET a server key's bytes, or null when the server says it does
+     * not exist (404). HTTPS-PUT endpoints are write-only by design,
+     * so sync download is WebDAV/S3 only and says so.
+     */
+    static byte[] getBytes(ServerSettings settings, String key)
+            throws IOException {
+        HttpURLConnection conn = openGet(settings, key);
+        int code = conn.getResponseCode();
+        if (code == 404) {
+            conn.disconnect();
+            return null;
+        }
+        if (code < 200 || code >= 300) {
+            conn.disconnect();
+            throw new IOException("Download failed: HTTP " + code
+                    + authHint(code));
+        }
+        try (InputStream in = conn.getInputStream();
+             ByteArrayOutputStream buf = new ByteArrayOutputStream()) {
+            byte[] chunk = new byte[65536];
+            int n;
+            while ((n = in.read(chunk)) > 0) buf.write(chunk, 0, n);
+            return buf.toByteArray();
+        } finally {
+            conn.disconnect();
+        }
+    }
+
+    /** Download a server key straight to a file. False on 404. */
+    static boolean downloadToFile(ServerSettings settings, String key,
+                                  File target) throws IOException {
+        HttpURLConnection conn = openGet(settings, key);
+        int code = conn.getResponseCode();
+        if (code == 404) {
+            conn.disconnect();
+            return false;
+        }
+        if (code < 200 || code >= 300) {
+            conn.disconnect();
+            throw new IOException("Download failed: HTTP " + code
+                    + authHint(code));
+        }
+        File partial = new File(target.getParentFile(),
+                target.getName() + ".part");
+        try (InputStream in = conn.getInputStream();
+             FileOutputStream out = new FileOutputStream(partial)) {
+            byte[] chunk = new byte[65536];
+            int n;
+            while ((n = in.read(chunk)) > 0) out.write(chunk, 0, n);
+        } finally {
+            conn.disconnect();
+        }
+        if (target.exists()) target.delete();
+        if (!partial.renameTo(target)) {
+            partial.delete();
+            throw new IOException("Could not save downloaded file "
+                    + target.getName());
+        }
+        return true;
+    }
+
+    private static HttpURLConnection openGet(ServerSettings settings,
+                                             String key) throws IOException {
+        switch (settings.type) {
+            case ServerSettings.TYPE_S3: {
+                String path = "/" + encodeSegment(settings.bucket)
+                        + "/" + encodePath(key);
+                HttpURLConnection conn = open(settings.endpoint + path, "GET");
+                signS3(settings, conn, "GET", path,
+                        Native.sha256Hex(new byte[0]));
+                return conn;
+            }
+            case ServerSettings.TYPE_HTTPS:
+                throw new IOException("HTTPS PUT endpoints are write-only, "
+                        + "so two-way sync needs WebDAV or S3. Uploads "
+                        + "and share links still work.");
+            default: {
+                HttpURLConnection conn = open(
+                        settings.endpoint + "/" + encodePath(key), "GET");
+                basicAuth(settings, conn);
+                return conn;
+            }
+        }
+    }
+
+    /**
+     * List a server folder/prefix. Returns RemoteEntry JSON (parsed
+     * in the Rust core). WebDAV: PROPFIND with the given depth
+     * ("1" or "infinity"). S3: ListObjectsV2 signed GET, with
+     * delimiter when {@code delimiter} is true.
+     */
+    static org.json.JSONArray list(ServerSettings settings, String prefix,
+                                   boolean delimiter) throws Exception {
+        String xml;
+        switch (settings.type) {
+            case ServerSettings.TYPE_S3: {
+                StringBuilder query = new StringBuilder("list-type=2");
+                if (delimiter) query.append("&delimiter=%2F");
+                if (prefix != null && !prefix.isEmpty()) {
+                    query.append("&prefix=").append(
+                            encodeQueryValue(prefix));
+                }
+                // Canonical query: parameters sorted by name, values
+                // percent-encoded (delimiter, list-type, prefix).
+                String canonical = canonicalQuery(query.toString());
+                String path = "/" + encodeSegment(settings.bucket);
+                HttpURLConnection conn = open(
+                        settings.endpoint + path + "?" + canonical, "GET");
+                signS3Query(settings, conn, "GET", path, canonical,
+                        Native.sha256Hex(new byte[0]));
+                xml = readResponse(conn, "S3 list");
+                return new org.json.JSONArray(Native.s3ListingJson(xml));
+            }
+            case ServerSettings.TYPE_HTTPS:
+                throw new IOException("HTTPS PUT endpoints cannot be "
+                        + "listed, so two-way sync needs WebDAV or S3.");
+            default: {
+                String path = prefix == null || prefix.isEmpty()
+                        ? "" : "/" + encodePath(prefix);
+                HttpURLConnection conn = open(
+                        settings.endpoint + path, "PROPFIND");
+                conn.setRequestProperty("Depth",
+                        delimiter ? "1" : "infinity");
+                conn.setRequestProperty("Content-Type",
+                        "application/xml; charset=utf-8");
+                basicAuth(settings, conn);
+                xml = readResponse(conn, "WebDAV PROPFIND");
+                return new org.json.JSONArray(
+                        Native.webdavListingJson(xml));
+            }
+        }
+    }
+
+    private static String readResponse(HttpURLConnection conn, String what)
+            throws IOException {
+        int code = conn.getResponseCode();
+        if (code < 200 || code >= 300) {
+            conn.disconnect();
+            throw new IOException(what + " failed: HTTP " + code
+                    + authHint(code));
+        }
+        try (InputStream in = conn.getInputStream();
+             ByteArrayOutputStream buf = new ByteArrayOutputStream()) {
+            byte[] chunk = new byte[65536];
+            int n;
+            while ((n = in.read(chunk)) > 0) buf.write(chunk, 0, n);
+            return buf.toString(StandardCharsets.UTF_8.name());
+        } finally {
+            conn.disconnect();
+        }
+    }
+
+    /** Sort query parameters by name for SigV4 canonicalisation. */
+    private static String canonicalQuery(String query) {
+        String[] pairs = query.split("&");
+        java.util.Arrays.sort(pairs);
+        return String.join("&", pairs);
+    }
+
+    private static String encodeQueryValue(String value) {
+        StringBuilder out = new StringBuilder();
+        for (byte b : value.getBytes(StandardCharsets.UTF_8)) {
+            char c = (char) (b & 0xFF);
+            if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+                    || (c >= '0' && c <= '9')
+                    || c == '-' || c == '_' || c == '.' || c == '~') {
+                out.append(c);
+            } else {
+                out.append(String.format("%%%02X", b & 0xFF));
+            }
+        }
+        return out.toString();
+    }
+
+    private static void signS3Query(ServerSettings settings,
+            HttpURLConnection conn, String method, String path,
+            String canonicalQuery, String payloadHash) {
+        URL url = conn.getURL();
+        String host = url.getHost()
+                + (url.getPort() >= 0 ? ":" + url.getPort() : "");
+        SimpleDateFormat amzFormat = new SimpleDateFormat(
+                "yyyyMMdd'T'HHmmss'Z'", Locale.US);
+        amzFormat.setTimeZone(TimeZone.getTimeZone("UTC"));
+        String amzDate = amzFormat.format(new Date());
+        String date = amzDate.substring(0, 8);
+        conn.setRequestProperty("x-amz-date", amzDate);
+        conn.setRequestProperty("x-amz-content-sha256", payloadHash);
+        conn.setRequestProperty("Authorization",
+                Native.sigv4AuthorizationQuery(method, host, path,
+                        canonicalQuery, settings.region,
+                        settings.username, settings.secret, payloadHash,
+                        amzDate, date));
     }
 }

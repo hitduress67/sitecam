@@ -36,6 +36,8 @@ import java.util.List;
  * original. 0.3.0 adds markup/measure, voice notes with playback and
  * speech-to-text, before/after pairing + compare, and barcode/QR
  * codes (external scanner app if present, else manual entry).
+ * 0.5.0 adds author display, comments and share links, and role
+ * gating: viewers are read-only, only admins can delete.
  */
 public class PhotoViewerActivity extends Activity {
     static final String EXTRA_PROJECT_ID = "project_id";
@@ -110,22 +112,27 @@ public class PhotoViewerActivity extends Activity {
         prevButton = rowButton("← Prev", v -> show(index - 1));
         nextButton = rowButton("Next →", v -> show(index + 1));
         row.addView(prevButton);
-        row.addView(rowButton("Edit", v -> {
-            JSONObject capture = current();
-            if (capture != null) {
-                CaptureActions.editDialog(this, projectId, capture,
-                        () -> reload(capture.optString("id")));
-            }
-        }));
-        row.addView(rowButton("Delete", v -> {
-            JSONObject capture = current();
-            if (capture != null) {
-                CaptureActions.confirmDelete(this, projectId, capture, () -> {
-                    reload(null);
-                    if (captures.isEmpty()) finish();
-                });
-            }
-        }));
+        if (CrewStore.canWrite(this)) {
+            row.addView(rowButton("Edit", v -> {
+                JSONObject capture = current();
+                if (capture != null) {
+                    CaptureActions.editDialog(this, projectId, capture,
+                            () -> reload(capture.optString("id")));
+                }
+            }));
+        }
+        if (CrewStore.isAdmin(this)) {
+            row.addView(rowButton("Delete", v -> {
+                JSONObject capture = current();
+                if (capture != null) {
+                    CaptureActions.confirmDelete(this, projectId, capture,
+                            () -> {
+                                reload(null);
+                                if (captures.isEmpty()) finish();
+                            });
+                }
+            }));
+        }
         row.addView(nextButton);
         playButton = rowButton("▶ Play video", v -> {
             JSONObject capture = current();
@@ -146,7 +153,19 @@ public class PhotoViewerActivity extends Activity {
         overlay.addView(row);
         LinearLayout row2 = new LinearLayout(this);
         row2.setOrientation(LinearLayout.HORIZONTAL);
-        row2.addView(rowButton("✏ Markup", v -> {
+        row2.addView(rowButton("💬 Comments", v -> {
+            JSONObject capture = current();
+            if (capture != null) {
+                CaptureActions.openComments(this, projectId, capture);
+            }
+        }));
+        row2.addView(rowButton("🔗 Share link", v -> {
+            JSONObject capture = current();
+            if (capture != null) {
+                CaptureActions.shareLink(this, projectId, capture);
+            }
+        }));
+        if (CrewStore.canWrite(this)) row2.addView(rowButton("✏ Markup", v -> {
             JSONObject capture = current();
             if (capture == null) return;
             if (isVideo(capture)) {
@@ -159,7 +178,9 @@ public class PhotoViewerActivity extends Activity {
                     capture.optString("id"));
             startActivityForResult(intent, REQ_MARKUP);
         }));
-        row2.addView(rowButton("🎙 Voice", v -> voiceDialog()));
+        if (CrewStore.canWrite(this)) {
+            row2.addView(rowButton("🎙 Voice", v -> voiceDialog()));
+        }
         row2.addView(rowButton("More…", v -> moreMenu()));
         overlay.addView(row2);
 
@@ -241,6 +262,15 @@ public class PhotoViewerActivity extends Activity {
                 + "  ·  " + (index + 1) + " / " + captures.size());
 
         StringBuilder info = new StringBuilder();
+        if (!capture.optString("author_name").trim().isEmpty()) {
+            info.append("By ").append(capture.optString("author_name"))
+                    .append("\n");
+        }
+        if (capture.optBoolean("original_removed")) {
+            info.append("Original deleted from this phone after "
+                    + "upload — it is on your server (Data & storage "
+                    + "can re-download it).\n");
+        }
         if (!capture.optString("note").isEmpty()) {
             info.append(capture.optString("note")).append("\n");
         }

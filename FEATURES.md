@@ -46,18 +46,18 @@ targeted) · **Equivalent** (different mechanism, same job) ·
 | Filters (date/tag/type) | Planned 0.6 |
 | Timeline per project | Planned 0.6 |
 | Map view | Equivalent planned 0.6: coordinate list + plotted canvas + open-in-maps intent. Offline map tiles are not bundled (size/licensing), documented |
-| Comments on captures/projects | Planned 0.5 |
+| Comments on captures/projects | Done 0.5.0 (add/edit/delete, @mentions, in feed + reports) |
 
 ## Team & share
 
 | Feature | Status |
 |---|---|
-| Crew members + roles | Equivalent planned 0.5: local profiles, shared through the same WebDAV/S3 folder — no SiteCam accounts |
-| Comments / @mentions in project data | Planned 0.5 (mentions resolve to local crew profiles) |
-| Client updates | Equivalent planned 0.5: shareable report page uploaded to your server, link shared by intent |
-| Share links | Equivalent planned 0.5: links to files on your own server |
-| Local notifications (upload/sync) | Planned 0.5 |
-| Activity log | Planned 0.5 |
+| Crew members + roles | Done 0.5.0 as Equivalent: local profiles (admin/crew/client-viewer, viewer read-only, author stamping), snapshot shared through the same WebDAV/S3 folder — no SiteCam accounts; roles gate the phone UI, not server access (documented) |
+| Comments / @mentions in project data | Done 0.5.0 (mentions resolve to local crew profiles in the Rust core) |
+| Client updates | Done 0.5.0 as Equivalent: branded client-update page uploaded to `<Project>/client-update.html` on your server, link shared by intent; opens only if your server lets the recipient in (documented) |
+| Share links | Done 0.5.0 as Equivalent: capture/report/invoice/project-folder links to files on your own server, same access honesty |
+| Local notifications (upload/sync) | Done 0.5.0 (channels, POST_NOTIFICATIONS graceful) |
+| Activity log | Done 0.5.0 (project feed: capture/comment/checklist/form/invoice/upload/sync/share; newest 500) |
 | CompanyCam's 60+ third-party integrations | Not equivalent: no proprietary integration marketplace; WebDAV/S3/HTTPS + export formats are the integration surface |
 | CompanyCam cloud AI (auto-tagging etc.) | Not equivalent: no cloud AI; on-device speech/OCR equivalents where feasible |
 
@@ -85,11 +85,11 @@ targeted) · **Equivalent** (different mechanism, same job) ·
 | Generic HTTPS PUT (bearer token) | Done 0.2.0 |
 | Persistent offline queue, retry/backoff, Wi-Fi-only | Done 0.2.0 |
 | Encrypted credentials (AndroidKeyStore) | Done 0.2.0 |
-| Background upload service (app closed) | Planned 0.2.x |
-| Two-way sync / download shared projects | Planned 0.5 |
-| Conflict handling | Planned 0.5: last-write-wins + conflict copies, documented |
-| Storage cleanup after confirmed upload (optional) | Planned 0.5 |
-| Export/import project zip, backup/restore | Planned 0.5 |
+| Background upload service (app closed) | Done 0.5.0 (foreground service, dataSync type, ongoing notification, in-process fallback) |
+| Two-way sync / download shared projects | Done 0.5.0 (WebDAV PROPFIND + S3 ListObjectsV2, discover/import shared projects, pull/push project.json + capture files, manual + auto-on-open, per-project status; HTTPS PUT is write-only, documented) |
+| Conflict handling | Done 0.5.0: hash-detected change, last-write-wins by updated_at, losing copy preserved locally + `<Project>/conflicts/` on server, UI notice + notification |
+| Storage cleanup after confirmed upload (optional) | Done 0.5.0 (usage per project, delete confirmed-uploaded originals with warning, metadata/thumbnail kept, explicit re-download) |
+| Export/import project zip, backup/restore | Done 0.5.0 (SAF zips, core zip validation, collision imports as copy, credentials excluded as device-bound) |
 
 ## App
 
@@ -101,7 +101,7 @@ targeted) · **Equivalent** (different mechanism, same job) ·
 | Onboarding (own-server setup) | Planned 0.6 |
 | Help/about | Planned 0.6 |
 | Accessibility pass, rotation/process-death hardening | Planned 0.6 |
-| Integrity verify (re-hash vs sidecars) | Planned 0.6 |
+| Integrity verify (re-hash vs sidecars) | Done 0.5.0 (streaming re-hash vs capture-time hash, core statuses) — pulled forward from 0.6 |
 | App lock (biometric/PIN) | Planned 0.6 if platform APIs allow without heavy deps |
 
 ## Release plan
@@ -116,9 +116,10 @@ targeted) · **Equivalent** (different mechanism, same job) ·
 - **0.4 Reports** (shipped): PDF+HTML reports with
   templates/filters/branding, form templates + required
   photos/fields, signatures, estimates/invoices.
-- **0.5 Team, share & sync**: crew profiles/roles, comments,
+- **0.5 Crew** (shipped): crew profiles/roles, comments/@mentions,
   client-update pages, share links, notifications, activity log,
-  two-way sync, export/import.
+  two-way sync with conflict copies, background uploads,
+  export/import/backup, integrity check, storage cleanup.
 - **0.6 Search, map, timeline & polish**: search/filters, map
   equivalent, timeline, favourites/archive, settings, onboarding,
   help, accessibility, integrity verify, app lock.

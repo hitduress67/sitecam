@@ -6,6 +6,92 @@ and versions follow semantic versioning with a codename per minor
 release. Android `versionCode = major*10000 + minor*100 + patch`
 going forward (the initial 0.1.0 build used versionCode 1).
 
+## [0.5.0 "Crew"] - 2026-12-20
+
+Team, share and sync — in SiteCam's model. No accounts, no
+proprietary cloud: crew profiles are local, projects sync through
+the same folder on your own WebDAV/S3 server that uploads already
+use, and share links are URLs on that server.
+
+### Added
+- **Crew profiles & roles**: local profiles (name, avatar colour /
+  initials, admin / crew / client-viewer) with current-user
+  selection. Captures, comments, forms, invoices and checklist
+  ticks are stamped with their author. Viewers are read-only
+  (capture/edit/forms/invoices/sign-off disabled), crew can capture
+  and comment, only admins manage crew/server settings/branding,
+  delete captures/forms/invoices and clean up storage. The crew
+  list travels as a snapshot inside `project.json` (deleted
+  profiles are tombstoned so snapshots cannot resurrect them).
+  Roles gate this phone's UI, not server access — stated in-app.
+- **Comments & @mentions**: comment on captures or the project,
+  edit/delete your own (admins any), `@Name` / `@"Full Name"` /
+  first-name mentions resolved against the crew list in the Rust
+  core. Comments appear in the feed, on the capture, and in
+  reports (client update included).
+- **Project feed / activity log**: captures, comments, checklist
+  ticks, forms started/completed, invoices created/sent, sign-offs,
+  uploads, syncs, shares, exports and integrity checks, newest
+  first (newest 500 kept), stored in `project.json` so it syncs
+  and exports with the project.
+- **Two-way sync (WebDAV + S3)**: `project.json` syncs at
+  `<Project>/project.json` beside the existing
+  `<Project>/<date>/<file>` capture layout. WebDAV PROPFIND
+  (Depth: infinity with a Depth: 1 walk fallback) and S3
+  ListObjectsV2 (SigV4-signed GET with canonical query) listing
+  parsers live in the Rust core. Discover and import shared
+  projects from the server root, pull missing/changed capture
+  files, push changes, manual sync per project with status, and
+  optional auto-sync when a project opens. Conflict handling:
+  change is detected by content hash against the last sync;
+  last-write-wins by `updated_at`; the losing copy is always
+  preserved in the project folder and uploaded to
+  `<Project>/conflicts/`, with a dialog + notification. HTTPS-PUT
+  endpoints are write-only, so sync explains it needs WebDAV/S3.
+- **Client updates & share links**: branded client-update page
+  uploaded to `<Project>/client-update.html` (image references
+  rewritten to the server date folders so it renders in place),
+  plus share links for captures, PDF/HTML reports, invoice PDFs
+  and the project folder, shared via the share sheet. Every flow
+  states the link only works if the user's server lets the
+  recipient in.
+- **Notifications**: local upload complete/failed and sync result
+  notifications with channels; `POST_NOTIFICATIONS` requested
+  once, gracefully optional.
+- **Background uploads**: foreground service (`dataSync` type,
+  `FOREGROUND_SERVICE` + `FOREGROUND_SERVICE_DATA_SYNC` at
+  targetSdk 34) drains the queue after leaving the app, with an
+  ongoing notification; graceful in-process fallback if the
+  service cannot start.
+- **Export / import / backup / restore**: project zip and full
+  backup zip (projects, crew, form templates, logo) via the
+  Storage Access Framework. Zip entry validation (traversal,
+  absolute paths, duplicates, required entries) in the Rust core
+  before extraction; colliding project ids import as copies —
+  import never overwrites. Server credentials are excluded
+  (device-bound AndroidKeyStore encryption) and the UI says to
+  re-enter them after restoring elsewhere.
+- **Integrity check & storage management**: re-hash capture
+  originals (streaming) against capture-time hashes with core
+  statuses (ok / changed / missing / no hash / removed after
+  upload); per-project storage usage; optional deletion of local
+  originals whose upload is confirmed done (warning first,
+  metadata/sidecar/thumbnail kept, explicit re-download from the
+  server; normal sync does not resurrect them).
+- Rust core: crew/roles/initials, comments, activity model,
+  mention parsing, sync decision logic (single- and two-hash),
+  conflict file naming, zip manifest/entry validation, integrity
+  report, WebDAV/S3 listing parsers, SigV4 with canonical query,
+  share-URL construction, byte formatting. 39 tests total.
+
+### Notes
+- Sync is whole-project last-write-wins; there is no per-field
+  merge. Conflict copies are the safety net, and the result
+  dialog says when one was preserved.
+- Not device-tested: verified by core tests, a clean APK build and
+  CI. Sync against real WebDAV/S3 servers, the foreground service
+  and notifications need a real-device pass.
+
 ## [0.4.0 "Reports"] - 2026-12-20
 
 Paperwork catches up with capture: branded PDF/HTML reports with

@@ -150,8 +150,16 @@ public class InvoicesActivity extends Activity {
                         v -> showEditor(invoiceId)));
             }
         }
-        root.addView(Ui.button(this, "+ New invoice", v -> newDocument("invoice")));
-        root.addView(Ui.button(this, "+ New estimate", v -> newDocument("estimate")));
+        if (!CrewStore.canWrite(this)) {
+            root.addView(Ui.text(this,
+                    "Client viewer is read-only — documents cannot be "
+                            + "changed.", 14, Ui.ACCENT));
+        } else {
+            root.addView(Ui.button(this, "+ New invoice",
+                    v -> newDocument("invoice")));
+            root.addView(Ui.button(this, "+ New estimate",
+                    v -> newDocument("estimate")));
+        }
         root.addView(Ui.button(this, "← Back to project", v -> finish()));
     }
 
@@ -276,7 +284,16 @@ public class InvoicesActivity extends Activity {
                 invoice.optString("bank_details"));
         notesField = multiField("Notes", invoice.optString("notes"));
 
-        root.addView(Ui.button(this, "Save", v -> saveEditor(true)));
+        if (!invoice.optString("author_name").isEmpty()) {
+            root.addView(Ui.text(this, "Raised by "
+                    + invoice.optString("author_name"), 13, Ui.MUTED));
+        }
+        if (CrewStore.canWrite(this)) {
+            root.addView(Ui.button(this, "Save", v -> saveEditor(true)));
+        } else {
+            root.addView(Ui.text(this,
+                    "Client viewer is read-only.", 14, Ui.ACCENT));
+        }
 
         if (openInvoiceId != null && !openInvoiceId.isEmpty()) {
             String invoiceId = openInvoiceId;
@@ -289,6 +306,9 @@ public class InvoicesActivity extends Activity {
                     v -> exportDocument(invoiceId, true, true)));
             root.addView(Ui.button(this, "⬆ Upload HTML to my server",
                     v -> exportDocument(invoiceId, false, true)));
+            root.addView(Ui.button(this,
+                    "🔗 Upload PDF & share link",
+                    v -> shareInvoiceLink(invoiceId)));
             JSONObject project = loadProject();
             String signer = signerName(project, editorSignoffId);
             root.addView(Ui.button(this,
@@ -307,8 +327,10 @@ public class InvoicesActivity extends Activity {
                                         + numberField.getText().toString().trim());
                         startActivity(intent);
                     }));
-            root.addView(Ui.button(this, "Delete document",
-                    v -> confirmDelete(invoiceId)));
+            if (CrewStore.isAdmin(this)) {
+                root.addView(Ui.button(this, "Delete document",
+                        v -> confirmDelete(invoiceId)));
+            }
         }
         root.addView(Ui.button(this, "← All documents", v -> showList()));
         refreshTotals();
@@ -476,6 +498,10 @@ public class InvoicesActivity extends Activity {
     }
 
     private void saveEditor(boolean announce) {
+        if (!CrewStore.canWrite(this)) {
+            toast("Client viewer is read-only.");
+            return;
+        }
         JSONObject invoice = collectInvoice(true);
         if (invoice == null) return;
         JSONObject t = totals(invoice);
@@ -502,15 +528,37 @@ public class InvoicesActivity extends Activity {
                 project.put("invoices", invoices);
             }
             boolean replaced = false;
+            String previousStatus = "";
             for (int i = 0; i < invoices.length(); i++) {
                 JSONObject existing = invoices.optJSONObject(i);
                 if (existing != null && invoice.optString("id")
                         .equals(existing.optString("id"))) {
+                    previousStatus = existing.optString("status", "draft");
+                    // Keep the original author; the editor is in the
+                    // activity log.
+                    if (!existing.optString("author_name").isEmpty()) {
+                        invoice.put("author_id",
+                                existing.optString("author_id"));
+                        invoice.put("author_name",
+                                existing.optString("author_name"));
+                    }
                     invoices.put(i, invoice);
                     replaced = true;
                 }
             }
-            if (!replaced) invoices.put(invoice);
+            if (!replaced) {
+                CrewStore.stampAuthor(this, invoice);
+                invoices.put(invoice);
+                ActivityLog.append(this, project, "invoice",
+                        "Created " + invoice.optString("kind") + " "
+                                + invoice.optString("number"), "");
+            }
+            if ("sent".equals(invoice.optString("status"))
+                    && !"sent".equals(previousStatus)) {
+                ActivityLog.append(this, project, "invoice",
+                        "Invoice " + invoice.optString("number")
+                                + " marked sent", "");
+            }
             ProjectStore.save(this, project);
             openInvoiceId = invoice.optString("id");
             if (announce) {
@@ -594,6 +642,35 @@ public class InvoicesActivity extends Activity {
         send.putExtra(Intent.EXTRA_SUBJECT, subject);
         send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
         startActivity(Intent.createChooser(send, "Share " + subject));
+    }
+
+    /** Generate the PDF, upload it to the user's server, share its URL. */
+    private void shareInvoiceLink(String invoiceId) {
+        toast("Building PDF and uploading to your server…");
+        new Thread(() -> {
+            try {
+                JSONObject project = loadProject();
+                JSONObject invoice = findInvoice(project, invoiceId);
+                if (project == null || invoice == null) {
+                    throw new Exception("Document not found.");
+                }
+                java.io.File file = PdfReports.writeInvoicePdf(
+                        this, project, invoice);
+                String link = ShareManager.reportLink(
+                        this, projectId, file.getName());
+                runOnUiThread(() -> new AlertDialog.Builder(this)
+                        .setTitle("Share link")
+                        .setMessage(link + "\n\n" + ShareManager.HONESTY)
+                        .setPositiveButton("Share link", (d, w) ->
+                                startActivity(ShareManager.shareIntent(
+                                        invoice.optString("number")
+                                                + " — SiteCam", link)))
+                        .setNegativeButton("Close", null)
+                        .show());
+            } catch (Exception e) {
+                runOnUiThread(() -> toast(e.getMessage()));
+            }
+        }).start();
     }
 
     private void confirmDelete(String invoiceId) {

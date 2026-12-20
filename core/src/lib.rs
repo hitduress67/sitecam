@@ -10,8 +10,8 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-pub const VERSION: &str = "0.4.0";
-pub const CODENAME: &str = "Reports";
+pub const VERSION: &str = "0.5.0";
+pub const CODENAME: &str = "Crew";
 
 pub fn version_string() -> String {
     format!("SiteCam {VERSION} \"{CODENAME}\" (core)")
@@ -47,6 +47,25 @@ pub struct Project {
     /// Signature sign-offs attached to the project (0.4.0).
     #[serde(default)]
     pub signoffs: Vec<Signoff>,
+    /// Last local modification, unix seconds (0.5.0; sync compares
+    /// this plus content hashes — see `decide_sync`).
+    #[serde(default)]
+    pub updated_at: i64,
+    /// Crew snapshot shared with the project (0.5.0). Profiles are
+    /// local to each phone; the snapshot travels in project.json so
+    /// teammates sharing the same server folder see the same crew.
+    #[serde(default)]
+    pub crew: Vec<CrewMember>,
+    /// Tombstoned crew ids, so a snapshot cannot resurrect a
+    /// deleted profile (0.5.0).
+    #[serde(default)]
+    pub crew_deleted: Vec<String>,
+    /// Comments on captures and on the project itself (0.5.0).
+    #[serde(default)]
+    pub comments: Vec<Comment>,
+    /// Project activity log / feed (0.5.0).
+    #[serde(default)]
+    pub activity: Vec<ActivityEvent>,
 }
 
 impl Project {
@@ -64,6 +83,11 @@ impl Project {
             forms: Vec::new(),
             invoices: Vec::new(),
             signoffs: Vec::new(),
+            updated_at: created_at,
+            crew: Vec::new(),
+            crew_deleted: Vec::new(),
+            comments: Vec::new(),
+            activity: Vec::new(),
         }
     }
     pub fn to_json(&self) -> Result<String, serde_json::Error> {
@@ -149,7 +173,33 @@ impl Project {
                 }
             }
         }
+        self.comments.retain(|c| c.capture_id != id);
         Some(removed)
+    }
+    /// Append an activity event, keeping the newest 500 so a busy
+    /// project file stays a sane size. Returns the stored event.
+    pub fn log_activity(&mut self, event: ActivityEvent) {
+        self.activity.push(event);
+        if self.activity.len() > 500 {
+            let excess = self.activity.len() - 500;
+            self.activity.drain(0..excess);
+        }
+    }
+    /// Activity newest first (feed order).
+    pub fn feed_newest_first(&self) -> Vec<&ActivityEvent> {
+        let mut out: Vec<&ActivityEvent> = self.activity.iter().collect();
+        out.sort_by(|a, b| b.created_at.cmp(&a.created_at)
+            .then_with(|| b.id.cmp(&a.id)));
+        out
+    }
+    /// Comments for one capture (empty id = project-level), oldest
+    /// first, the order a thread reads in.
+    pub fn comments_for<'a>(&'a self, capture_id: &str) -> Vec<&'a Comment> {
+        let mut out: Vec<&Comment> = self.comments.iter()
+            .filter(|c| c.capture_id == capture_id).collect();
+        out.sort_by(|a, b| a.created_at.cmp(&b.created_at)
+            .then_with(|| a.id.cmp(&b.id)));
+        out
     }
 }
 
@@ -201,6 +251,19 @@ pub struct Capture {
     /// Manual measurement annotations (0.3.0).
     #[serde(default)]
     pub measurements: Vec<Measurement>,
+    /// Crew member who took this capture (0.5.0); empty on old files.
+    #[serde(default)]
+    pub author_id: String,
+    #[serde(default)]
+    pub author_name: String,
+    /// Thumbnail kept when the local original is deleted after a
+    /// confirmed upload (0.5.0 storage cleanup).
+    #[serde(default)]
+    pub thumbnail_file: String,
+    /// True once the local original was deleted after confirmed
+    /// upload; metadata + thumbnail stay, original is on the server.
+    #[serde(default)]
+    pub original_removed: bool,
 }
 
 fn default_kind() -> String { "photo".to_string() }
@@ -291,7 +354,8 @@ impl Capture {
     /// File to show in the grid, viewer and report, in priority
     /// order: markup copy, document scan, stamped copy, original.
     pub fn display_file(&self) -> &str {
-        for f in [&self.markup_file, &self.scan_file, &self.stamped_file] {
+        for f in [&self.markup_file, &self.scan_file, &self.stamped_file,
+                  &self.thumbnail_file] {
             if !f.trim().is_empty() { return f; }
         }
         &self.file_name
@@ -363,6 +427,9 @@ pub struct ChecklistItem {
     /// Unix seconds when ticked off, if done.
     #[serde(default)]
     pub done_at: Option<i64>,
+    /// Crew member who ticked it (0.5.0).
+    #[serde(default)]
+    pub done_by: String,
 }
 
 /// SHA-256 of bytes, lowercase hex. Used to pin a capture's contents.
@@ -418,9 +485,29 @@ pub fn sigv4_authorization(
     amz_date: &str,
     date: &str,
 ) -> String {
+    sigv4_authorization_query(method, host, canonical_uri, "", region,
+        access_key, secret_key, payload_sha256_hex, amz_date, date)
+}
+
+/// SigV4 with a canonical query string (already percent-encoded,
+/// parameters sorted by name), needed to sign S3 ListObjectsV2
+/// (`list-type=2&prefix=...`) requests for two-way sync (0.5.0).
+#[allow(clippy::too_many_arguments)]
+pub fn sigv4_authorization_query(
+    method: &str,
+    host: &str,
+    canonical_uri: &str,
+    canonical_query: &str,
+    region: &str,
+    access_key: &str,
+    secret_key: &str,
+    payload_sha256_hex: &str,
+    amz_date: &str,
+    date: &str,
+) -> String {
     let signed_headers = "host;x-amz-content-sha256;x-amz-date";
     let canonical_request = format!(
-        "{method}\n{canonical_uri}\n\nhost:{host}\n\
+        "{method}\n{canonical_uri}\n{canonical_query}\nhost:{host}\n\
          x-amz-content-sha256:{payload_sha256_hex}\nx-amz-date:{amz_date}\n\n\
          {signed_headers}\n{payload_sha256_hex}"
     );
@@ -577,6 +664,10 @@ pub struct ReportOptions {
     pub include_forms: bool,
     #[serde(default = "default_true")]
     pub include_signoff: bool,
+    #[serde(default = "default_true")]
+    pub include_comments: bool,
+    #[serde(default = "default_true")]
+    pub include_activity: bool,
     #[serde(default)]
     pub branding: Branding,
 }
@@ -588,6 +679,7 @@ impl Default for ReportOptions {
                tag: String::new(), include_checklist: true,
                include_pairs: true, include_transcripts: true,
                include_forms: true, include_signoff: true,
+               include_comments: true, include_activity: true,
                branding: Branding::default() }
     }
 }
@@ -751,6 +843,11 @@ pub struct FormInstance {
     pub created_at: i64,
     #[serde(default)]
     pub items: Vec<FormItemState>,
+    /// Crew member who last filled this form in (0.5.0).
+    #[serde(default)]
+    pub author_id: String,
+    #[serde(default)]
+    pub author_name: String,
 }
 
 impl FormInstance {
@@ -768,6 +865,8 @@ impl FormInstance {
                 done_at: None, value: String::new(),
                 photo_capture_id: String::new(),
             }).collect(),
+            author_id: String::new(),
+            author_name: String::new(),
         }
     }
     /// As a reusable template (custom save-as-template).
@@ -1023,6 +1122,11 @@ pub struct Invoice {
     pub signoff_id: String,
     #[serde(default)]
     pub created_at: i64,
+    /// Crew member who raised this document (0.5.0).
+    #[serde(default)]
+    pub author_id: String,
+    #[serde(default)]
+    pub author_name: String,
 }
 fn default_invoice_kind() -> String { "invoice".to_string() }
 fn default_draft() -> String { "draft".to_string() }
@@ -1395,6 +1499,20 @@ pub fn report_html_with_options(project: &Project, options: &ReportOptions) -> S
         if !c.note.is_empty() {
             out.push_str(&format!("<p>{}</p>", escape_html(&c.note)));
         }
+        if !c.author_name.trim().is_empty() {
+            out.push_str(&format!("<p class=\"meta\">By {}</p>",
+                escape_html(c.author_name.trim())));
+        }
+        if options.include_comments {
+            for comment in project.comments_for(&c.id) {
+                out.push_str(&format!(
+                    "<p class=\"meta\">💬 {} · {} UTC{}</p><p>{}</p>",
+                    escape_html(&comment.author_name),
+                    format_utc(comment.created_at),
+                    if comment.edited_at > 0 { " (edited)" } else { "" },
+                    escape_html(&comment.body)));
+            }
+        }
         for t in &c.tags {
             out.push_str(&format!("<span class=\"tag\">{}</span>", escape_html(t)));
         }
@@ -1432,6 +1550,33 @@ pub fn report_html_with_options(project: &Project, options: &ReportOptions) -> S
         out.push_str("</div>");
     }
 
+    if options.include_comments {
+        let project_comments = project.comments_for("");
+        if !project_comments.is_empty() {
+            out.push_str("<h2>Project comments</h2>");
+            for comment in project_comments {
+                out.push_str(&format!(
+                    "<p class=\"meta\">💬 {} · {} UTC{}</p><p>{}</p>",
+                    escape_html(&comment.author_name),
+                    format_utc(comment.created_at),
+                    if comment.edited_at > 0 { " (edited)" } else { "" },
+                    escape_html(&comment.body)));
+            }
+        }
+    }
+    // Activity is crew-facing: shown in standard/detailed, kept out
+    // of the client update.
+    if options.include_activity && template != "client"
+        && !project.activity.is_empty() {
+        out.push_str("<h2>Activity</h2><ul>");
+        for event in project.feed_newest_first().into_iter().take(100) {
+            out.push_str(&format!("<li>{} UTC · {} — {}</li>",
+                format_utc(event.created_at),
+                escape_html(&event.actor_name),
+                escape_html(&event.detail)));
+        }
+        out.push_str("</ul>");
+    }
     if options.include_signoff {
         for signoff in &project.signoffs {
             out.push_str(&signoff_html(signoff));
@@ -1532,6 +1677,647 @@ pub fn parse_template_json(name: &str, text: &str) -> String {
         Ok(template) => serde_json::to_string(&template)
             .unwrap_or_else(|_| "{}".to_string()),
         Err(e) => serde_json::json!({ "error": e }).to_string(),
+    }
+}
+
+
+// ---------- 0.5.0 "Crew": team, comments, activity, sync, backup ----------
+
+/// A local crew profile. There are no SiteCam accounts: profiles live
+/// on each phone and are shared only as a snapshot inside
+/// project.json on the user's own server. `role` is "admin", "crew"
+/// or "viewer" (client viewer, read-only). Roles gate the UI on the
+/// phone that holds the profile; they are not server-enforced access
+/// control — whoever can write to the server folder can write files,
+/// which the app states plainly.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CrewMember {
+    pub id: String,
+    pub name: String,
+    #[serde(default = "default_role")]
+    pub role: String,
+    /// `#RRGGBB` avatar colour.
+    #[serde(default = "default_header_colour")]
+    pub colour: String,
+    #[serde(default)]
+    pub created_at: i64,
+}
+fn default_role() -> String { "crew".to_string() }
+
+impl CrewMember {
+    pub fn role_name(&self) -> &'static str {
+        match self.role.trim().to_ascii_lowercase().as_str() {
+            "admin" => "admin",
+            "viewer" | "client" | "client-viewer" => "viewer",
+            _ => "crew",
+        }
+    }
+    pub fn is_admin(&self) -> bool { self.role_name() == "admin" }
+    pub fn is_viewer(&self) -> bool { self.role_name() == "viewer" }
+    /// Viewers are read-only; admin and crew can write.
+    pub fn can_write(&self) -> bool { !self.is_viewer() }
+    /// Up to two initials for the avatar chip: "Jo Smith" -> "JS".
+    pub fn initials(&self) -> String { initials_of(&self.name) }
+    pub fn colour_valid(&self) -> &str {
+        let c = self.colour.trim();
+        if c.len() == 7 && c.starts_with('#')
+            && c[1..].chars().all(|ch| ch.is_ascii_hexdigit()) {
+            return c;
+        }
+        "#E08A3C"
+    }
+}
+
+pub fn initials_of(name: &str) -> String {
+    let mut out = String::new();
+    for word in name.split_whitespace() {
+        if let Some(ch) = word.chars().find(|c| c.is_alphanumeric()) {
+            out.extend(ch.to_uppercase());
+            if out.chars().count() >= 2 { break; }
+        }
+    }
+    if out.is_empty() { "?".to_string() } else { out }
+}
+
+/// One comment on a capture (`capture_id` set) or on the project
+/// itself (`capture_id` empty). `mentions` holds crew ids resolved
+/// from `@name` tokens in the body at write time.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Comment {
+    pub id: String,
+    #[serde(default)]
+    pub capture_id: String,
+    #[serde(default)]
+    pub author_id: String,
+    #[serde(default)]
+    pub author_name: String,
+    pub body: String,
+    #[serde(default)]
+    pub created_at: i64,
+    /// 0 = never edited.
+    #[serde(default)]
+    pub edited_at: i64,
+    #[serde(default)]
+    pub mentions: Vec<String>,
+}
+
+/// One entry in the project activity log / feed. `kind` is e.g.
+/// "capture", "comment", "form", "invoice", "upload", "sync",
+/// "share", "checklist", "project".
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ActivityEvent {
+    pub id: String,
+    pub kind: String,
+    #[serde(default)]
+    pub actor_id: String,
+    #[serde(default)]
+    pub actor_name: String,
+    pub detail: String,
+    #[serde(default)]
+    pub capture_id: String,
+    #[serde(default)]
+    pub created_at: i64,
+}
+
+/// Resolve `@mentions` in a comment body to crew ids, in order of
+/// first mention, de-duplicated. A mention is `@` followed by a crew
+/// member's full name (matched case-insensitively, longest name
+/// first, so `@Jo Smith` works), or `@"Full Name"` quoted, or a
+/// single token matching a member's first name. Unknown `@tokens`
+/// are ignored (they stay as plain text in the body).
+pub fn parse_mentions(body: &str, crew: &[CrewMember]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let bytes: Vec<char> = body.chars().collect();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != '@' || (i > 0 && (bytes[i - 1].is_alphanumeric()
+                || bytes[i - 1] == '_' || bytes[i - 1] == '.')) {
+            i += 1;
+            continue;
+        }
+        let rest: String = bytes[i + 1..].iter().collect();
+        // Quoted form: @"Jo Smith"
+        if let Some(quoted) = rest.strip_prefix('"') {
+            if let Some(end) = quoted.find('"') {
+                let name = &quoted[..end];
+                if let Some(m) = crew.iter().find(|m|
+                        m.name.trim().eq_ignore_ascii_case(name.trim())) {
+                    if !out.contains(&m.id) { out.push(m.id.clone()); }
+                }
+                i += 1 + 1 + quoted[..end].chars().count() + 1;
+                continue;
+            }
+        }
+        // Full-name match, longest first.
+        let mut candidates: Vec<&CrewMember> = crew.iter()
+            .filter(|m| !m.name.trim().is_empty()).collect();
+        candidates.sort_by_key(|m| std::cmp::Reverse(m.name.trim().len()));
+        let rest_lower = rest.to_lowercase();
+        let mut matched = false;
+        for m in &candidates {
+            let name = m.name.trim().to_lowercase();
+            if rest_lower.starts_with(&name) {
+                let after = rest_lower[name.len()..].chars().next();
+                if after.map_or(true, |c| !c.is_alphanumeric()) {
+                    if !out.contains(&m.id) { out.push(m.id.clone()); }
+                    i += 1 + name.chars().count();
+                    matched = true;
+                    break;
+                }
+            }
+        }
+        if matched { continue; }
+        // Single token matching a first name (only if unambiguous).
+        let token: String = rest.chars()
+            .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '-')
+            .collect();
+        if !token.is_empty() {
+            let hits: Vec<&CrewMember> = crew.iter().filter(|m| {
+                m.name.split_whitespace().next()
+                    .map_or(false, |f| f.eq_ignore_ascii_case(&token))
+            }).collect();
+            if hits.len() == 1 && !out.contains(&hits[0].id) {
+                out.push(hits[0].id.clone());
+            }
+            i += 1 + token.chars().count();
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Mentions as JSON for the shell: body + crew JSON array in,
+/// JSON array of crew ids out.
+pub fn mentions_json(body: &str, crew_json: &str) -> String {
+    let crew: Vec<CrewMember> = serde_json::from_str(crew_json)
+        .unwrap_or_default();
+    serde_json::to_string(&parse_mentions(body, &crew))
+        .unwrap_or_else(|_| "[]".to_string())
+}
+
+/// What a two-way sync should do with project.json. Change is
+/// detected by content hash against the hash recorded at the last
+/// successful sync (`last_synced_hash`, empty if never synced);
+/// `updated_at` only picks the winner when both sides changed.
+/// The loser of a conflict is always preserved as a conflict copy
+/// by the shell — last-write-wins never silently destroys data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncDecision {
+    /// Nothing to do: both sides identical.
+    UpToDate,
+    /// Only local changed (or no remote yet): upload project.json.
+    Push,
+    /// Only remote changed (or no local yet): download project.json.
+    Pull,
+    /// Both changed; local is newer. Preserve the remote copy, push.
+    ConflictPushWins,
+    /// Both changed; remote is newer (or tied). Preserve the local
+    /// copy, pull.
+    ConflictPullWins,
+}
+
+impl SyncDecision {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            SyncDecision::UpToDate => "up_to_date",
+            SyncDecision::Push => "push",
+            SyncDecision::Pull => "pull",
+            SyncDecision::ConflictPushWins => "conflict_push_wins",
+            SyncDecision::ConflictPullWins => "conflict_pull_wins",
+        }
+    }
+    pub fn is_conflict(&self) -> bool {
+        matches!(self, SyncDecision::ConflictPushWins
+            | SyncDecision::ConflictPullWins)
+    }
+}
+
+pub fn decide_sync(
+    local_hash: &str,
+    remote_hash: &str,
+    last_synced_hash: &str,
+    local_updated_at: i64,
+    remote_updated_at: i64,
+) -> SyncDecision {
+    if local_hash.is_empty() && remote_hash.is_empty() {
+        return SyncDecision::UpToDate;
+    }
+    if local_hash.is_empty() { return SyncDecision::Pull; }
+    if remote_hash.is_empty() { return SyncDecision::Push; }
+    if local_hash == remote_hash { return SyncDecision::UpToDate; }
+    // Never synced but both exist and differ: that is a conflict,
+    // not a silent overwrite in either direction.
+    let local_changed = last_synced_hash.is_empty()
+        || local_hash != last_synced_hash;
+    let remote_changed = last_synced_hash.is_empty()
+        || remote_hash != last_synced_hash;
+    match (local_changed, remote_changed) {
+        (true, false) => SyncDecision::Push,
+        (false, true) => SyncDecision::Pull,
+        (false, false) => SyncDecision::UpToDate,
+        (true, true) => {
+            if local_updated_at > remote_updated_at {
+                SyncDecision::ConflictPushWins
+            } else {
+                SyncDecision::ConflictPullWins
+            }
+        }
+    }
+}
+
+/// Sync decision as a plain string for the shell.
+pub fn sync_decision_str(
+    local_hash: &str, remote_hash: &str, last_synced_hash: &str,
+    local_updated_at: i64, remote_updated_at: i64,
+) -> &'static str {
+    decide_sync(local_hash, remote_hash, last_synced_hash,
+        local_updated_at, remote_updated_at).as_str()
+}
+
+
+/// Two-hash variant used by the shell: the last sync records the
+/// local and remote hashes separately, because appending a sync
+/// event to the local activity log legitimately makes the local
+/// file differ from the remote one without either side having
+/// "changed" in a way that needs pushing or pulling.
+pub fn decide_sync_state(
+    local_hash: &str,
+    remote_hash: &str,
+    last_local_hash: &str,
+    last_remote_hash: &str,
+    local_updated_at: i64,
+    remote_updated_at: i64,
+) -> SyncDecision {
+    if local_hash.is_empty() && remote_hash.is_empty() {
+        return SyncDecision::UpToDate;
+    }
+    if local_hash.is_empty() { return SyncDecision::Pull; }
+    if remote_hash.is_empty() { return SyncDecision::Push; }
+    if local_hash == remote_hash { return SyncDecision::UpToDate; }
+    if last_local_hash.is_empty() && last_remote_hash.is_empty() {
+        // Never synced, both exist and differ: conflict.
+        return if local_updated_at > remote_updated_at {
+            SyncDecision::ConflictPushWins
+        } else {
+            SyncDecision::ConflictPullWins
+        };
+    }
+    let local_changed = local_hash != last_local_hash;
+    let remote_changed = remote_hash != last_remote_hash;
+    match (local_changed, remote_changed) {
+        (true, false) => SyncDecision::Push,
+        (false, true) => SyncDecision::Pull,
+        (false, false) => SyncDecision::UpToDate,
+        (true, true) => {
+            if local_updated_at > remote_updated_at {
+                SyncDecision::ConflictPushWins
+            } else {
+                SyncDecision::ConflictPullWins
+            }
+        }
+    }
+}
+
+/// File name for a preserved conflict copy:
+/// `project.conflict-20261220-093000-jo.json`.
+pub fn conflict_file_name(base: &str, at: i64, author_name: &str) -> String {
+    let stamp = format_utc(at).replace('-', "").replace(' ', "-")
+        .replace(':', "");
+    let who = sanitize_segment(&author_name.to_lowercase());
+    match base.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() && !ext.is_empty() =>
+            format!("{stem}.conflict-{stamp}-{who}.{ext}"),
+        _ => format!("{base}.conflict-{stamp}-{who}"),
+    }
+}
+
+/// Validate the entry list of an export/backup zip before anything
+/// is extracted. Rejects absolute paths, `..` traversal, backslash
+/// or drive-letter paths and duplicates, and requires the entries
+/// the format promises: a project zip carries `project.json` plus
+/// `sitecam-manifest.json`; a backup carries `sitecam-backup.json`
+/// and at least one `projects/<id>/project.json`.
+pub fn validate_zip_entries(entries: &[String], kind: &str)
+    -> Result<(), String> {
+    let mut seen = std::collections::HashSet::new();
+    for entry in entries {
+        let e = entry.trim();
+        if e.is_empty() { continue; }
+        if e.starts_with('/') || e.starts_with('\\') || e.contains('\\')
+            || e.contains(':') {
+            return Err(format!("unsafe zip entry: {entry}"));
+        }
+        if e.split('/').any(|seg| seg == ".." || seg == ".") {
+            return Err(format!("unsafe zip entry: {entry}"));
+        }
+        if !seen.insert(e.to_string()) {
+            return Err(format!("duplicate zip entry: {entry}"));
+        }
+    }
+    match kind {
+        "backup" => {
+            if !seen.contains("sitecam-backup.json") {
+                return Err("not a SiteCam backup (no sitecam-backup.json)"
+                    .into());
+            }
+            let has_project = seen.iter().any(|e| {
+                let parts: Vec<&str> = e.split('/').collect();
+                parts.len() == 3 && parts[0] == "projects"
+                    && parts[2] == "project.json"
+            });
+            if !has_project {
+                return Err("backup contains no projects".into());
+            }
+        }
+        _ => {
+            if !seen.contains("project.json") {
+                return Err("not a SiteCam project export (no project.json)"
+                    .into());
+            }
+            if !seen.contains("sitecam-manifest.json") {
+                return Err(
+                    "not a SiteCam project export (no sitecam-manifest.json)"
+                    .into());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Zip validation for the shell: entries JSON array + kind in,
+/// `{"ok":true}` or `{"ok":false,"error":"..."}` out.
+pub fn zip_validation_json(entries_json: &str, kind: &str) -> String {
+    let entries: Vec<String> = match serde_json::from_str(entries_json) {
+        Ok(v) => v,
+        Err(e) => return serde_json::json!({
+            "ok": false, "error": format!("bad entry list: {e}") }).to_string(),
+    };
+    match validate_zip_entries(&entries, kind) {
+        Ok(()) => serde_json::json!({ "ok": true }).to_string(),
+        Err(e) => serde_json::json!({ "ok": false, "error": e }).to_string(),
+    }
+}
+
+/// One row of an integrity check: a capture's recorded hash against
+/// the hash of the file now on disk (`actual` None = file missing).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IntegrityEntry {
+    pub capture_id: String,
+    pub file_name: String,
+    pub expected: String,
+    pub actual: Option<String>,
+    /// "ok" | "mismatch" | "missing" | "no_hash" | "removed"
+    /// (original deleted after confirmed upload — not a failure).
+    pub status: String,
+}
+
+pub fn integrity_report(
+    project: &Project,
+    actual_hashes: &std::collections::HashMap<String, String>,
+) -> Vec<IntegrityEntry> {
+    project.captures.iter().map(|c| {
+        let status = if c.original_removed {
+            "removed"
+        } else if c.sha256.trim().is_empty() {
+            "no_hash"
+        } else {
+            match actual_hashes.get(&c.file_name) {
+                None => "missing",
+                Some(actual) if actual.eq_ignore_ascii_case(c.sha256.trim()) =>
+                    "ok",
+                Some(_) => "mismatch",
+            }
+        };
+        IntegrityEntry {
+            capture_id: c.id.clone(),
+            file_name: c.file_name.clone(),
+            expected: c.sha256.clone(),
+            actual: actual_hashes.get(&c.file_name).cloned(),
+            status: status.to_string(),
+        }
+    }).collect()
+}
+
+/// Integrity report as JSON: project JSON + `{file_name: sha256}`
+/// map of what is actually on disk in, `{entries, ok, mismatch,
+/// missing, no_hash, removed}` out.
+pub fn integrity_report_json(project_json: &str, hashes_json: &str) -> String {
+    let project = match Project::from_json(project_json) {
+        Ok(p) => p,
+        Err(e) => return serde_json::json!({
+            "entries": [], "error": format!("bad project JSON: {e}") })
+            .to_string(),
+    };
+    let hashes: std::collections::HashMap<String, String> =
+        serde_json::from_str(hashes_json).unwrap_or_default();
+    let entries = integrity_report(&project, &hashes);
+    let count = |status: &str| entries.iter()
+        .filter(|e| e.status == status).count();
+    serde_json::json!({
+        "entries": entries,
+        "ok": count("ok"),
+        "mismatch": count("mismatch"),
+        "missing": count("missing"),
+        "no_hash": count("no_hash"),
+        "removed": count("removed"),
+    }).to_string()
+}
+
+/// One entry of a remote folder listing (WebDAV PROPFIND or S3
+/// ListObjectsV2), reduced to what sync needs.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RemoteEntry {
+    /// Full href (WebDAV) or key (S3), percent-decoded for WebDAV.
+    pub path: String,
+    /// Final path segment.
+    pub name: String,
+    pub is_dir: bool,
+    pub size: i64,
+}
+
+fn xml_unescape(s: &str) -> String {
+    s.replace("&lt;", "<").replace("&gt;", ">")
+        .replace("&quot;", "\"").replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
+/// Text of the first `<prefix:tag>...</prefix:tag>` (any namespace
+/// prefix, or none) inside `block`.
+fn xml_tag_text(block: &str, tag: &str) -> Option<String> {
+    let lower = block.to_lowercase();
+    let mut search_from = 0;
+    loop {
+        let open = lower[search_from..].find('<')? + search_from;
+        let close_angle = lower[open..].find('>')? + open;
+        let raw_name = &block[open + 1..close_angle];
+        let name = raw_name.trim().trim_end_matches('/')
+            .rsplit(':').next().unwrap_or("")
+            .split_whitespace().next().unwrap_or("");
+        if name.eq_ignore_ascii_case(tag) && !raw_name.starts_with('/') {
+            if raw_name.trim_end().ends_with('/') {
+                return Some(String::new());
+            }
+            let end_tag = format!("</{}", &block[open + 1..close_angle]
+                .trim().split_whitespace().next().unwrap_or(""));
+            let end = lower[close_angle..].find(&end_tag.to_lowercase())?
+                + close_angle;
+            return Some(xml_unescape(
+                block[close_angle + 1..end].trim()));
+        }
+        search_from = close_angle + 1;
+    }
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3])
+                .unwrap_or("");
+            if let Ok(v) = u8::from_str_radix(hex, 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Parse a WebDAV PROPFIND `multistatus` body. Namespace prefixes
+/// vary by server (d:, D:, none) and are ignored. Hrefs are
+/// percent-decoded; a trailing slash or a `collection`
+/// resourcetype marks a directory.
+pub fn parse_webdav_listing(xml: &str) -> Vec<RemoteEntry> {
+    let lower = xml.to_lowercase();
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some(rel) = lower[from..].find("response") {
+        // Find the start of this <...:response> element.
+        let tag_pos = from + rel;
+        let Some(open_rel) = lower[..tag_pos].rfind('<') else { break };
+        // Skip closing tags.
+        if lower[open_rel..].starts_with("</") {
+            from = tag_pos + "response".len();
+            continue;
+        }
+        // Closing tag is </prefix:response> — find the next
+        // "response>" after this opening tag ends.
+        let Some(open_end_rel) = lower[tag_pos..].find('>') else { break };
+        let search_from = tag_pos + open_end_rel + 1;
+        let Some(end_rel) = lower[search_from..].find("response>") else {
+            break;
+        };
+        let block_end = search_from + end_rel + "response>".len();
+        let block = &xml[open_rel..block_end];
+        from = block_end;
+        let Some(href) = xml_tag_text(block, "href") else { continue };
+        let path = percent_decode(href.trim());
+        if path.is_empty() { continue; }
+        let is_dir = path.ends_with('/')
+            || xml_tag_text(block, "resourcetype")
+                .map_or(false, |_| block.to_lowercase().contains("collection"));
+        let trimmed = path.trim_end_matches('/');
+        let name = trimmed.rsplit('/').next().unwrap_or("").to_string();
+        let size = xml_tag_text(block, "getcontentlength")
+            .and_then(|v| v.trim().parse::<i64>().ok()).unwrap_or(-1);
+        out.push(RemoteEntry { path, name, is_dir, size });
+    }
+    out
+}
+
+/// Parse an S3 ListObjectsV2 body: `Contents` keys plus
+/// `CommonPrefixes` (directories when a delimiter was used).
+pub fn parse_s3_listing(xml: &str) -> Vec<RemoteEntry> {
+    let mut out = Vec::new();
+    for (tag, is_dir) in [("Contents", false), ("CommonPrefixes", true)] {
+        let open = format!("<{tag}>");
+        let close = format!("</{tag}>");
+        let mut from = 0;
+        while let Some(rel) = xml[from..].find(&open) {
+            let start = from + rel + open.len();
+            let Some(end_rel) = xml[start..].find(&close) else { break };
+            let block = &xml[start..start + end_rel];
+            from = start + end_rel + close.len();
+            let key_tag = if is_dir { "Prefix" } else { "Key" };
+            let Some(key) = xml_tag_text(block, key_tag) else { continue };
+            let path = key.trim().to_string();
+            if path.is_empty() { continue; }
+            let trimmed = path.trim_end_matches('/');
+            let name = trimmed.rsplit('/').next().unwrap_or("").to_string();
+            let size = if is_dir { -1 } else {
+                xml_tag_text(block, "Size")
+                    .and_then(|v| v.trim().parse::<i64>().ok())
+                    .unwrap_or(-1)
+            };
+            out.push(RemoteEntry {
+                path, name, is_dir: is_dir || key.ends_with('/'), size });
+        }
+    }
+    out
+}
+
+pub fn webdav_listing_json(xml: &str) -> String {
+    serde_json::to_string(&parse_webdav_listing(xml))
+        .unwrap_or_else(|_| "[]".to_string())
+}
+
+pub fn s3_listing_json(xml: &str) -> String {
+    serde_json::to_string(&parse_s3_listing(xml))
+        .unwrap_or_else(|_| "[]".to_string())
+}
+
+/// Percent-encode one URL path segment (RFC 3986 unreserved kept).
+pub fn percent_encode_segment(segment: &str) -> String {
+    let mut out = String::new();
+    for b in segment.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9'
+            | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// The shareable URL of a file on the user's own server. For S3 the
+/// bucket is part of the path (path-style, as uploads use). Whether
+/// the link opens for anyone else depends entirely on how the user
+/// has configured their server — SiteCam cannot make a private
+/// server public, and says so in the UI.
+pub fn server_file_url(
+    server_type: &str, endpoint: &str, bucket: &str, key: &str,
+) -> String {
+    let base = endpoint.trim().trim_end_matches('/');
+    let encoded_key = key.split('/')
+        .map(percent_encode_segment).collect::<Vec<_>>().join("/");
+    if server_type == "s3" && !bucket.trim().is_empty() {
+        format!("{base}/{}/{encoded_key}",
+            percent_encode_segment(bucket.trim()))
+    } else {
+        format!("{base}/{encoded_key}")
+    }
+}
+
+/// Human storage size: `512 B`, `12.4 KB`, `3.1 MB`, `1.2 GB`.
+pub fn format_bytes(bytes: i64) -> String {
+    if bytes < 0 { return "unknown".to_string(); }
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1000.0 && unit < UNITS.len() - 1 {
+        value /= 1000.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
     }
 }
 
@@ -1744,6 +2530,145 @@ mod jni_bridge {
     ) -> jstring {
         to_jstring(&mut env, &format_qty(qty_milli))
     }
+    #[no_mangle]
+    pub extern "system" fn Java_io_github_hitduress67_sitecam_Native_mentionsJson(
+        mut env: JNIEnv, _class: JClass, body: JString, crew_json: JString,
+    ) -> jstring {
+        let body = from_jstring(&mut env, &body);
+        let crew = from_jstring(&mut env, &crew_json);
+        to_jstring(&mut env, &mentions_json(&body, &crew))
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_io_github_hitduress67_sitecam_Native_syncDecision(
+        mut env: JNIEnv, _class: JClass,
+        local_hash: JString, remote_hash: JString,
+        last_synced_hash: JString,
+        local_updated_at: i64, remote_updated_at: i64,
+    ) -> jstring {
+        let local = from_jstring(&mut env, &local_hash);
+        let remote = from_jstring(&mut env, &remote_hash);
+        let last = from_jstring(&mut env, &last_synced_hash);
+        to_jstring(&mut env, sync_decision_str(&local, &remote, &last,
+            local_updated_at, remote_updated_at))
+    }
+
+
+    #[no_mangle]
+    #[allow(clippy::too_many_arguments)]
+    pub extern "system" fn Java_io_github_hitduress67_sitecam_Native_syncDecisionState(
+        mut env: JNIEnv, _class: JClass,
+        local_hash: JString, remote_hash: JString,
+        last_local_hash: JString, last_remote_hash: JString,
+        local_updated_at: i64, remote_updated_at: i64,
+    ) -> jstring {
+        let local = from_jstring(&mut env, &local_hash);
+        let remote = from_jstring(&mut env, &remote_hash);
+        let last_local = from_jstring(&mut env, &last_local_hash);
+        let last_remote = from_jstring(&mut env, &last_remote_hash);
+        to_jstring(&mut env, decide_sync_state(&local, &remote,
+            &last_local, &last_remote,
+            local_updated_at, remote_updated_at).as_str())
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_io_github_hitduress67_sitecam_Native_conflictFileName(
+        mut env: JNIEnv, _class: JClass,
+        base: JString, at: i64, author: JString,
+    ) -> jstring {
+        let base = from_jstring(&mut env, &base);
+        let author = from_jstring(&mut env, &author);
+        to_jstring(&mut env, &conflict_file_name(&base, at, &author))
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_io_github_hitduress67_sitecam_Native_zipValidationJson(
+        mut env: JNIEnv, _class: JClass,
+        entries_json: JString, kind: JString,
+    ) -> jstring {
+        let entries = from_jstring(&mut env, &entries_json);
+        let kind = from_jstring(&mut env, &kind);
+        to_jstring(&mut env, &zip_validation_json(&entries, &kind))
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_io_github_hitduress67_sitecam_Native_integrityReportJson(
+        mut env: JNIEnv, _class: JClass,
+        project_json: JString, hashes_json: JString,
+    ) -> jstring {
+        let project = from_jstring(&mut env, &project_json);
+        let hashes = from_jstring(&mut env, &hashes_json);
+        to_jstring(&mut env, &integrity_report_json(&project, &hashes))
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_io_github_hitduress67_sitecam_Native_webdavListingJson(
+        mut env: JNIEnv, _class: JClass, xml: JString,
+    ) -> jstring {
+        let xml = from_jstring(&mut env, &xml);
+        to_jstring(&mut env, &webdav_listing_json(&xml))
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_io_github_hitduress67_sitecam_Native_s3ListingJson(
+        mut env: JNIEnv, _class: JClass, xml: JString,
+    ) -> jstring {
+        let xml = from_jstring(&mut env, &xml);
+        to_jstring(&mut env, &s3_listing_json(&xml))
+    }
+
+    #[no_mangle]
+    #[allow(clippy::too_many_arguments)]
+    pub extern "system" fn Java_io_github_hitduress67_sitecam_Native_sigv4AuthorizationQuery(
+        mut env: JNIEnv, _class: JClass,
+        method: JString, host: JString, canonical_uri: JString,
+        canonical_query: JString, region: JString, access_key: JString,
+        secret_key: JString, payload_sha256_hex: JString,
+        amz_date: JString, date: JString,
+    ) -> jstring {
+        let auth = sigv4_authorization_query(
+            &from_jstring(&mut env, &method),
+            &from_jstring(&mut env, &host),
+            &from_jstring(&mut env, &canonical_uri),
+            &from_jstring(&mut env, &canonical_query),
+            &from_jstring(&mut env, &region),
+            &from_jstring(&mut env, &access_key),
+            &from_jstring(&mut env, &secret_key),
+            &from_jstring(&mut env, &payload_sha256_hex),
+            &from_jstring(&mut env, &amz_date),
+            &from_jstring(&mut env, &date),
+        );
+        to_jstring(&mut env, &auth)
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_io_github_hitduress67_sitecam_Native_serverFileUrl(
+        mut env: JNIEnv, _class: JClass,
+        server_type: JString, endpoint: JString,
+        bucket: JString, key: JString,
+    ) -> jstring {
+        let server_type = from_jstring(&mut env, &server_type);
+        let endpoint = from_jstring(&mut env, &endpoint);
+        let bucket = from_jstring(&mut env, &bucket);
+        let key = from_jstring(&mut env, &key);
+        to_jstring(&mut env,
+            &server_file_url(&server_type, &endpoint, &bucket, &key))
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_io_github_hitduress67_sitecam_Native_formatBytes(
+        mut env: JNIEnv, _class: JClass, bytes: i64,
+    ) -> jstring {
+        to_jstring(&mut env, &format_bytes(bytes))
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_io_github_hitduress67_sitecam_Native_initials(
+        mut env: JNIEnv, _class: JClass, name: JString,
+    ) -> jstring {
+        let name = from_jstring(&mut env, &name);
+        to_jstring(&mut env, &initials_of(&name))
+    }
 }
 
 
@@ -1773,19 +2698,24 @@ mod tests {
             document_text: String::new(),
             codes: Vec::new(),
             measurements: Vec::new(),
+            author_id: String::new(),
+            author_name: String::new(),
+            thumbnail_file: String::new(),
+            original_removed: false,
         });
         p.checklist.push(ChecklistItem {
             id: "k1".into(),
             label: "Isolate water".into(),
             done: true,
             done_at: Some(1_767_225_600),
+            done_by: String::new(),
         });
         p
     }
 
     #[test]
     fn version_string_names_release() {
-        assert_eq!(version_string(), "SiteCam 0.4.0 \"Reports\" (core)");
+        assert_eq!(version_string(), "SiteCam 0.5.0 \"Crew\" (core)");
     }
 
     #[test]
@@ -2163,6 +3093,7 @@ mod tests {
             tax_rate_bps: 2000, discount_minor: 0,
             bank_details: "Sort code 00-00-00".into(), notes: String::new(),
             signoff_id: String::new(), created_at: 0,
+            author_id: String::new(), author_name: String::new(),
         }
     }
 
@@ -2369,5 +3300,258 @@ mod tests {
         p2.remove_capture("c1");
         assert!(!p2.forms[0].items[0].done);
         assert!(p2.forms[0].items[0].photo_capture_id.is_empty());
+    }
+
+    fn crew_member(id: &str, name: &str, role: &str) -> CrewMember {
+        CrewMember { id: id.into(), name: name.into(), role: role.into(),
+            colour: "#0055AA".into(), created_at: 0 }
+    }
+
+    #[test]
+    fn crew_roles_initials_and_colour() {
+        let admin = crew_member("a", "Jo Smith", "admin");
+        assert!(admin.is_admin() && admin.can_write());
+        assert_eq!(admin.initials(), "JS");
+        let viewer = crew_member("v", "client", "client-viewer");
+        assert!(viewer.is_viewer() && !viewer.can_write());
+        assert_eq!(viewer.initials(), "C");
+        assert_eq!(crew_member("x", "  ", "boss").role_name(), "crew");
+        assert_eq!(initials_of(""), "?");
+        let mut bad = crew_member("b", "Bo", "crew");
+        bad.colour = "red".into();
+        assert_eq!(bad.colour_valid(), "#E08A3C");
+    }
+
+    #[test]
+    fn mentions_resolve_names_quoted_first_and_unknown() {
+        let crew = vec![
+            crew_member("jo", "Jo Smith", "admin"),
+            crew_member("jane", "Jane Smith", "crew"),
+            crew_member("sam", "Sam", "crew"),
+        ];
+        // Full name (longest), first name, quoted, duplicates, unknown,
+        // and an email-like token that is not a mention.
+        let ids = parse_mentions(
+            "@Jo Smith and @sam please check; @\"Jane Smith\" too. \
+             @Jo again, @nobody, mail jo@sam.example",
+            &crew);
+        assert_eq!(ids, ["jo", "sam", "jane"]);
+        // Ambiguous first name resolves to nobody.
+        let crew2 = vec![crew_member("1", "Jo A", "crew"),
+                         crew_member("2", "Jo B", "crew")];
+        assert!(parse_mentions("@Jo hi", &crew2).is_empty());
+        assert_eq!(mentions_json("@Sam hi",
+            &serde_json::to_string(&crew).unwrap()), "[\"sam\"]");
+    }
+
+    #[test]
+    fn comments_feed_and_activity_cap() {
+        let mut p = sample();
+        p.crew.push(crew_member("jo", "Jo Smith", "admin"));
+        p.comments.push(Comment { id: "m2".into(), capture_id: "c1".into(),
+            author_id: "jo".into(), author_name: "Jo Smith".into(),
+            body: "second".into(), created_at: 20, edited_at: 0,
+            mentions: Vec::new() });
+        p.comments.push(Comment { id: "m1".into(), capture_id: "c1".into(),
+            author_id: "jo".into(), author_name: "Jo Smith".into(),
+            body: "first".into(), created_at: 10, edited_at: 15,
+            mentions: vec!["jo".into()] });
+        p.comments.push(Comment { id: "m3".into(), capture_id: String::new(),
+            author_id: String::new(), author_name: "Sam".into(),
+            body: "project note".into(), created_at: 30, edited_at: 0,
+            mentions: Vec::new() });
+        let thread: Vec<&str> = p.comments_for("c1").iter()
+            .map(|c| c.body.as_str()).collect();
+        assert_eq!(thread, ["first", "second"]);
+        assert_eq!(p.comments_for("").len(), 1);
+        for i in 0..505 {
+            p.log_activity(ActivityEvent { id: format!("e{i}"),
+                kind: "capture".into(), actor_id: String::new(),
+                actor_name: "Jo".into(), detail: format!("event {i}"),
+                capture_id: String::new(), created_at: i });
+        }
+        assert_eq!(p.activity.len(), 500);
+        assert_eq!(p.feed_newest_first()[0].detail, "event 504");
+        // Report shows comments + author, client hides activity.
+        p.captures[0].author_name = "Jo Smith".into();
+        let html = report_html(&p);
+        for needle in ["By Jo Smith", "first", "project note",
+                       "Activity", "event 504"] {
+            assert!(html.contains(needle), "missing {needle}");
+        }
+        let client = report_html_with_options(&p, &ReportOptions {
+            template: "client".into(), ..ReportOptions::default() });
+        assert!(client.contains("project note"));
+        assert!(!client.contains("event 504"));
+        // Deleting a capture removes its comments, keeps project ones.
+        p.remove_capture("c1");
+        assert!(p.comments_for("c1").is_empty());
+        assert_eq!(p.comments_for("").len(), 1);
+        // Old JSON defaults the 0.5 collections.
+        let old = Project::from_json(
+            r#"{"id":"x","name":"Old","created_at":0}"#).unwrap();
+        assert!(old.crew.is_empty() && old.comments.is_empty()
+            && old.activity.is_empty() && old.updated_at == 0);
+    }
+
+    #[test]
+    fn sync_decision_matrix() {
+        use SyncDecision::*;
+        assert_eq!(decide_sync("", "", "", 0, 0), UpToDate);
+        assert_eq!(decide_sync("a", "", "", 1, 0), Push);
+        assert_eq!(decide_sync("", "b", "", 0, 1), Pull);
+        assert_eq!(decide_sync("a", "a", "z", 1, 2), UpToDate);
+        // Only one side changed since last sync.
+        assert_eq!(decide_sync("a", "z", "z", 5, 1), Push);
+        assert_eq!(decide_sync("z", "b", "z", 1, 5), Pull);
+        // Both changed: newer wins, tie goes to remote, both conflict.
+        assert_eq!(decide_sync("a", "b", "z", 9, 5), ConflictPushWins);
+        assert_eq!(decide_sync("a", "b", "z", 5, 9), ConflictPullWins);
+        assert_eq!(decide_sync("a", "b", "z", 5, 5), ConflictPullWins);
+        // Never synced, both exist and differ: conflict, not overwrite.
+        assert_eq!(decide_sync("a", "b", "", 9, 5), ConflictPushWins);
+        assert!(decide_sync("a", "b", "z", 9, 5).is_conflict());
+        assert_eq!(sync_decision_str("a", "z", "z", 1, 1), "push");
+        assert_eq!(conflict_file_name("project.json", 1_767_225_600, "Jo Smith"),
+            "project.conflict-20260101-000000-jo-smith.json");
+    }
+
+    #[test]
+    fn zip_validation_accepts_and_rejects() {
+        let ok: Vec<String> = ["sitecam-manifest.json", "project.json",
+            "IMG_1.jpg", "IMG_1.jpg.json"].iter().map(|s| s.to_string())
+            .collect();
+        assert!(validate_zip_entries(&ok, "project").is_ok());
+        for bad in [
+            vec!["project.json", "sitecam-manifest.json", "../evil"],
+            vec!["project.json", "sitecam-manifest.json", "/abs/path"],
+            vec!["project.json", "sitecam-manifest.json", "a\\b"],
+            vec!["project.json", "project.json", "sitecam-manifest.json"],
+            vec!["IMG_1.jpg"],
+        ] {
+            let entries: Vec<String> =
+                bad.iter().map(|s| s.to_string()).collect();
+            assert!(validate_zip_entries(&entries, "project").is_err(),
+                "should reject {bad:?}");
+        }
+        let backup: Vec<String> = ["sitecam-backup.json",
+            "projects/p1/project.json", "projects/p1/IMG_1.jpg"]
+            .iter().map(|s| s.to_string()).collect();
+        assert!(validate_zip_entries(&backup, "backup").is_ok());
+        assert!(validate_zip_entries(&backup, "project").is_err());
+        let json = zip_validation_json(
+            r#"["project.json","sitecam-manifest.json"]"#, "project");
+        assert!(json.contains("\"ok\":true"), "{json}");
+    }
+
+    #[test]
+    fn integrity_report_statuses() {
+        let mut p = sample();
+        let mut missing = p.captures[0].clone();
+        missing.id = "c2".into();
+        missing.file_name = "IMG_2.jpg".into();
+        let mut removed = p.captures[0].clone();
+        removed.id = "c3".into();
+        removed.file_name = "IMG_3.jpg".into();
+        removed.original_removed = true;
+        let mut no_hash = p.captures[0].clone();
+        no_hash.id = "c4".into();
+        no_hash.file_name = "IMG_4.jpg".into();
+        no_hash.sha256 = String::new();
+        p.captures.extend([missing, removed, no_hash]);
+        let mut hashes = std::collections::HashMap::new();
+        hashes.insert("IMG_1.jpg".to_string(), sha256_hex(b"fake-jpeg"));
+        hashes.insert("IMG_4.jpg".to_string(), sha256_hex(b"whatever"));
+        let report = integrity_report(&p, &hashes);
+        let statuses: Vec<&str> = report.iter()
+            .map(|e| e.status.as_str()).collect();
+        assert_eq!(statuses, ["ok", "missing", "removed", "no_hash"]);
+        // Tampered file is a mismatch.
+        hashes.insert("IMG_1.jpg".to_string(), sha256_hex(b"tampered"));
+        assert_eq!(integrity_report(&p, &hashes)[0].status, "mismatch");
+        let json = integrity_report_json(&p.to_json().unwrap(),
+            &serde_json::to_string(&hashes).unwrap());
+        assert!(json.contains("\"mismatch\":1"), "{json}");
+        assert!(json.contains("\"removed\":1"), "{json}");
+    }
+
+    #[test]
+    fn webdav_and_s3_listing_parsing() {
+        let dav = r#"<?xml version="1.0"?>
+        <d:multistatus xmlns:d="DAV:">
+          <d:response><d:href>/dav/Kitchen%20refit/</d:href>
+            <d:propstat><d:prop><d:resourcetype><d:collection/>
+            </d:resourcetype></d:prop></d:propstat></d:response>
+          <d:response><d:href>/dav/Kitchen%20refit/project.json</d:href>
+            <d:propstat><d:prop><d:getcontentlength>1234</d:getcontentlength>
+            <d:resourcetype/></d:prop></d:propstat></d:response>
+        </d:multistatus>"#;
+        let entries = parse_webdav_listing(dav);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].name, "Kitchen refit");
+        assert!(entries[0].is_dir);
+        assert_eq!(entries[1].name, "project.json");
+        assert!(!entries[1].is_dir);
+        assert_eq!(entries[1].size, 1234);
+
+        let s3 = r#"<?xml version="1.0"?>
+        <ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+          <CommonPrefixes><Prefix>Kitchen-refit/</Prefix></CommonPrefixes>
+          <Contents><Key>Kitchen-refit/project.json</Key>
+            <Size>4321</Size></Contents>
+          <Contents><Key>Kitchen-refit/2026-12-20/IMG_1.jpg</Key>
+            <Size>999</Size></Contents>
+        </ListBucketResult>"#;
+        let entries = parse_s3_listing(s3);
+        assert_eq!(entries.len(), 3);
+        assert!(entries.iter().any(|e| e.is_dir
+            && e.path == "Kitchen-refit/"));
+        assert!(entries.iter().any(|e| e.name == "project.json"
+            && e.size == 4321));
+        assert!(webdav_listing_json(dav).contains("Kitchen refit"));
+        assert!(s3_listing_json(s3).contains("IMG_1.jpg"));
+    }
+
+    #[test]
+    fn sigv4_query_signing_and_share_urls() {
+        // Empty query must reproduce the pre-0.5 signature exactly.
+        let plain = sigv4_authorization("GET", "example.com", "/bucket",
+            "us-east-1", "AKID", "secret", &sha256_hex(b""),
+            "20261220T090000Z", "20261220");
+        let empty_query = sigv4_authorization_query("GET", "example.com",
+            "/bucket", "", "us-east-1", "AKID", "secret",
+            &sha256_hex(b""), "20261220T090000Z", "20261220");
+        assert_eq!(plain, empty_query);
+        let listed = sigv4_authorization_query("GET", "example.com",
+            "/bucket", "delimiter=%2F&list-type=2", "us-east-1", "AKID",
+            "secret", &sha256_hex(b""), "20261220T090000Z", "20261220");
+        assert_ne!(plain, listed);
+        assert!(listed.starts_with("AWS4-HMAC-SHA256 Credential=AKID/"));
+
+        assert_eq!(server_file_url("webdav", "https://dav.example.com/files/",
+            "", "Kitchen refit/2026-12-20/IMG 1.jpg"),
+            "https://dav.example.com/files/Kitchen%20refit/2026-12-20/IMG%201.jpg");
+        assert_eq!(server_file_url("s3", "https://minio.example.com:9000",
+            "site photos", "Kitchen/project.json"),
+            "https://minio.example.com:9000/site%20photos/Kitchen/project.json");
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(12_400), "12.4 KB");
+        assert_eq!(format_bytes(3_100_000), "3.1 MB");
+        assert_eq!(format_bytes(-1), "unknown");
+    }
+
+    #[test]
+    fn sync_decision_state_two_hashes() {
+        use SyncDecision::*;
+        // Local activity-log append after a pull: local differs from
+        // remote but neither side changed since the recorded state.
+        assert_eq!(decide_sync_state("l2", "r1", "l2", "r1", 5, 5),
+            UpToDate);
+        assert_eq!(decide_sync_state("l3", "r1", "l2", "r1", 6, 5), Push);
+        assert_eq!(decide_sync_state("l2", "r2", "l2", "r1", 5, 6), Pull);
+        assert_eq!(decide_sync_state("l3", "r2", "l2", "r1", 9, 6),
+            ConflictPushWins);
+        assert_eq!(decide_sync_state("a", "b", "", "", 1, 9),
+            ConflictPullWins);
     }
 }

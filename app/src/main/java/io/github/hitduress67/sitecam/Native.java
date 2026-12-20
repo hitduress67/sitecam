@@ -65,4 +65,43 @@ public final class Native {
     /** Server layout key: {@code <Project>/<YYYY-MM-DD>/<file>}. */
     public static native String uploadKey(String projectName, long takenAtSeconds,
             String fileName);
+
+    /** Crew ids @mentioned in a comment body (crew JSON array in). */
+    public static native String mentionsJson(String body, String crewJson);
+
+    /** Sync decision: up_to_date|push|pull|conflict_push_wins|conflict_pull_wins. */
+    public static native String syncDecision(String localHash, String remoteHash,
+            String lastSyncedHash, long localUpdatedAt, long remoteUpdatedAt);
+
+    public static native String conflictFileName(String base, long at, String author);
+
+    /** {"ok":true} or {"ok":false,"error":...} for a zip entry list. */
+    public static native String zipValidationJson(String entriesJson, String kind);
+
+    /** Integrity summary JSON for a project + {file_name: sha256} map. */
+    public static native String integrityReportJson(String projectJson, String hashesJson);
+
+    /** RemoteEntry JSON array parsed from a WebDAV PROPFIND body. */
+    public static native String webdavListingJson(String xml);
+
+    /** RemoteEntry JSON array parsed from an S3 ListObjectsV2 body. */
+    public static native String s3ListingJson(String xml);
+
+    /** SigV4 Authorization with a canonical query string (S3 listing). */
+    public static native String sigv4AuthorizationQuery(String method, String host,
+            String canonicalUri, String canonicalQuery, String region,
+            String accessKey, String secretKey, String payloadSha256Hex,
+            String amzDate, String date);
+
+    /** Shareable URL of a file on the user's own server. */
+    public static native String serverFileUrl(String serverType, String endpoint,
+            String bucket, String key);
+
+    public static native String formatBytes(long bytes);
+
+    public static native String initials(String name);
+    /** Two-hash sync decision (local/remote hashes at last sync). */
+    public static native String syncDecisionState(String localHash, String remoteHash,
+            String lastLocalHash, String lastRemoteHash,
+            long localUpdatedAt, long remoteUpdatedAt);
 }

@@ -16,7 +16,7 @@ only network traffic SiteCam ever makes is to the endpoint you
 configure in Server settings. Until you configure one, everything
 stays on the phone and the app works fully offline.
 
-## What it does (0.4.0 "Reports")
+## What it does (0.5.0 "Crew")
 
 - **Projects** — one per job, with client and site address.
 - **Your server, auto-upload** — configure a WebDAV, S3-compatible or
@@ -79,6 +79,51 @@ stays on the phone and the app works fully offline.
 - **Signature sign-off** — draw a signature, add the signer's name,
   attach it to the project or an invoice/estimate; it appears in
   reports and invoice documents.
+- **Crew & roles** — local profiles (name, colour/initials, admin /
+  crew / client-viewer) with a current-user switcher. Captures,
+  comments, forms and invoices are stamped with their author;
+  viewers are read-only, only admins manage crew/server settings
+  and delete. There are no SiteCam accounts: profiles live on the
+  phone and travel as a snapshot inside each project on your
+  server. Roles gate the phone's screens, not server access —
+  anyone who can write to your server folder can write files there.
+- **Comments, @mentions & feed** — comment on captures or the
+  project (edit/delete your own, admins any), `@Name` mentions
+  resolve against the crew list, and every project has an activity
+  feed: captures, comments, checklist ticks, forms completed,
+  invoices sent, uploads, syncs and shares.
+- **Two-way sync with your server** — WebDAV (PROPFIND/GET/PUT) and
+  S3-compatible (ListObjectsV2 signed GET) sync `project.json` plus
+  capture files through the same `<Project>/` folder uploads use.
+  Download shared projects other phones put there, sync manually or
+  automatically when a project opens, and see per-project sync
+  status. Conflicts are last-write-wins by modification time,
+  detected by content hash — and the losing copy is always
+  preserved locally and in `<Project>/conflicts/` on the server,
+  with a notice, never silently lost. HTTPS-PUT endpoints are
+  write-only, so sync needs WebDAV or S3 (uploads/share links
+  still work over HTTPS PUT).
+- **Client updates & share links** — generate a branded
+  client-update page, upload it to `<Project>/client-update.html`
+  on your server, and share its URL; same for individual captures,
+  reports, invoices and the project folder. The link only opens
+  for the recipient if your server lets them in (public/shared
+  folder or their own login) — SiteCam has no cloud to host it.
+- **Background uploads & notifications** — the upload queue drains
+  in a foreground service (dataSync type, ongoing notification) so
+  it survives leaving the app, with local notifications for upload
+  complete/failed and sync results. Notification permission is
+  optional; denied just means no notifications.
+- **Export, backup & storage** — export a project zip or back up
+  everything (projects, crew, templates, logo) through the system
+  file picker; import/restore validates the zip in the core and
+  never overwrites (colliding ids import as copies). Server
+  credentials are never in a backup — they are encrypted with a
+  key bound to the phone. Integrity check re-hashes captures
+  against their capture-time hashes; storage view shows usage per
+  project and can delete local originals whose upload is confirmed
+  (metadata + thumbnail stay, original remains on your server and
+  can be re-downloaded explicitly).
 - **No middleman** — no sign-up, no subscription, no tracking, no
   default cloud. The `INTERNET` permission exists solely to reach the
   server you configure.
@@ -103,9 +148,11 @@ unencrypted, and the app warns when you save one. Credentials are
 stored encrypted via AndroidKeyStore (AES-GCM) and are never logged.
 
 Known limits, honestly: HTML reports reference capture files by
-name (PDF embeds them), uploads run while the app process is alive
-(the queue persists across restarts and resumes on next open; there
-is no background service yet), video captures carry their stamp in
+name (PDF embeds them; the client-update page rewrites references
+to the server date folders), two-way sync is whole-project
+last-write-wins (no per-field merge — conflict copies are the
+safety net), share links depend on your server's access rules,
+video captures carry their stamp in
 metadata and reports rather than burned into frames, very large files
 are hashed/uploaded from memory on the S3 path, document crop is
 rectangular with no perspective correction or OCR, barcode scanning
@@ -121,7 +168,8 @@ device; placeholder images would not be honest.
 - `core/` — Rust crate (`sitecam-core`): domain model, stamp
   formatting, integrity hashing, SigV4 signing, upload paths,
   report filtering/templates and HTML generation, form validation,
-  money/invoice totals, unit tests.
+  money/invoice totals, crew/mentions, sync conflict decisions,
+  zip validation, WebDAV/S3 listing parsers, unit tests.
 - `app/` — thin Android shell (Java, programmatic UI)
   calling the Rust core over JNI.
 - No Gradle. `build.sh` runs cargo → aapt2 → javac → d8 → zipalign →
@@ -147,7 +195,7 @@ releases supply `KEYSTORE`, `KS_PASS` and `KS_ALIAS` via the environment.
 ## Versioning
 
 Semantic versioning with a codename per minor release, e.g.
-**0.4.0 "Reports"**. Android `versionCode` is derived from the
+**0.5.0 "Crew"**. Android `versionCode` is derived from the
 version: `major*10000 + minor*100 + patch` (0.1.0 → 100 going forward;
 the initial 0.1.0 build shipped with versionCode 1 before the scheme
 was written down, and codes only ever increase from there).

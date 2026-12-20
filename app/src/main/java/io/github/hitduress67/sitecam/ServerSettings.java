@@ -40,6 +40,8 @@ final class ServerSettings {
     String region = "us-east-1"; // s3 only
     boolean autoUpload;
     boolean wifiOnly = true;
+    /** Two-way sync a project when it is opened (0.5.0). */
+    boolean autoSync;
 
     boolean isConfigured() {
         if (endpoint.isEmpty() || secret.isEmpty()) return false;
@@ -54,7 +56,8 @@ final class ServerSettings {
                 : TYPE_HTTPS.equals(type) ? "HTTPS PUT" : "WebDAV";
         return kind + " · " + endpoint + (TYPE_S3.equals(type) ? "/" + bucket : "")
                 + (autoUpload ? " · auto-upload on" + (wifiOnly ? " (Wi-Fi only)" : "")
-                              : " · auto-upload off");
+                              : " · auto-upload off")
+                + (autoSync ? " · auto-sync on" : "");
     }
 
     static ServerSettings load(Context context) {
@@ -67,6 +70,7 @@ final class ServerSettings {
         s.region = prefs.getString("region", "us-east-1");
         s.autoUpload = prefs.getBoolean("auto_upload", false);
         s.wifiOnly = prefs.getBoolean("wifi_only", true);
+        s.autoSync = prefs.getBoolean("auto_sync", false);
         s.secret = decrypt(prefs.getString("secret_enc", ""));
         return s;
     }
@@ -87,6 +91,7 @@ final class ServerSettings {
                 .putString("region", region)
                 .putBoolean("auto_upload", autoUpload)
                 .putBoolean("wifi_only", wifiOnly)
+                .putBoolean("auto_sync", autoSync)
                 .putString("secret_enc", encrypt(secret))
                 .apply();
     }

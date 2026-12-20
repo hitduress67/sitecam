@@ -59,12 +59,21 @@ import java.util.UUID;
  * company branding, form templates with required photos/fields,
  * estimates/invoices with core-computed totals, and signature
  * sign-off.
+ *
+ * 0.5.0 "Crew": local crew profiles/roles (viewer read-only),
+ * comments with @mentions, project feed/activity log, two-way sync
+ * with the user's WebDAV/S3 server (last-write-wins, conflict
+ * copies preserved), client-update pages and share links on the
+ * user's server, local notifications, foreground-service uploads,
+ * export/import/backup/restore, integrity check and storage
+ * cleanup.
  */
 public class MainActivity extends Activity {
     private static final int REQ_CAMERA = 1;
     private static final int REQ_LOCATION = 2;
     private static final int REQ_VIEWER = 3;
     private static final int REQ_LOGO = 4;
+    private static final int REQ_NOTIFICATIONS = 5;
     private static final long GPS_WAIT_MS = 8000;
 
     private static final int BG = Color.rgb(0x11, 0x13, 0x16);
@@ -189,6 +198,18 @@ public class MainActivity extends Activity {
             requestPermissions(
                     new String[]{Manifest.permission.ACCESS_FINE_LOCATION}, REQ_LOCATION);
         }
+        CrewStore.load(this);
+        Notifications.ensureChannels(this);
+        if (android.os.Build.VERSION.SDK_INT >= 33
+                && !Notifications.permitted(this)
+                && !getSharedPreferences("app", MODE_PRIVATE)
+                        .getBoolean("asked_notifications", false)) {
+            getSharedPreferences("app", MODE_PRIVATE).edit()
+                    .putBoolean("asked_notifications", true).apply();
+            requestPermissions(new String[]{
+                    Manifest.permission.POST_NOTIFICATIONS},
+                    REQ_NOTIFICATIONS);
+        }
         showProjects();
         UploadQueue.setChangeListener(() -> runOnUiThread(() -> {
             if (openProjectId != null && !isFinishing()) showProject(openProjectId);
@@ -222,11 +243,31 @@ public class MainActivity extends Activity {
         root.addView(text("SiteCam", 30, TEXT));
         root.addView(text("Your site, your server.", 16, ACCENT));
         root.addView(text(Native.version() + " · no account, no default cloud", 13, MUTED));
-        root.addView(button("+ New project", v -> newProjectDialog()));
-        root.addView(button("⚙ Server settings", v -> serverSettingsDialog()));
+        root.addView(text("You are " + CrewStore.describeCurrent(this)
+                + (CrewStore.isViewer(this) ? " · read-only" : ""), 14, ACCENT));
+        root.addView(button("👥 Crew & roles", v -> {
+            startActivityForResult(new Intent(this, CrewActivity.class),
+                    REQ_VIEWER);
+        }));
+        if (CrewStore.canWrite(this)) {
+            root.addView(button("+ New project", v -> newProjectDialog()));
+        }
+        if (CrewStore.isAdmin(this)) {
+            root.addView(button("⚙ Server settings",
+                    v -> serverSettingsDialog()));
+        }
         root.addView(text(ServerSettings.load(this).describe(), 13, MUTED));
-        root.addView(button("🏢 Company branding", v -> brandingDialog()));
+        if (CrewStore.isAdmin(this)) {
+            root.addView(button("🏢 Company branding",
+                    v -> brandingDialog()));
+        }
         root.addView(text(BrandingSettings.load(this).describe(this), 13, MUTED));
+        root.addView(button("⬇ Download shared projects from my server",
+                v -> discoverShared()));
+        root.addView(button("💾 Data, backup & storage", v -> {
+            startActivityForResult(new Intent(this, DataActivity.class),
+                    REQ_VIEWER);
+        }));
 
         List<JSONObject> projects = listProjects();
         if (projects.isEmpty()) {
@@ -284,6 +325,12 @@ public class MainActivity extends Activity {
                         p.put("forms", new JSONArray());
                         p.put("invoices", new JSONArray());
                         p.put("signoffs", new JSONArray());
+                        p.put("updated_at", System.currentTimeMillis() / 1000);
+                        p.put("crew", new JSONArray());
+                        p.put("comments", new JSONArray());
+                        p.put("activity", new JSONArray());
+                        ActivityLog.append(this, p, "project",
+                                "Created the project", "");
                         saveProject(p);
                         showProject(p.getString("id"));
                     } catch (Exception e) {
@@ -312,12 +359,42 @@ public class MainActivity extends Activity {
                     : sub + " · " + p.optString("address");
         }
         if (!sub.isEmpty()) root.addView(text(sub, 15, MUTED));
+        root.addView(text("You are " + CrewStore.describeCurrent(this)
+                + (CrewStore.isViewer(this)
+                        ? " · read-only: capture and editing are off" : ""),
+                13, ACCENT));
+        SyncEngine.maybeAutoSync(this, id,
+                () -> runOnUiThread(() -> {
+                    if (id.equals(openProjectId) && !isFinishing()) {
+                        showProject(id);
+                    }
+                }));
 
-        root.addView(button("📷 Capture photo", v -> capturePhoto(id, false)));
-        root.addView(button("🎥 Record video", v -> capturePhoto(id, true)));
-        root.addView(button("📄 Scan document", v -> captureDocument(id)));
+        if (CrewStore.canWrite(this)) {
+            root.addView(button("📷 Capture photo",
+                    v -> capturePhoto(id, false)));
+            root.addView(button("🎥 Record video",
+                    v -> capturePhoto(id, true)));
+            root.addView(button("📄 Scan document",
+                    v -> captureDocument(id)));
+        }
+        root.addView(button("💬 Feed, comments & activity", v -> {
+            Intent intent = new Intent(this, FeedActivity.class);
+            intent.putExtra(FeedActivity.EXTRA_PROJECT_ID, id);
+            startActivityForResult(intent, REQ_VIEWER);
+        }));
         root.addView(button("📋 Report options (PDF / HTML)…",
                 v -> reportOptionsDialog(id)));
+        root.addView(button("🔗 Client update & share links…",
+                v -> shareDialog(id)));
+        root.addView(text(SyncEngine.statusText(this, id), 13, MUTED));
+        root.addView(button("⇅ Sync with my server now",
+                v -> syncNow(id)));
+        root.addView(button("💾 Export, integrity & storage", v -> {
+            Intent intent = new Intent(this, DataActivity.class);
+            intent.putExtra(DataActivity.EXTRA_PROJECT_ID, id);
+            startActivityForResult(intent, REQ_VIEWER);
+        }));
         root.addView(button("☑ Forms & checklists", v -> {
             Intent intent = new Intent(this, FormsActivity.class);
             intent.putExtra(FormsActivity.EXTRA_PROJECT_ID, id);
@@ -328,7 +405,7 @@ public class MainActivity extends Activity {
             intent.putExtra(InvoicesActivity.EXTRA_PROJECT_ID, id);
             startActivityForResult(intent, REQ_VIEWER);
         }));
-        root.addView(button("✍ Sign-off", v -> {
+        if (CrewStore.canWrite(this)) root.addView(button("✍ Sign-off", v -> {
             Intent intent = new Intent(this, SignatureActivity.class);
             intent.putExtra(SignatureActivity.EXTRA_PROJECT_ID, id);
             intent.putExtra(SignatureActivity.EXTRA_CONTEXT,
@@ -361,6 +438,7 @@ public class MainActivity extends Activity {
             box.setText(item.optString("label"));
             box.setTextColor(TEXT);
             box.setChecked(item.optBoolean("done"));
+            box.setEnabled(CrewStore.canWrite(this));
             box.setOnCheckedChangeListener((btn, checked) -> {
                 JSONObject fresh = loadProject(id);
                 if (fresh == null) return;
@@ -369,6 +447,11 @@ public class MainActivity extends Activity {
                     it.put("done", checked);
                     it.put("done_at", checked ? System.currentTimeMillis() / 1000
                             : JSONObject.NULL);
+                    it.put("done_by", checked
+                            ? CrewStore.currentName(this) : "");
+                    ActivityLog.append(this, fresh, "checklist",
+                            (checked ? "Ticked off: " : "Unticked: ")
+                                    + it.optString("label"), "");
                     saveProject(fresh);
                 } catch (Exception e) {
                     toast("Could not update checklist.");
@@ -376,7 +459,8 @@ public class MainActivity extends Activity {
             });
             root.addView(box);
         }
-        root.addView(button("+ Add checklist item", v -> {
+        if (CrewStore.canWrite(this)) root.addView(
+                button("+ Add checklist item", v -> {
             EditText input = new EditText(this);
             input.setHint("e.g. Isolate water supply");
             new AlertDialog.Builder(this)
@@ -427,13 +511,26 @@ public class MainActivity extends Activity {
             }
             java.util.Map<String, String> uploadStates =
                     UploadQueue.stateByCapture(this);
+            java.util.Map<String, Integer> commentCounts =
+                    new java.util.HashMap<>();
+            JSONArray projectComments = p.optJSONArray("comments");
+            if (projectComments != null) {
+                for (int i = 0; i < projectComments.length(); i++) {
+                    JSONObject cm = projectComments.optJSONObject(i);
+                    if (cm == null) continue;
+                    String cid = cm.optString("capture_id");
+                    Integer n = commentCounts.get(cid);
+                    commentCounts.put(cid, n == null ? 1 : n + 1);
+                }
+            }
             for (int rowStart = 0; rowStart < newestFirst.size(); rowStart += 3) {
                 LinearLayout row = new LinearLayout(this);
                 row.setOrientation(LinearLayout.HORIZONTAL);
                 for (int col = 0; col < 3; col++) {
                     int pos = rowStart + col;
                     if (pos < newestFirst.size()) {
-                        row.addView(gridCell(id, newestFirst.get(pos), uploadStates));
+                        row.addView(gridCell(id, newestFirst.get(pos), uploadStates,
+                                commentCounts));
                     } else {
                         View filler = new View(this);
                         filler.setLayoutParams(new LinearLayout.LayoutParams(
@@ -447,7 +544,8 @@ public class MainActivity extends Activity {
     }
 
     private View gridCell(String projectId, JSONObject capture,
-                          java.util.Map<String, String> uploadStates) {
+                          java.util.Map<String, String> uploadStates,
+                          java.util.Map<String, Integer> commentCounts) {
         String captureId = capture.optString("id");
         LinearLayout cell = new LinearLayout(this);
         cell.setOrientation(LinearLayout.VERTICAL);
@@ -476,7 +574,11 @@ public class MainActivity extends Activity {
                 : "\n… upload pending";
         boolean isVideo = "video".equals(capture.optString("kind"))
                 || capture.optString("file_name").toLowerCase().endsWith(".mp4");
+        Integer countBoxed = commentCounts.get(captureId);
+        int commentCount = countBoxed == null ? 0 : countBoxed;
         String badges = (isVideo ? " 🎥" : "")
+                + (commentCount > 0 ? " 💬" + commentCount : "")
+                + (capture.optBoolean("original_removed") ? " ☁" : "")
                 + ("document".equals(capture.optString("kind")) ? " 📄" : "")
                 + (!capture.optString("markup_file").trim().isEmpty() ? " ✏" : "")
                 + (!capture.optString("voice_file").trim().isEmpty() ? " 🎙" : "")
@@ -788,6 +890,9 @@ public class MainActivity extends Activity {
                 capture.put("document_text", "");
                 capture.put("codes", new JSONArray());
                 capture.put("measurements", new JSONArray());
+                capture.put("thumbnail_file", "");
+                capture.put("original_removed", false);
+                CrewStore.stampAuthor(this, capture);
                 // Hash pins the original; the stamped copy is derived.
                 capture.put("sha256", Native.sha256Hex(ProjectStore.readBytes(photo)));
 
@@ -797,6 +902,11 @@ public class MainActivity extends Activity {
                     p.put("captures", captures);
                 }
                 captures.put(capture);
+                ActivityLog.append(this, p, "capture",
+                        "Added a " + (isVideo ? "video" : "photo")
+                                + " capture"
+                                + (note.isEmpty() ? "" : ": " + note),
+                        capture.optString("id"));
                 ProjectStore.save(this, p);
                 // Sidecar beside the photo, so metadata travels with the file.
                 ProjectStore.writeSidecar(this, projectId, capture);
@@ -880,13 +990,24 @@ public class MainActivity extends Activity {
         wifiOnly.setText("Wi-Fi only (auto-upload)");
         wifiOnly.setChecked(current.wifiOnly);
         form.addView(wifiOnly);
+        CheckBox autoSync = new CheckBox(this);
+        autoSync.setText("Auto-sync a project when opened "
+                + "(two-way, WebDAV/S3)");
+        autoSync.setChecked(current.autoSync);
+        form.addView(autoSync);
+        form.addView(text("Two-way sync shares project.json plus "
+                + "capture files through the same folder. Conflicts "
+                + "are last-write-wins and the losing copy is always "
+                + "preserved in conflicts/ — never silently lost.",
+                13, MUTED));
 
         TextView status = text("Credentials are encrypted on this phone "
                 + "(AndroidKeyStore) and sent only to your server.", 13, MUTED);
         form.addView(status);
         form.addView(button("Test connection", v -> {
             ServerSettings probe = collectSettings(types, typeSpinner, endpoint,
-                    username, secret, bucket, region, autoUpload, wifiOnly);
+                    username, secret, bucket, region, autoUpload, wifiOnly,
+                    autoSync);
             status.setText("Testing…");
             new Thread(() -> {
                 String result = Uploader.testConnection(probe);
@@ -902,7 +1023,7 @@ public class MainActivity extends Activity {
                 .setPositiveButton("Save", (d, w) -> {
                     ServerSettings settings = collectSettings(types, typeSpinner,
                             endpoint, username, secret, bucket, region,
-                            autoUpload, wifiOnly);
+                            autoUpload, wifiOnly, autoSync);
                     if (!settings.endpoint.startsWith("https://")
                             && !settings.endpoint.startsWith("http://")) {
                         toast("Endpoint must start with https:// (or http:// for a LAN server).");
@@ -937,7 +1058,7 @@ public class MainActivity extends Activity {
     private ServerSettings collectSettings(String[] types, Spinner typeSpinner,
             EditText endpoint, EditText username, EditText secret,
             EditText bucket, EditText region,
-            CheckBox autoUpload, CheckBox wifiOnly) {
+            CheckBox autoUpload, CheckBox wifiOnly, CheckBox autoSync) {
         ServerSettings settings = new ServerSettings();
         settings.type = types[typeSpinner.getSelectedItemPosition()];
         settings.endpoint = endpoint.getText().toString().trim();
@@ -951,6 +1072,7 @@ public class MainActivity extends Activity {
         settings.region = region.getText().toString().trim();
         settings.autoUpload = autoUpload.isChecked();
         settings.wifiOnly = wifiOnly.isChecked();
+        settings.autoSync = autoSync.isChecked();
         return settings;
     }
 
@@ -1385,6 +1507,9 @@ public class MainActivity extends Activity {
                 "Include voice notes & transcripts", true);
         CheckBox forms = checkBox(form, "Include forms", true);
         CheckBox signoff = checkBox(form, "Include sign-off", true);
+        CheckBox comments = checkBox(form, "Include comments", true);
+        CheckBox activity = checkBox(form,
+                "Include activity (not in client update)", true);
         form.addView(text("PDF embeds the photos. HTML references the "
                 + "capture files beside it, so share/upload it with the "
                 + "project folder for images to show.", 13, MUTED));
@@ -1392,7 +1517,7 @@ public class MainActivity extends Activity {
         form.addView(button("Share PDF report", v -> {
             JSONObject options = collectReportOptions(templateSpinner,
                     templateValues, from, to, tag, checklist, pairs,
-                    transcripts, forms, signoff, false);
+                    transcripts, forms, signoff, comments, activity, false);
             if (options == null) return;
             if (dialogRef[0] != null) dialogRef[0].dismiss();
             generateReport(projectId, options, true, false);
@@ -1400,7 +1525,7 @@ public class MainActivity extends Activity {
         form.addView(button("Share HTML report", v -> {
             JSONObject options = collectReportOptions(templateSpinner,
                     templateValues, from, to, tag, checklist, pairs,
-                    transcripts, forms, signoff, true);
+                    transcripts, forms, signoff, comments, activity, true);
             if (options == null) return;
             if (dialogRef[0] != null) dialogRef[0].dismiss();
             generateReport(projectId, options, false, false);
@@ -1408,7 +1533,7 @@ public class MainActivity extends Activity {
         form.addView(button("⬆ Upload PDF to my server", v -> {
             JSONObject options = collectReportOptions(templateSpinner,
                     templateValues, from, to, tag, checklist, pairs,
-                    transcripts, forms, signoff, false);
+                    transcripts, forms, signoff, comments, activity, false);
             if (options == null) return;
             if (dialogRef[0] != null) dialogRef[0].dismiss();
             generateReport(projectId, options, true, true);
@@ -1416,7 +1541,7 @@ public class MainActivity extends Activity {
         form.addView(button("⬆ Upload HTML to my server", v -> {
             JSONObject options = collectReportOptions(templateSpinner,
                     templateValues, from, to, tag, checklist, pairs,
-                    transcripts, forms, signoff, true);
+                    transcripts, forms, signoff, comments, activity, true);
             if (options == null) return;
             if (dialogRef[0] != null) dialogRef[0].dismiss();
             generateReport(projectId, options, false, true);
@@ -1442,7 +1567,8 @@ public class MainActivity extends Activity {
     private JSONObject collectReportOptions(Spinner templateSpinner,
             String[] templateValues, EditText from, EditText to, EditText tag,
             CheckBox checklist, CheckBox pairs, CheckBox transcripts,
-            CheckBox forms, CheckBox signoff, boolean embedLogo) {
+            CheckBox forms, CheckBox signoff, CheckBox comments,
+            CheckBox activity, boolean embedLogo) {
         try {
             JSONObject options = new JSONObject();
             options.put("template",
@@ -1465,6 +1591,8 @@ public class MainActivity extends Activity {
             options.put("include_transcripts", transcripts.isChecked());
             options.put("include_forms", forms.isChecked());
             options.put("include_signoff", signoff.isChecked());
+            options.put("include_comments", comments.isChecked());
+            options.put("include_activity", activity.isChecked());
             options.put("branding", BrandingSettings.load(this)
                     .toJson(this, embedLogo));
             return options;
@@ -1492,6 +1620,10 @@ public class MainActivity extends Activity {
                     ProjectStore.writeText(file, html);
                 }
                 String fileName = file.getName();
+                ActivityLog.log(this, projectId, "share",
+                        (pdf ? "PDF" : "HTML") + " report generated"
+                                + (upload ? " and queued for upload"
+                                          : " and shared"), "");
                 runOnUiThread(() -> {
                     if (upload) {
                         UploadQueue.enqueueFile(this, projectId, fileName);
@@ -1520,5 +1652,103 @@ public class MainActivity extends Activity {
                         toast("Could not build report: " + e.getMessage()));
             }
         }).start();
+    }
+
+    // ---------- crew, sync & share (0.5.0) ----------
+
+    private void syncNow(String projectId) {
+        toast("Syncing with your server…");
+        new Thread(() -> {
+            SyncEngine.Result result = SyncEngine.syncProject(this, projectId);
+            runOnUiThread(() -> {
+                new AlertDialog.Builder(this)
+                        .setTitle(result.conflict
+                                ? "Sync conflict — copy preserved"
+                                : result.ok ? "Sync finished" : "Sync")
+                        .setMessage(result.message)
+                        .setPositiveButton("OK", null)
+                        .show();
+                if (projectId.equals(openProjectId)) showProject(projectId);
+            });
+        }).start();
+    }
+
+    private void discoverShared() {
+        toast("Looking for shared projects on your server…");
+        new Thread(() -> {
+            SyncEngine.Result result = SyncEngine.discoverAndImport(this);
+            runOnUiThread(() -> {
+                new AlertDialog.Builder(this)
+                        .setTitle("Shared projects")
+                        .setMessage(result.message)
+                        .setPositiveButton("OK", null)
+                        .show();
+                if (openProjectId == null) showProjects();
+            });
+        }).start();
+    }
+
+    private interface LinkWork {
+        String run() throws Exception;
+    }
+
+    private void shareLinkAsync(String title, LinkWork work) {
+        toast("Uploading to your server…");
+        new Thread(() -> {
+            try {
+                String link = work.run();
+                runOnUiThread(() -> new AlertDialog.Builder(this)
+                        .setTitle(title)
+                        .setMessage(link + "\n\n" + ShareManager.HONESTY)
+                        .setPositiveButton("Share link", (d, w) ->
+                                startActivity(ShareManager.shareIntent(
+                                        title, link)))
+                        .setNegativeButton("Close", null)
+                        .show());
+            } catch (Exception e) {
+                runOnUiThread(() -> toast(e.getMessage()));
+            }
+        }).start();
+    }
+
+    private void shareDialog(String projectId) {
+        JSONObject project = loadProject(projectId);
+        String name = project == null ? "Project"
+                : project.optString("name");
+        String[] items = {
+                "Client update page — upload & share link",
+                "Project folder on my server — share link",
+                "Latest PDF report — upload & share link",
+                "Latest HTML report — upload & share link",
+        };
+        new AlertDialog.Builder(this)
+                .setTitle("Client update & share links")
+                .setMessage(ShareManager.HONESTY)
+                .setItems(items, (d, which) -> {
+                    switch (which) {
+                        case 0:
+                            shareLinkAsync(name + " — client update",
+                                    () -> ShareManager.clientUpdateLink(
+                                            this, projectId));
+                            break;
+                        case 1:
+                            shareLinkAsync(name + " — project folder",
+                                    () -> ShareManager.projectLink(
+                                            this, projectId));
+                            break;
+                        case 2:
+                            shareLinkAsync(name + " — PDF report",
+                                    () -> ShareManager.reportLink(
+                                            this, projectId, "report.pdf"));
+                            break;
+                        default:
+                            shareLinkAsync(name + " — HTML report",
+                                    () -> ShareManager.reportLink(
+                                            this, projectId, "report.html"));
+                            break;
+                    }
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
     }
 }
