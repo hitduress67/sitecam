@@ -10,8 +10,8 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-pub const VERSION: &str = "0.5.0";
-pub const CODENAME: &str = "Crew";
+pub const VERSION: &str = "0.6.0";
+pub const CODENAME: &str = "Find";
 
 pub fn version_string() -> String {
     format!("SiteCam {VERSION} \"{CODENAME}\" (core)")
@@ -66,7 +66,15 @@ pub struct Project {
     /// Project activity log / feed (0.5.0).
     #[serde(default)]
     pub activity: Vec<ActivityEvent>,
+    /// "active" | "on_hold" | "complete" | "archived" (0.6.0).
+    #[serde(default = "default_project_status")]
+    pub status: String,
+    /// Capture id shown as the project cover, empty = newest (0.6.0).
+    #[serde(default)]
+    pub cover_capture_id: String,
 }
+
+fn default_project_status() -> String { "active".to_string() }
 
 impl Project {
     pub fn new(id: impl Into<String>, name: impl Into<String>, created_at: i64) -> Self {
@@ -88,6 +96,8 @@ impl Project {
             crew_deleted: Vec::new(),
             comments: Vec::new(),
             activity: Vec::new(),
+            status: default_project_status(),
+            cover_capture_id: String::new(),
         }
     }
     pub fn to_json(&self) -> Result<String, serde_json::Error> {
@@ -174,6 +184,7 @@ impl Project {
             }
         }
         self.comments.retain(|c| c.capture_id != id);
+        if self.cover_capture_id == id { self.cover_capture_id.clear(); }
         Some(removed)
     }
     /// Append an activity event, keeping the newest 500 so a busy
@@ -264,6 +275,9 @@ pub struct Capture {
     /// upload; metadata + thumbnail stay, original is on the server.
     #[serde(default)]
     pub original_removed: bool,
+    /// Starred / favourite capture (0.6.0).
+    #[serde(default)]
+    pub favourite: bool,
 }
 
 fn default_kind() -> String { "photo".to_string() }
@@ -574,7 +588,23 @@ pub fn format_coords(lat: Option<f64>, lon: Option<f64>) -> String {
 /// `2026-12-20 08:30:00 UTC · 51.507400, -0.127800`.
 /// `taken_at` is Unix seconds; formatting is UTC and dependency-free.
 pub fn stamp_text(taken_at: i64, lat: Option<f64>, lon: Option<f64>) -> String {
-    format!("{} UTC \u{00b7} {}", format_utc(taken_at), format_coords(lat, lon))
+    stamp_text_with_format(taken_at, lat, lon, "datetime_gps")
+}
+
+/// Stamp in a user-chosen format (0.6.0 settings): "datetime_gps"
+/// (default), "date_gps", "datetime", "date", "gps". Unknown values
+/// fall back to the default so a bad setting never loses the stamp.
+pub fn stamp_text_with_format(taken_at: i64, lat: Option<f64>, lon: Option<f64>,
+                              format: &str) -> String {
+    let full = format_utc(taken_at);
+    let date = &full[..10];
+    match format {
+        "date_gps" => format!("{date} \u{00b7} {}", format_coords(lat, lon)),
+        "datetime" => format!("{full} UTC"),
+        "date" => date.to_string(),
+        "gps" => format_coords(lat, lon),
+        _ => format!("{full} UTC \u{00b7} {}", format_coords(lat, lon)),
+    }
 }
 
 /// `YYYY-MM-DD HH:MM:SS` in UTC from Unix seconds (civil-date algorithm).
@@ -2321,6 +2351,419 @@ pub fn format_bytes(bytes: i64) -> String {
     }
 }
 
+// ---------- 0.6.0 "Find": search, filters, duplicates, geo, PIN ----------
+
+/// Normalised project status; unknown/blank values are "active" so
+/// pre-0.6.0 files and hand-edited JSON never hide a project.
+pub fn normalise_project_status(status: &str) -> &'static str {
+    match status.trim().to_ascii_lowercase().replace([' ', '-'], "_").as_str() {
+        "on_hold" | "hold" | "paused" => "on_hold",
+        "complete" | "completed" | "done" => "complete",
+        "archived" | "archive" => "archived",
+        _ => "active",
+    }
+}
+
+pub fn project_status_label(status: &str) -> &'static str {
+    match normalise_project_status(status) {
+        "on_hold" => "On hold",
+        "complete" => "Complete",
+        "archived" => "Archived",
+        _ => "Active",
+    }
+}
+
+/// Does a project pass a list filter? "" / "all" passes everything
+/// except archived (archived projects stay out of the way until the
+/// Archived filter is picked); otherwise an exact status match.
+pub fn project_matches_filter(status: &str, filter: &str) -> bool {
+    let f = filter.trim().to_ascii_lowercase().replace([' ', '-'], "_");
+    if f.is_empty() || f == "all" {
+        return normalise_project_status(status) != "archived";
+    }
+    normalise_project_status(status) == normalise_project_status(&f)
+}
+
+/// Capture grid filter (0.6.0). All fields optional; `sort` is
+/// "newest" (default), "oldest" or "favourites_first".
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CaptureFilter {
+    #[serde(default)]
+    pub from_at: Option<i64>,
+    #[serde(default)]
+    pub to_at: Option<i64>,
+    #[serde(default)]
+    pub tag: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub favourites_only: bool,
+    /// Author id or a case-insensitive substring of the author name.
+    #[serde(default)]
+    pub author: String,
+    #[serde(default)]
+    pub sort: String,
+}
+
+impl CaptureFilter {
+    pub fn matches(&self, c: &Capture) -> bool {
+        if let Some(from) = self.from_at { if c.taken_at < from { return false; } }
+        if let Some(to) = self.to_at { if c.taken_at > to { return false; } }
+        let tag = self.tag.trim();
+        if !tag.is_empty()
+            && !c.tags.iter().any(|t| t.trim().eq_ignore_ascii_case(tag)) {
+            return false;
+        }
+        let kind = self.kind.trim().to_ascii_lowercase();
+        if !kind.is_empty() && kind != "all" {
+            let actual = if c.is_video() { "video" } else { c.kind.as_str() };
+            if actual != kind { return false; }
+        }
+        if self.favourites_only && !c.favourite { return false; }
+        let author = self.author.trim();
+        if !author.is_empty()
+            && c.author_id != author
+            && !c.author_name.to_ascii_lowercase()
+                .contains(&author.to_ascii_lowercase()) {
+            return false;
+        }
+        true
+    }
+}
+
+/// Ids of captures passing `filter`, in the requested order.
+pub fn filter_capture_ids(project: &Project, filter: &CaptureFilter) -> Vec<String> {
+    let mut hits: Vec<&Capture> = project.captures.iter()
+        .filter(|c| filter.matches(c)).collect();
+    match filter.sort.trim().to_ascii_lowercase().as_str() {
+        "oldest" => hits.sort_by(|a, b| a.taken_at.cmp(&b.taken_at)
+            .then_with(|| a.id.cmp(&b.id))),
+        "favourites_first" | "favorites_first" => hits.sort_by(|a, b|
+            b.favourite.cmp(&a.favourite)
+                .then_with(|| b.taken_at.cmp(&a.taken_at))
+                .then_with(|| a.id.cmp(&b.id))),
+        _ => hits.sort_by(|a, b| b.taken_at.cmp(&a.taken_at)
+            .then_with(|| a.id.cmp(&b.id))),
+    }
+    hits.into_iter().map(|c| c.id.clone()).collect()
+}
+
+pub fn filter_capture_ids_json(project_json: &str, filter_json: &str) -> String {
+    let project = match Project::from_json(project_json) {
+        Ok(p) => p,
+        Err(_) => return "[]".to_string(),
+    };
+    let filter: CaptureFilter = serde_json::from_str(filter_json).unwrap_or_default();
+    serde_json::to_string(&filter_capture_ids(&project, &filter))
+        .unwrap_or_else(|_| "[]".to_string())
+}
+
+/// One search result. `kind` is project/capture/comment/invoice;
+/// `capture_id` is set for captures and capture comments.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SearchHit {
+    pub project_id: String,
+    pub project_name: String,
+    pub kind: String,
+    pub capture_id: String,
+    pub title: String,
+    pub snippet: String,
+    pub score: i64,
+    pub taken_at: i64,
+}
+
+fn search_tokens(query: &str) -> Vec<String> {
+    query.to_ascii_lowercase()
+        .split(|ch: char| !ch.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .map(|t| t.to_string())
+        .collect()
+}
+
+/// Score `fields` (text, weight) against every token. Every token
+/// must appear somewhere (AND semantics); a whole-phrase match in a
+/// field earns that field's weight again. 0 = no match.
+fn score_fields(fields: &[(&str, i64)], tokens: &[String], phrase: &str) -> i64 {
+    let lowered: Vec<(String, i64)> = fields.iter()
+        .map(|(t, w)| (t.to_ascii_lowercase(), *w)).collect();
+    let mut score = 0i64;
+    for token in tokens {
+        let mut best = 0i64;
+        for (text, weight) in &lowered {
+            if text.split(|ch: char| !ch.is_alphanumeric())
+                .any(|word| word == token) {
+                best = best.max(weight * 2); // whole-word beats substring
+            } else if text.contains(token.as_str()) {
+                best = best.max(*weight);
+            }
+        }
+        if best == 0 { return 0; }
+        score += best;
+    }
+    if tokens.len() > 1 && !phrase.is_empty() {
+        for (text, weight) in &lowered {
+            if text.contains(phrase) { score += weight; }
+        }
+    }
+    score
+}
+
+fn snippet(text: &str, max: usize) -> String {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() <= max { return flat; }
+    let cut: String = flat.chars().take(max).collect();
+    format!("{}\u{2026}", cut.trim_end())
+}
+
+/// Search every project: project name/client/address/status, capture
+/// note/tags/file/transcript/document text/codes/author/measurements,
+/// comments, and invoices/estimates (number, client, status, notes,
+/// line-item descriptions). Ranked by score, then newest.
+pub fn search_projects(projects: &[Project], query: &str) -> Vec<SearchHit> {
+    let tokens = search_tokens(query);
+    if tokens.is_empty() { return Vec::new(); }
+    let phrase = tokens.join(" ");
+    let mut hits = Vec::new();
+    for p in projects {
+        let project_score = score_fields(&[
+            (&p.name, 50), (&p.client, 35), (&p.address, 35),
+            (project_status_label(&p.status), 15),
+        ], &tokens, &phrase);
+        if project_score > 0 {
+            hits.push(SearchHit {
+                project_id: p.id.clone(), project_name: p.name.clone(),
+                kind: "project".into(), capture_id: String::new(),
+                title: p.name.clone(),
+                snippet: snippet(&format!("{} {}", p.client, p.address), 90),
+                score: project_score, taken_at: p.created_at,
+            });
+        }
+        for c in &p.captures {
+            let tags = c.tags.join(" ");
+            let codes = c.codes.iter()
+                .map(|code| format!("{} {}", code.format, code.value))
+                .collect::<Vec<_>>().join(" ");
+            let measures = c.measurements.iter().map(|m| m.display())
+                .collect::<Vec<_>>().join(" ");
+            let score = score_fields(&[
+                (&c.note, 30), (&tags, 40), (&codes, 45),
+                (&c.file_name, 15), (&c.transcript, 20),
+                (&c.document_text, 20), (&c.author_name, 20),
+                (&measures, 20), (&c.kind, 10),
+            ], &tokens, &phrase);
+            if score > 0 {
+                let title = if c.note.trim().is_empty() {
+                    c.file_name.clone()
+                } else { snippet(&c.note, 70) };
+                let mut snip = format!("{} \u{00b7} {}", c.file_name,
+                    stamp_text(c.taken_at, c.latitude, c.longitude));
+                if !tags.is_empty() { snip.push_str(&format!(" \u{00b7} {tags}")); }
+                hits.push(SearchHit {
+                    project_id: p.id.clone(), project_name: p.name.clone(),
+                    kind: "capture".into(), capture_id: c.id.clone(),
+                    title, snippet: snippet(&snip, 110),
+                    score, taken_at: c.taken_at,
+                });
+            }
+        }
+        for comment in &p.comments {
+            let score = score_fields(&[
+                (&comment.body, 25), (&comment.author_name, 20),
+            ], &tokens, &phrase);
+            if score > 0 {
+                hits.push(SearchHit {
+                    project_id: p.id.clone(), project_name: p.name.clone(),
+                    kind: "comment".into(),
+                    capture_id: comment.capture_id.clone(),
+                    title: format!("Comment by {}", comment.author_name),
+                    snippet: snippet(&comment.body, 110),
+                    score, taken_at: comment.created_at,
+                });
+            }
+        }
+        for invoice in &p.invoices {
+            let lines = invoice.items.iter()
+                .map(|item| item.description.clone())
+                .collect::<Vec<_>>().join(" ");
+            let score = score_fields(&[
+                (&invoice.number, 40), (&invoice.client, 30),
+                (&invoice.status, 20), (&invoice.notes, 20),
+                (&lines, 25), (&invoice.kind, 15),
+                (&invoice.author_name, 15),
+            ], &tokens, &phrase);
+            if score > 0 {
+                hits.push(SearchHit {
+                    project_id: p.id.clone(), project_name: p.name.clone(),
+                    kind: "invoice".into(), capture_id: String::new(),
+                    title: format!("{} {}", invoice.title(),
+                        if invoice.number.trim().is_empty() {
+                            "(unnumbered)".to_string()
+                        } else { invoice.number.clone() }),
+                    snippet: snippet(&format!("{} \u{00b7} {} \u{00b7} {}",
+                        invoice.client, invoice.status,
+                        format_money(invoice.totals().total_minor,
+                                     &invoice.currency)), 110),
+                    score, taken_at: invoice.created_at,
+                });
+            }
+        }
+    }
+    hits.sort_by(|a, b| b.score.cmp(&a.score)
+        .then_with(|| b.taken_at.cmp(&a.taken_at))
+        .then_with(|| a.title.cmp(&b.title)));
+    hits.truncate(200);
+    hits
+}
+
+pub fn search_json(projects_json: &str, query: &str) -> String {
+    let projects: Vec<Project> = serde_json::from_str(projects_json)
+        .unwrap_or_default();
+    serde_json::to_string(&search_projects(&projects, query))
+        .unwrap_or_else(|_| "[]".to_string())
+}
+
+/// Captures sharing one SHA-256 (same bytes captured/imported twice),
+/// across every project. Empty hashes never group.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DuplicateGroup {
+    pub sha256: String,
+    pub captures: Vec<DuplicateCapture>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DuplicateCapture {
+    pub project_id: String,
+    pub project_name: String,
+    pub capture_id: String,
+    pub file_name: String,
+    pub taken_at: i64,
+}
+
+pub fn duplicate_groups(projects: &[Project]) -> Vec<DuplicateGroup> {
+    let mut by_hash: std::collections::BTreeMap<String, Vec<DuplicateCapture>> =
+        std::collections::BTreeMap::new();
+    for p in projects {
+        for c in &p.captures {
+            let hash = c.sha256.trim().to_ascii_lowercase();
+            if hash.is_empty() { continue; }
+            by_hash.entry(hash).or_default().push(DuplicateCapture {
+                project_id: p.id.clone(), project_name: p.name.clone(),
+                capture_id: c.id.clone(), file_name: c.file_name.clone(),
+                taken_at: c.taken_at,
+            });
+        }
+    }
+    let mut groups: Vec<DuplicateGroup> = by_hash.into_iter()
+        .filter(|(_, captures)| captures.len() > 1)
+        .map(|(sha256, mut captures)| {
+            captures.sort_by(|a, b| a.taken_at.cmp(&b.taken_at)
+                .then_with(|| a.capture_id.cmp(&b.capture_id)));
+            DuplicateGroup { sha256, captures }
+        })
+        .collect();
+    groups.sort_by(|a, b| b.captures.len().cmp(&a.captures.len())
+        .then_with(|| a.sha256.cmp(&b.sha256)));
+    groups
+}
+
+pub fn duplicates_json(projects_json: &str) -> String {
+    let projects: Vec<Project> = serde_json::from_str(projects_json)
+        .unwrap_or_default();
+    serde_json::to_string(&duplicate_groups(&projects))
+        .unwrap_or_else(|_| "[]".to_string())
+}
+
+pub fn valid_coords(lat: f64, lon: f64) -> bool {
+    lat.is_finite() && lon.is_finite()
+        && (-90.0..=90.0).contains(&lat) && (-180.0..=180.0).contains(&lon)
+}
+
+/// Great-circle distance in metres (haversine, mean Earth radius).
+/// `None` for invalid coordinates.
+pub fn haversine_m(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> Option<f64> {
+    if !valid_coords(lat1, lon1) || !valid_coords(lat2, lon2) { return None; }
+    let radius = 6_371_008.8f64;
+    let phi1 = lat1.to_radians();
+    let phi2 = lat2.to_radians();
+    let dphi = (lat2 - lat1).to_radians();
+    let dlambda = (lon2 - lon1).to_radians();
+    let a = (dphi / 2.0).sin().powi(2)
+        + phi1.cos() * phi2.cos() * (dlambda / 2.0).sin().powi(2);
+    Some(2.0 * radius * a.sqrt().clamp(0.0, 1.0).asin())
+}
+
+/// Initial bearing in degrees, 0 = north, clockwise. `None` if invalid.
+pub fn bearing_deg(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> Option<f64> {
+    if !valid_coords(lat1, lon1) || !valid_coords(lat2, lon2) { return None; }
+    let phi1 = lat1.to_radians();
+    let phi2 = lat2.to_radians();
+    let dlambda = (lon2 - lon1).to_radians();
+    let y = dlambda.sin() * phi2.cos();
+    let x = phi1.cos() * phi2.sin() - phi1.sin() * phi2.cos() * dlambda.cos();
+    Some((y.atan2(x).to_degrees() + 360.0) % 360.0)
+}
+
+pub fn compass_point(bearing: f64) -> &'static str {
+    const POINTS: [&str; 16] = ["N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE",
+        "S", "SSW", "SW", "WSW", "W", "WNW", "NW", "NNW"];
+    if !bearing.is_finite() { return ""; }
+    let index = (((bearing % 360.0) + 360.0) % 360.0 / 22.5).round() as usize % 16;
+    POINTS[index]
+}
+
+/// Human distance in the user's units: metric m/km, imperial ft/mi.
+pub fn format_distance(metres: f64, imperial: bool) -> String {
+    if !metres.is_finite() || metres < 0.0 { return "unknown".to_string(); }
+    if imperial {
+        let feet = metres * 3.280_839_895;
+        if feet < 1000.0 { format!("{feet:.0} ft") }
+        else { format!("{:.2} mi", metres / 1609.344) }
+    } else if metres < 1000.0 {
+        format!("{metres:.0} m")
+    } else {
+        format!("{:.2} km", metres / 1000.0)
+    }
+}
+
+/// "1.24 km \u{00b7} NE (45\u{00b0})" from here to there, or "" if invalid.
+pub fn distance_bearing_text(lat1: f64, lon1: f64, lat2: f64, lon2: f64,
+                             imperial: bool) -> String {
+    match (haversine_m(lat1, lon1, lat2, lon2),
+           bearing_deg(lat1, lon1, lat2, lon2)) {
+        (Some(m), Some(b)) => format!("{} \u{00b7} {} ({:.0}\u{00b0})",
+            format_distance(m, imperial), compass_point(b), b),
+        _ => String::new(),
+    }
+}
+
+/// App-lock PIN rules: 4-8 digits.
+pub fn pin_valid(pin: &str) -> bool {
+    (4..=8).contains(&pin.len()) && pin.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Salted, iterated SHA-256 of a PIN (hex). The salt is generated on
+/// the phone and the stored hash is additionally encrypted with an
+/// AndroidKeyStore key by the shell; the PIN itself is never stored.
+/// Iteration slows offline guessing if the hash ever leaks.
+pub fn hash_pin(pin: &str, salt_hex: &str) -> String {
+    let mut state = sha256_hex(format!("sitecam-pin:{salt_hex}:{pin}").as_bytes());
+    for _ in 0..10_000 {
+        state = sha256_hex(format!("{state}:{salt_hex}").as_bytes());
+    }
+    state
+}
+
+pub fn verify_pin(pin: &str, salt_hex: &str, expected_hex: &str) -> bool {
+    if !pin_valid(pin) || expected_hex.trim().is_empty() { return false; }
+    let actual = hash_pin(pin, salt_hex);
+    let expected = expected_hex.trim().to_ascii_lowercase();
+    if actual.len() != expected.len() { return false; }
+    // Constant-time-ish compare: no early exit on a mismatch.
+    let mut diff = 0u8;
+    for (a, b) in actual.bytes().zip(expected.bytes()) { diff |= a ^ b; }
+    diff == 0
+}
+
 #[cfg(target_os = "android")]
 mod jni_bridge {
     use super::*;
@@ -2669,6 +3112,70 @@ mod jni_bridge {
         let name = from_jstring(&mut env, &name);
         to_jstring(&mut env, &initials_of(&name))
     }
+    #[no_mangle]
+    pub extern "system" fn Java_io_github_hitduress67_sitecam_Native_stampFormat(
+        mut env: JNIEnv, _class: JClass, taken_at: i64, lat: f64, lon: f64,
+        has_gps: bool, format: JString,
+    ) -> jstring {
+        let (la, lo) = if has_gps { (Some(lat), Some(lon)) } else { (None, None) };
+        let format = from_jstring(&mut env, &format);
+        to_jstring(&mut env, &stamp_text_with_format(taken_at, la, lo, &format))
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_io_github_hitduress67_sitecam_Native_searchJson(
+        mut env: JNIEnv, _class: JClass, projects_json: JString, query: JString,
+    ) -> jstring {
+        let projects = from_jstring(&mut env, &projects_json);
+        let query = from_jstring(&mut env, &query);
+        to_jstring(&mut env, &search_json(&projects, &query))
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_io_github_hitduress67_sitecam_Native_filterCaptureIdsJson(
+        mut env: JNIEnv, _class: JClass, project_json: JString, filter_json: JString,
+    ) -> jstring {
+        let project = from_jstring(&mut env, &project_json);
+        let filter = from_jstring(&mut env, &filter_json);
+        to_jstring(&mut env, &filter_capture_ids_json(&project, &filter))
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_io_github_hitduress67_sitecam_Native_duplicatesJson(
+        mut env: JNIEnv, _class: JClass, projects_json: JString,
+    ) -> jstring {
+        let projects = from_jstring(&mut env, &projects_json);
+        to_jstring(&mut env, &duplicates_json(&projects))
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_io_github_hitduress67_sitecam_Native_distanceBearing(
+        mut env: JNIEnv, _class: JClass, lat1: f64, lon1: f64, lat2: f64,
+        lon2: f64, imperial: bool,
+    ) -> jstring {
+        to_jstring(&mut env,
+            &distance_bearing_text(lat1, lon1, lat2, lon2, imperial))
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_io_github_hitduress67_sitecam_Native_hashPin(
+        mut env: JNIEnv, _class: JClass, pin: JString, salt_hex: JString,
+    ) -> jstring {
+        let pin = from_jstring(&mut env, &pin);
+        let salt = from_jstring(&mut env, &salt_hex);
+        to_jstring(&mut env, &hash_pin(&pin, &salt))
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_io_github_hitduress67_sitecam_Native_verifyPin(
+        mut env: JNIEnv, _class: JClass, pin: JString, salt_hex: JString,
+        expected_hex: JString,
+    ) -> bool {
+        let pin = from_jstring(&mut env, &pin);
+        let salt = from_jstring(&mut env, &salt_hex);
+        let expected = from_jstring(&mut env, &expected_hex);
+        verify_pin(&pin, &salt, &expected)
+    }
 }
 
 
@@ -2702,6 +3209,7 @@ mod tests {
             author_name: String::new(),
             thumbnail_file: String::new(),
             original_removed: false,
+            favourite: false,
         });
         p.checklist.push(ChecklistItem {
             id: "k1".into(),
@@ -2715,7 +3223,7 @@ mod tests {
 
     #[test]
     fn version_string_names_release() {
-        assert_eq!(version_string(), "SiteCam 0.5.0 \"Crew\" (core)");
+        assert_eq!(version_string(), "SiteCam 0.6.0 \"Find\" (core)");
     }
 
     #[test]
@@ -3553,5 +4061,213 @@ mod tests {
             ConflictPushWins);
         assert_eq!(decide_sync_state("a", "b", "", "", 1, 9),
             ConflictPullWins);
+    }
+    fn capture(id: &str, note: &str, taken_at: i64) -> Capture {
+        Capture {
+            id: id.into(), file_name: format!("{id}.jpg"),
+            stamped_file: String::new(), taken_at,
+            latitude: None, longitude: None, note: note.into(),
+            tags: Vec::new(), sha256: String::new(), kind: "photo".into(),
+            markup_file: String::new(), scan_file: String::new(),
+            voice_file: String::new(), transcript: String::new(),
+            document_text: String::new(), codes: Vec::new(),
+            measurements: Vec::new(), author_id: String::new(),
+            author_name: String::new(), thumbnail_file: String::new(),
+            original_removed: false, favourite: false,
+        }
+    }
+
+    #[test]
+    fn status_normalise_and_filter() {
+        assert_eq!(normalise_project_status("On Hold"), "on_hold");
+        assert_eq!(normalise_project_status(""), "active");
+        assert_eq!(normalise_project_status("nonsense"), "active");
+        assert!(project_matches_filter("active", "all"));
+        assert!(!project_matches_filter("archived", "all"));
+        assert!(project_matches_filter("archived", "archived"));
+        assert!(project_matches_filter("complete", "Complete"));
+        assert!(!project_matches_filter("active", "complete"));
+        // Pre-0.6.0 JSON defaults: active, no cover, not favourite.
+        let p = Project::from_json(
+            r#"{"id":"x","name":"Old","created_at":0,
+                "captures":[{"id":"c","file_name":"a.jpg","taken_at":1,
+                             "latitude":null,"longitude":null}]}"#).unwrap();
+        assert_eq!(p.status, "active");
+        assert!(p.cover_capture_id.is_empty() && !p.captures[0].favourite);
+    }
+
+    #[test]
+    fn cover_cleared_when_capture_removed() {
+        let mut p = sample();
+        p.cover_capture_id = "c1".into();
+        assert!(p.remove_capture("c1").is_some());
+        assert!(p.cover_capture_id.is_empty());
+    }
+
+    #[test]
+    fn search_ranks_and_requires_all_tokens() {
+        let mut p = sample(); // Kitchen refit, client A. Client, capture "Before & after"
+        p.captures[0].tags = vec!["boiler".into()];
+        p.captures[0].codes.push(CodeScan {
+            format: "QR_CODE".into(), value: "BOILER-42".into(), scanned_at: 1 });
+        let mut q = Project::new("p2", "Bathroom", 10);
+        q.captures.push(capture("c9", "boiler room door", 99));
+        q.comments.push(Comment {
+            id: "m1".into(), capture_id: String::new(), author_id: "u1".into(),
+            author_name: "Sam".into(), body: "Boiler serviced".into(),
+            created_at: 50, edited_at: 0, mentions: Vec::new() });
+        let projects = vec![p, q];
+
+        assert!(search_projects(&projects, "  ").is_empty());
+        assert!(search_projects(&projects, "nonexistent").is_empty());
+        // Tag + code hits outrank a note mention; comment also found.
+        let hits = search_projects(&projects, "boiler");
+        assert_eq!(hits[0].capture_id, "c1");
+        assert!(hits.iter().any(|h| h.kind == "comment"));
+        assert!(hits.iter().any(|h| h.capture_id == "c9"));
+        // AND semantics: both tokens must appear in one record.
+        let hits = search_projects(&projects, "kitchen client");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].kind, "project");
+        assert!(search_projects(&projects, "kitchen bathroom").is_empty());
+        // Code value is searchable, punctuation splits tokens.
+        assert!(search_projects(&projects, "BOILER-42")
+            .iter().any(|h| h.capture_id == "c1"));
+        // JSON wrapper round-trips and tolerates junk.
+        let json = serde_json::to_string(&projects).unwrap();
+        assert!(search_json(&json, "boiler").contains("\"c1\""));
+        assert_eq!(search_json("not json", "boiler"), "[]");
+    }
+
+    #[test]
+    fn search_finds_invoices() {
+        let mut p = sample();
+        p.invoices.push(Invoice {
+            id: "i1".into(), kind: "invoice".into(), number: "INV-7".into(),
+            client: "A. Client".into(), issue_date: "2026-12-20".into(),
+            due_date: String::new(), status: "sent".into(),
+            currency: "\u{00a3}".into(),
+            items: vec![LineItem { description: "Replace boiler".into(),
+                qty_milli: 1000, unit_price_minor: 50_000 }],
+            tax_rate_bps: 2000, discount_minor: 0, bank_details: String::new(),
+            notes: String::new(), signoff_id: String::new(), created_at: 5,
+            author_id: String::new(), author_name: String::new(),
+        });
+        let hits = search_projects(&[p], "INV-7");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].kind, "invoice");
+        assert!(hits[0].snippet.contains("600"));
+    }
+
+    #[test]
+    fn capture_filter_combinations_and_sort() {
+        let mut p = Project::new("p", "P", 0);
+        let mut a = capture("a", "", 100);
+        a.tags = vec!["Before".into()]; a.author_name = "Sam".into();
+        let mut b = capture("b", "", 200);
+        b.kind = "video".into(); b.file_name = "b.mp4".into();
+        b.favourite = true; b.author_name = "Jo".into();
+        let mut c = capture("c", "", 300);
+        c.tags = vec!["before".into()]; c.favourite = true;
+        p.captures = vec![a, b, c];
+
+        let all = CaptureFilter::default();
+        assert_eq!(filter_capture_ids(&p, &all), ["c", "b", "a"]);
+        let oldest = CaptureFilter { sort: "oldest".into(), ..Default::default() };
+        assert_eq!(filter_capture_ids(&p, &oldest), ["a", "b", "c"]);
+        let fav = CaptureFilter { favourites_only: true, ..Default::default() };
+        assert_eq!(filter_capture_ids(&p, &fav), ["c", "b"]);
+        let tagged = CaptureFilter { tag: "before".into(),
+            favourites_only: true, ..Default::default() };
+        assert_eq!(filter_capture_ids(&p, &tagged), ["c"]);
+        let range = CaptureFilter { from_at: Some(150), to_at: Some(250),
+            ..Default::default() };
+        assert_eq!(filter_capture_ids(&p, &range), ["b"]);
+        let video = CaptureFilter { kind: "video".into(), ..Default::default() };
+        assert_eq!(filter_capture_ids(&p, &video), ["b"]);
+        let author = CaptureFilter { author: "sa".into(), ..Default::default() };
+        assert_eq!(filter_capture_ids(&p, &author), ["a"]);
+        let fav_first = CaptureFilter { sort: "favourites_first".into(),
+            ..Default::default() };
+        assert_eq!(filter_capture_ids(&p, &fav_first), ["c", "b", "a"]);
+        // JSON wrapper.
+        let ids = filter_capture_ids_json(&p.to_json().unwrap(),
+            r#"{"favourites_only":true}"#);
+        assert_eq!(ids, "[\"c\",\"b\"]");
+        assert_eq!(filter_capture_ids_json("junk", "{}"), "[]");
+    }
+
+    #[test]
+    fn duplicates_group_by_hash_across_projects() {
+        let mut p = Project::new("p1", "One", 0);
+        let mut a = capture("a", "", 10); a.sha256 = "ABC".into();
+        let mut b = capture("b", "", 20); b.sha256 = "abc".into();
+        let no_hash = capture("c", "", 30);
+        let mut no_hash2 = capture("d", "", 40); no_hash2.sha256 = "  ".into();
+        p.captures = vec![a, no_hash];
+        let mut q = Project::new("p2", "Two", 0);
+        q.captures = vec![b, no_hash2];
+        let groups = duplicate_groups(&[p.clone(), q]);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].sha256, "abc");
+        assert_eq!(groups[0].captures.len(), 2);
+        assert_eq!(groups[0].captures[0].capture_id, "a"); // oldest first
+        assert!(duplicate_groups(&[p]).is_empty());
+        assert_eq!(duplicates_json("junk"), "[]");
+    }
+
+    #[test]
+    fn geo_distance_bearing_units() {
+        // London -> Paris is about 343 km, bearing roughly SE.
+        let m = haversine_m(51.5074, -0.1278, 48.8566, 2.3522).unwrap();
+        assert!((335_000.0..355_000.0).contains(&m), "{m}");
+        let b = bearing_deg(51.5074, -0.1278, 48.8566, 2.3522).unwrap();
+        assert!((140.0..160.0).contains(&b), "{b}");
+        assert_eq!(compass_point(b), "SSE");
+        assert_eq!(compass_point(0.0), "N");
+        assert_eq!(compass_point(90.0), "E");
+        assert_eq!(compass_point(359.0), "N");
+        assert_eq!(compass_point(-90.0), "W");
+        // Same point, antipodes, invalid input.
+        assert_eq!(haversine_m(0.0, 0.0, 0.0, 0.0), Some(0.0));
+        assert!(haversine_m(0.0, 0.0, 0.0, 180.0).unwrap() > 19_000_000.0);
+        assert_eq!(haversine_m(91.0, 0.0, 0.0, 0.0), None);
+        assert_eq!(bearing_deg(0.0, 0.0, f64::NAN, 0.0), None);
+        assert_eq!(format_distance(850.0, false), "850 m");
+        assert_eq!(format_distance(1240.0, false), "1.24 km");
+        assert_eq!(format_distance(100.0, true), "328 ft");
+        assert_eq!(format_distance(1609.344, true), "1.00 mi");
+        assert_eq!(format_distance(-1.0, false), "unknown");
+        let text = distance_bearing_text(51.5074, -0.1278, 48.8566, 2.3522, false);
+        assert!(text.contains("km") && text.contains("SSE"), "{text}");
+        assert_eq!(distance_bearing_text(999.0, 0.0, 0.0, 0.0, false), "");
+    }
+
+    #[test]
+    fn pin_hash_and_verify() {
+        assert!(pin_valid("1234") && pin_valid("12345678"));
+        assert!(!pin_valid("123") && !pin_valid("123456789")
+            && !pin_valid("12a4") && !pin_valid(""));
+        let hash = hash_pin("2468", "aabbcc");
+        assert_eq!(hash.len(), 64);
+        assert!(verify_pin("2468", "aabbcc", &hash));
+        assert!(!verify_pin("2469", "aabbcc", &hash));
+        assert!(!verify_pin("2468", "ddeeff", &hash)); // salt matters
+        assert!(!verify_pin("2468", "aabbcc", ""));
+        assert_ne!(hash_pin("2468", "aabbcc"), hash_pin("2468", "ddeeff"));
+    }
+
+    #[test]
+    fn stamp_formats() {
+        let at = 1_767_225_600; // 2026-01-01 00:00:00 UTC
+        assert_eq!(stamp_text_with_format(at, Some(1.0), Some(2.0), "date_gps"),
+            "2026-01-01 \u{00b7} 1.000000, 2.000000");
+        assert_eq!(stamp_text_with_format(at, None, None, "datetime"),
+            "2026-01-01 00:00:00 UTC");
+        assert_eq!(stamp_text_with_format(at, None, None, "date"), "2026-01-01");
+        assert_eq!(stamp_text_with_format(at, Some(1.0), Some(2.0), "gps"),
+            "1.000000, 2.000000");
+        assert_eq!(stamp_text_with_format(at, None, None, "bogus"),
+            stamp_text(at, None, None));
     }
 }

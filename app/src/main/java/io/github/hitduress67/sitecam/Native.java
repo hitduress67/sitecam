@@ -100,6 +100,30 @@ public final class Native {
     public static native String formatBytes(long bytes);
 
     public static native String initials(String name);
+
+    /** Stamp in a chosen format (0.6.0): datetime_gps|date_gps|datetime|date|gps. */
+    public static native String stampFormat(long takenAtSeconds, double lat,
+            double lon, boolean hasGps, String format);
+
+    /** Ranked search hits JSON across a JSON array of projects (0.6.0). */
+    public static native String searchJson(String projectsJson, String query);
+
+    /** Capture ids passing a filter JSON object, in sort order (0.6.0). */
+    public static native String filterCaptureIdsJson(String projectJson,
+            String filterJson);
+
+    /** Duplicate groups (same SHA-256) across projects JSON (0.6.0). */
+    public static native String duplicatesJson(String projectsJson);
+
+    /** "1.24 km \u00b7 NE (45\u00b0)" or "" for invalid coords (0.6.0). */
+    public static native String distanceBearing(double lat1, double lon1,
+            double lat2, double lon2, boolean imperial);
+
+    /** Salted iterated SHA-256 of an app-lock PIN (0.6.0). */
+    public static native String hashPin(String pin, String saltHex);
+
+    public static native boolean verifyPin(String pin, String saltHex,
+            String expectedHex);
     /** Two-hash sync decision (local/remote hashes at last sync). */
     public static native String syncDecisionState(String localHash, String remoteHash,
             String lastLocalHash, String lastRemoteHash,

@@ -28,6 +28,14 @@ final class CaptureActions {
         List<String> items = new ArrayList<>();
         items.add("💬 Comments");
         items.add("🔗 Share link (my server)");
+        items.add(capture.optBoolean("favourite")
+                ? "★ Remove favourite" : "☆ Mark favourite");
+        if (CrewStore.canWrite(activity)) {
+            items.add("🖼 Use as project cover");
+        }
+        if (!capture.isNull("latitude") && !capture.isNull("longitude")) {
+            items.add("📍 Open in maps");
+        }
         if (CrewStore.canWrite(activity)) {
             items.add("Edit note / tags");
             if (!isVideo) items.add("Markup / measure");
@@ -43,6 +51,12 @@ final class CaptureActions {
                         openComments(activity, projectId, capture);
                     } else if (chosen.startsWith("🔗")) {
                         shareLink(activity, projectId, capture);
+                    } else if (chosen.contains("favourite")) {
+                        toggleFavourite(activity, projectId, capture, onChanged);
+                    } else if (chosen.contains("cover")) {
+                        setCover(activity, projectId, capture, onChanged);
+                    } else if (chosen.contains("maps")) {
+                        openInMaps(activity, capture);
                     } else if (chosen.startsWith("Edit")) {
                         editDialog(activity, projectId, capture, onChanged);
                     } else if (chosen.startsWith("Markup")) {
@@ -160,5 +174,56 @@ final class CaptureActions {
                 })
                 .setNegativeButton("Cancel", null)
                 .show();
+    }
+    /** Star/unstar a capture (0.6.0); stored in project.json + sidecar. */
+    static void toggleFavourite(Activity activity, String projectId,
+                                JSONObject capture, Runnable onChanged) {
+        boolean now = !capture.optBoolean("favourite");
+        try {
+            JSONObject patch = new JSONObject();
+            patch.put("favourite", now);
+            JSONObject updated = ProjectStore.updateCapture(
+                    activity, projectId, capture.optString("id"), patch);
+            Toast.makeText(activity, updated == null
+                    ? "Could not update the capture."
+                    : now ? "★ Marked favourite." : "Favourite removed.",
+                    Toast.LENGTH_SHORT).show();
+            if (updated != null && onChanged != null) onChanged.run();
+        } catch (Exception e) {
+            Toast.makeText(activity, "Could not update the capture.",
+                    Toast.LENGTH_LONG).show();
+        }
+    }
+
+    /** Make this capture the project's cover photo (0.6.0). */
+    static void setCover(Activity activity, String projectId,
+                         JSONObject capture, Runnable onChanged) {
+        JSONObject project = ProjectStore.load(activity, projectId);
+        if (project == null) return;
+        try {
+            project.put("cover_capture_id", capture.optString("id"));
+            ProjectStore.save(activity, project);
+            Toast.makeText(activity, "Cover photo set.",
+                    Toast.LENGTH_SHORT).show();
+            if (onChanged != null) onChanged.run();
+        } catch (Exception e) {
+            Toast.makeText(activity, "Could not set the cover photo.",
+                    Toast.LENGTH_LONG).show();
+        }
+    }
+
+    static void openInMaps(Activity activity, JSONObject capture) {
+        double lat = capture.optDouble("latitude");
+        double lon = capture.optDouble("longitude");
+        String uri = String.format(java.util.Locale.US,
+                "geo:%f,%f?q=%f,%f(%s)", lat, lon, lat, lon,
+                android.net.Uri.encode(capture.optString("file_name")));
+        try {
+            activity.startActivity(new Intent(Intent.ACTION_VIEW,
+                    android.net.Uri.parse(uri)));
+        } catch (Exception e) {
+            Toast.makeText(activity, "No maps app found on this device.",
+                    Toast.LENGTH_LONG).show();
+        }
     }
 }

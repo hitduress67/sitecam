@@ -165,7 +165,7 @@ public class WalkthroughActivity extends Activity {
                 && !capture.isNull("longitude");
         StringBuilder text = new StringBuilder();
         text.append(index + 1).append(" / ").append(captures.size())
-                .append(" · ").append(Native.stamp(capture.optLong("taken_at"),
+                .append(" · ").append(AppSettings.stamp(this, capture.optLong("taken_at"),
                         hasGps ? capture.optDouble("latitude") : 0,
                         hasGps ? capture.optDouble("longitude") : 0, hasGps));
         if (!capture.optString("note").isEmpty()) {

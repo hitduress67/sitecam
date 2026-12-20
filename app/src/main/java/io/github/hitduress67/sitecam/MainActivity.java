@@ -67,9 +67,20 @@ import java.util.UUID;
  * user's server, local notifications, foreground-service uploads,
  * export/import/backup/restore, integrity check and storage
  * cleanup.
+ *
+ * 0.6.0 "Find": in-app Camera2 camera (system camera fallback),
+ * search, project status/cover/archive, favourites, capture
+ * filters/sort, duplicate detection, map + timeline, settings hub,
+ * onboarding and app lock (PIN/biometric).
  */
 public class MainActivity extends Activity {
+    static final String EXTRA_OPEN_PROJECT = "open_project_id";
+    static final String EXTRA_OPEN_INVOICES = "open_invoices";
+    static final String EXTRA_OPEN_SERVER = "open_server";
+    static final String EXTRA_OPEN_BRANDING = "open_branding";
+
     private static final int REQ_CAMERA = 1;
+    private static final int REQ_INAPP_CAMERA = 6;
     private static final int REQ_LOCATION = 2;
     private static final int REQ_VIEWER = 3;
     private static final int REQ_LOGO = 4;
@@ -89,6 +100,11 @@ public class MainActivity extends Activity {
     private boolean pendingIsVideo;
     private boolean pendingIsDocument;
     private long pendingTakenAt;
+
+    // 0.6.0 list/filter state.
+    private String projectFilter = "all";
+    private JSONObject captureFilter; // null = no filter
+    private String captureFilterLabel = "";
 
     // Live GPS fix state.
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
@@ -170,6 +186,8 @@ public class MainActivity extends Activity {
         b.setText(label);
         b.setTextColor(TEXT);
         b.setBackgroundColor(CARD);
+        b.setMinHeight(dp(48));
+        b.setContentDescription(label);
         b.setOnClickListener(onClick);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
@@ -210,7 +228,14 @@ public class MainActivity extends Activity {
                     Manifest.permission.POST_NOTIFICATIONS},
                     REQ_NOTIFICATIONS);
         }
+        AppLock.install(getApplication());
         showProjects();
+        handleOpenIntent(getIntent());
+        if (!AppSettings.onboardingDone(this)) {
+            Onboarding.show(this, () -> {
+                if (CrewStore.isAdmin(this)) serverSettingsDialog();
+            });
+        }
         UploadQueue.setChangeListener(() -> runOnUiThread(() -> {
             if (openProjectId != null && !isFinishing()) showProject(openProjectId);
         }));
@@ -224,6 +249,35 @@ public class MainActivity extends Activity {
         UploadQueue.setChangeListener(null);
         stopLiveFix();
         super.onDestroy();
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        handleOpenIntent(intent);
+    }
+
+    /** Deep links from search/timeline/settings (0.6.0). */
+    private void handleOpenIntent(Intent intent) {
+        if (intent == null) return;
+        String projectId = intent.getStringExtra(EXTRA_OPEN_PROJECT);
+        if (projectId != null && loadProject(projectId) != null) {
+            showProject(projectId);
+            if (intent.getBooleanExtra(EXTRA_OPEN_INVOICES, false)) {
+                Intent invoices = new Intent(this, InvoicesActivity.class);
+                invoices.putExtra(InvoicesActivity.EXTRA_PROJECT_ID, projectId);
+                startActivityForResult(invoices, REQ_VIEWER);
+            }
+            return;
+        }
+        if (intent.getBooleanExtra(EXTRA_OPEN_SERVER, false)
+                && CrewStore.isAdmin(this)) {
+            serverSettingsDialog();
+        } else if (intent.getBooleanExtra(EXTRA_OPEN_BRANDING, false)
+                && CrewStore.isAdmin(this)) {
+            brandingDialog();
+        }
     }
 
     @Override
@@ -245,6 +299,32 @@ public class MainActivity extends Activity {
         root.addView(text(Native.version() + " · no account, no default cloud", 13, MUTED));
         root.addView(text("You are " + CrewStore.describeCurrent(this)
                 + (CrewStore.isViewer(this) ? " · read-only" : ""), 14, ACCENT));
+
+        // Find (0.6.0): search, map, timeline, settings.
+        LinearLayout findRow = new LinearLayout(this);
+        findRow.setOrientation(LinearLayout.HORIZONTAL);
+        Button search = button("🔍 Search", v ->
+                startActivityForResult(new Intent(this, SearchActivity.class),
+                        REQ_VIEWER));
+        search.setLayoutParams(new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        Button map = button("📍 Map", v ->
+                startActivityForResult(new Intent(this, MapActivity.class),
+                        REQ_VIEWER));
+        map.setLayoutParams(new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        Button timeline = button("🕘 Timeline", v ->
+                startActivityForResult(new Intent(this, TimelineActivity.class),
+                        REQ_VIEWER));
+        timeline.setLayoutParams(new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        findRow.addView(search);
+        findRow.addView(map);
+        findRow.addView(timeline);
+        root.addView(findRow);
+        root.addView(button("⚙ Settings", v ->
+                startActivityForResult(new Intent(this, SettingsActivity.class),
+                        REQ_VIEWER)));
         root.addView(button("👥 Crew & roles", v -> {
             startActivityForResult(new Intent(this, CrewActivity.class),
                     REQ_VIEWER);
@@ -268,26 +348,185 @@ public class MainActivity extends Activity {
             startActivityForResult(new Intent(this, DataActivity.class),
                     REQ_VIEWER);
         }));
+        root.addView(button("⧉ Find duplicate captures", v -> duplicatesDialog(null)));
+
+        // Project status filter (0.6.0). Archived projects are hidden
+        // unless the Archived filter is picked.
+        root.addView(text("Projects", 19, TEXT));
+        final String[] filterValues = {"all", "active", "on_hold",
+                "complete", "archived"};
+        Spinner filterSpinner = new Spinner(this);
+        filterSpinner.setAdapter(new ArrayAdapter<>(this,
+                android.R.layout.simple_spinner_dropdown_item,
+                new String[]{"All (except archived)", "Active", "On hold",
+                        "Complete", "Archived"}));
+        filterSpinner.setContentDescription("Filter projects by status");
+        filterSpinner.setMinimumHeight(dp(48));
+        for (int i = 0; i < filterValues.length; i++) {
+            if (filterValues[i].equals(projectFilter)) {
+                filterSpinner.setSelection(i);
+            }
+        }
+        filterSpinner.setOnItemSelectedListener(
+                new android.widget.AdapterView.OnItemSelectedListener() {
+                    @Override
+                    public void onItemSelected(
+                            android.widget.AdapterView<?> parent, View view,
+                            int position, long id) {
+                        if (!filterValues[position].equals(projectFilter)) {
+                            projectFilter = filterValues[position];
+                            showProjects();
+                        }
+                    }
+
+                    @Override
+                    public void onNothingSelected(
+                            android.widget.AdapterView<?> parent) {}
+                });
+        root.addView(filterSpinner);
 
         List<JSONObject> projects = listProjects();
+        List<JSONObject> shown = new ArrayList<>();
+        for (JSONObject project : projects) {
+            String status = ProjectStore.statusOf(project);
+            if ("all".equals(projectFilter)
+                    ? !"archived".equals(status)
+                    : projectFilter.equals(status)) {
+                shown.add(project);
+            }
+        }
         if (projects.isEmpty()) {
             root.addView(text("No projects yet. Create one for the job you're on, "
                     + "then capture stamped photos as you work.", 15, MUTED));
+        } else if (shown.isEmpty()) {
+            root.addView(text("No projects with this status. "
+                    + "Pick a different filter above.", 15, MUTED));
         }
-        for (JSONObject p : projects) {
+        for (JSONObject p : shown) {
             String id = p.optString("id");
-            int captures = p.optJSONArray("captures") == null
-                    ? 0 : p.optJSONArray("captures").length();
+            JSONArray captures = p.optJSONArray("captures");
+            int captureCount = captures == null ? 0 : captures.length();
+            int favourites = 0;
+            if (captures != null) {
+                for (int i = 0; i < captures.length(); i++) {
+                    JSONObject c = captures.optJSONObject(i);
+                    if (c != null && c.optBoolean("favourite")) favourites++;
+                }
+            }
             String sub = p.optString("client");
             if (!p.optString("address").isEmpty()) {
                 sub = sub.isEmpty() ? p.optString("address")
                         : sub + " · " + p.optString("address");
             }
-            root.addView(button(
-                    p.optString("name") + "\n" + captures + " capture(s)"
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(android.view.Gravity.CENTER_VERTICAL);
+            ImageView cover = new ImageView(this);
+            cover.setScaleType(ImageView.ScaleType.CENTER_CROP);
+            cover.setBackgroundColor(CARD);
+            cover.setContentDescription("Cover photo for "
+                    + p.optString("name"));
+            cover.setLayoutParams(new LinearLayout.LayoutParams(dp(64), dp(64)));
+            JSONObject coverCapture = ProjectStore.coverCapture(p);
+            if (coverCapture != null) {
+                boolean coverVideo = "video".equals(coverCapture.optString("kind"))
+                        || coverCapture.optString("file_name")
+                                .toLowerCase().endsWith(".mp4");
+                ThumbCache.loadInto(cover,
+                        ProjectStore.displayFile(this, id, coverCapture),
+                        192, coverVideo);
+            }
+            row.addView(cover);
+            Button open = button(
+                    p.optString("name") + "\n"
+                            + ProjectStore.statusLabel(ProjectStore.statusOf(p))
+                            + " · " + captureCount + " capture(s)"
+                            + (favourites > 0 ? " · ★" + favourites : "")
                             + (sub.isEmpty() ? "" : " · " + sub),
-                    v -> showProject(id)));
+                    v -> showProject(id));
+            open.setLayoutParams(new LinearLayout.LayoutParams(
+                    0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+            row.addView(open);
+            root.addView(row);
         }
+    }
+
+    /**
+     * Duplicate captures by SHA-256 (0.6.0), across all projects or
+     * one project. Tapping a copy opens it; deleting stays the
+     * normal long-press/admin flow so nothing is removed by accident.
+     */
+    private void duplicatesDialog(String onlyProjectId) {
+        toast("Checking capture hashes…");
+        new Thread(() -> {
+            String json = Native.duplicatesJson(
+                    ProjectStore.allProjectsJson(this));
+            runOnUiThread(() -> {
+                try {
+                    JSONArray groups = new JSONArray(json);
+                    List<String> labels = new ArrayList<>();
+                    List<String[]> targets = new ArrayList<>();
+                    for (int i = 0; i < groups.length(); i++) {
+                        JSONObject group = groups.optJSONObject(i);
+                        if (group == null) continue;
+                        JSONArray copies = group.optJSONArray("captures");
+                        if (copies == null) continue;
+                        boolean relevant = onlyProjectId == null;
+                        for (int j = 0; j < copies.length() && !relevant; j++) {
+                            JSONObject copy = copies.optJSONObject(j);
+                            relevant = copy != null && onlyProjectId.equals(
+                                    copy.optString("project_id"));
+                        }
+                        if (!relevant) continue;
+                        labels.add("⧉ " + copies.length()
+                                + " identical captures · hash "
+                                + group.optString("sha256").substring(0,
+                                        Math.min(12,
+                                                group.optString("sha256").length()))
+                                + "…");
+                        targets.add(null);
+                        for (int j = 0; j < copies.length(); j++) {
+                            JSONObject copy = copies.optJSONObject(j);
+                            if (copy == null) continue;
+                            labels.add("   " + copy.optString("file_name")
+                                    + " · " + copy.optString("project_name"));
+                            targets.add(new String[]{
+                                    copy.optString("project_id"),
+                                    copy.optString("capture_id")});
+                        }
+                    }
+                    if (labels.isEmpty()) {
+                        new AlertDialog.Builder(this)
+                                .setTitle("Duplicates")
+                                .setMessage("No duplicate captures found. "
+                                        + "Every hashed capture is unique.")
+                                .setPositiveButton("Done", null)
+                                .show();
+                        return;
+                    }
+                    new AlertDialog.Builder(this)
+                            .setTitle("Duplicate captures (same SHA-256)")
+                            .setItems(labels.toArray(new String[0]),
+                                    (dialog, which) -> {
+                                        String[] target = targets.get(which);
+                                        if (target == null) return;
+                                        Intent intent = new Intent(this,
+                                                PhotoViewerActivity.class);
+                                        intent.putExtra(
+                                                PhotoViewerActivity.EXTRA_PROJECT_ID,
+                                                target[0]);
+                                        intent.putExtra(
+                                                PhotoViewerActivity.EXTRA_CAPTURE_ID,
+                                                target[1]);
+                                        startActivityForResult(intent, REQ_VIEWER);
+                                    })
+                            .setNegativeButton("Close", null)
+                            .show();
+                } catch (Exception e) {
+                    toast("Could not check duplicates: " + e.getMessage());
+                }
+            });
+        }).start();
     }
 
     private void newProjectDialog() {
@@ -327,6 +566,8 @@ public class MainActivity extends Activity {
                         p.put("signoffs", new JSONArray());
                         p.put("updated_at", System.currentTimeMillis() / 1000);
                         p.put("crew", new JSONArray());
+                        p.put("status", "active");
+                        p.put("cover_capture_id", "");
                         p.put("comments", new JSONArray());
                         p.put("activity", new JSONArray());
                         ActivityLog.append(this, p, "project",
@@ -363,6 +604,23 @@ public class MainActivity extends Activity {
                 + (CrewStore.isViewer(this)
                         ? " · read-only: capture and editing are off" : ""),
                 13, ACCENT));
+        // Project status + archive (0.6.0).
+        LinearLayout statusRow = new LinearLayout(this);
+        statusRow.setOrientation(LinearLayout.HORIZONTAL);
+        statusRow.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        TextView statusLabel = text("Status: "
+                + ProjectStore.statusLabel(ProjectStore.statusOf(p)), 15, ACCENT);
+        statusLabel.setLayoutParams(new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        statusRow.addView(statusLabel);
+        if (CrewStore.canWrite(this)) {
+            Button changeStatus = button("Change…",
+                    v -> projectStatusDialog(id, p));
+            changeStatus.setLayoutParams(new LinearLayout.LayoutParams(
+                    0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+            statusRow.addView(changeStatus);
+        }
+        root.addView(statusRow);
         SyncEngine.maybeAutoSync(this, id,
                 () -> runOnUiThread(() -> {
                     if (id.equals(openProjectId) && !isFinishing()) {
@@ -383,6 +641,30 @@ public class MainActivity extends Activity {
             intent.putExtra(FeedActivity.EXTRA_PROJECT_ID, id);
             startActivityForResult(intent, REQ_VIEWER);
         }));
+        LinearLayout findRow = new LinearLayout(this);
+        findRow.setOrientation(LinearLayout.HORIZONTAL);
+        Button projectMap = button("📍 Map", v -> {
+            Intent intent = new Intent(this, MapActivity.class);
+            intent.putExtra(MapActivity.EXTRA_PROJECT_ID, id);
+            startActivityForResult(intent, REQ_VIEWER);
+        });
+        projectMap.setLayoutParams(new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        Button projectTimeline = button("🕘 Timeline", v -> {
+            Intent intent = new Intent(this, TimelineActivity.class);
+            intent.putExtra(TimelineActivity.EXTRA_PROJECT_ID, id);
+            startActivityForResult(intent, REQ_VIEWER);
+        });
+        projectTimeline.setLayoutParams(new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        Button projectDuplicates = button("⧉ Duplicates",
+                v -> duplicatesDialog(id));
+        projectDuplicates.setLayoutParams(new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        findRow.addView(projectMap);
+        findRow.addView(projectTimeline);
+        findRow.addView(projectDuplicates);
+        root.addView(findRow);
         root.addView(button("📋 Report options (PDF / HTML)…",
                 v -> reportOptionsDialog(id)));
         root.addView(button("🔗 Client update & share links…",
@@ -496,18 +778,54 @@ public class MainActivity extends Activity {
         addPairSection(id, p);
         addWalkthroughSection(id, p);
 
-        // Captures: photo grid, newest first.
+        // Captures: photo grid, filtered/sorted by the Rust core (0.6.0).
         root.addView(text("Captures", 19, TEXT));
         JSONArray captures = p.optJSONArray("captures");
         if (captures == null || captures.length() == 0) {
-            root.addView(text("No captures yet.", 15, MUTED));
+            root.addView(text("No captures yet. Take the first photo, "
+                    + "video or document scan above.", 15, MUTED));
         } else {
-            root.addView(text("Tap a photo to view it · long-press to edit, "
-                    + "mark up or delete", 13, MUTED));
+            LinearLayout filterRow = new LinearLayout(this);
+            filterRow.setOrientation(LinearLayout.HORIZONTAL);
+            Button filterButton = button(captureFilter == null
+                    ? "⧩ Filter / sort captures…"
+                    : "⧩ Filter: " + captureFilterLabel,
+                    v -> captureFilterDialog(id));
+            filterButton.setLayoutParams(new LinearLayout.LayoutParams(
+                    0, LinearLayout.LayoutParams.WRAP_CONTENT, 2f));
+            filterRow.addView(filterButton);
+            if (captureFilter != null) {
+                Button clear = button("Clear", v -> {
+                    captureFilter = null;
+                    captureFilterLabel = "";
+                    showProject(id);
+                });
+                clear.setLayoutParams(new LinearLayout.LayoutParams(
+                        0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+                filterRow.addView(clear);
+            }
+            root.addView(filterRow);
             List<JSONObject> newestFirst = new ArrayList<>();
-            for (int i = captures.length() - 1; i >= 0; i--) {
-                JSONObject c = captures.optJSONObject(i);
-                if (c != null) newestFirst.add(c);
+            try {
+                JSONArray ids = new JSONArray(Native.filterCaptureIdsJson(
+                        p.toString(),
+                        captureFilter == null ? "{}" : captureFilter.toString()));
+                for (int i = 0; i < ids.length(); i++) {
+                    JSONObject c = ProjectStore.findCapture(p, ids.optString(i));
+                    if (c != null) newestFirst.add(c);
+                }
+            } catch (Exception e) {
+                for (int i = captures.length() - 1; i >= 0; i--) {
+                    JSONObject c = captures.optJSONObject(i);
+                    if (c != null) newestFirst.add(c);
+                }
+            }
+            root.addView(text(newestFirst.size() + " of " + captures.length()
+                    + " capture(s) · tap to view · long-press for "
+                    + "favourite, cover, edit, markup or delete", 13, MUTED));
+            if (newestFirst.isEmpty()) {
+                root.addView(text("No captures match this filter. "
+                        + "Clear it to see everything.", 15, MUTED));
             }
             java.util.Map<String, String> uploadStates =
                     UploadQueue.stateByCapture(this);
@@ -543,6 +861,154 @@ public class MainActivity extends Activity {
         }
     }
 
+    /** Change project status, including archive/unarchive (0.6.0). */
+    private void projectStatusDialog(String projectId, JSONObject project) {
+        String[] values = {"active", "on_hold", "complete", "archived"};
+        String[] labels = {"Active", "On hold", "Complete",
+                "Archived (hidden from the project list)"};
+        new AlertDialog.Builder(this)
+                .setTitle("Project status")
+                .setItems(labels, (dialog, which) -> {
+                    JSONObject fresh = loadProject(projectId);
+                    if (fresh == null) return;
+                    try {
+                        fresh.put("status", values[which]);
+                        ActivityLog.append(this, fresh, "project",
+                                "Status set to "
+                                        + ProjectStore.statusLabel(values[which]),
+                                "");
+                        saveProject(fresh);
+                        toast("Project is now "
+                                + ProjectStore.statusLabel(values[which])
+                                + ("archived".equals(values[which])
+                                        ? ". Find it under the Archived filter."
+                                        : "."));
+                        if ("archived".equals(values[which])) {
+                            showProjects();
+                        } else {
+                            showProject(projectId);
+                        }
+                    } catch (Exception e) {
+                        toast("Could not change status: " + e.getMessage());
+                    }
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    /** Capture filter/sort dialog; the Rust core applies it (0.6.0). */
+    private void captureFilterDialog(String projectId) {
+        LinearLayout form = new LinearLayout(this);
+        form.setOrientation(LinearLayout.VERTICAL);
+        form.setPadding(dp(8), dp(8), dp(8), dp(8));
+
+        form.addView(text("Type", 14, MUTED));
+        Spinner typeSpinner = new Spinner(this);
+        typeSpinner.setAdapter(new ArrayAdapter<>(this,
+                android.R.layout.simple_spinner_dropdown_item,
+                new String[]{"All types", "Photos", "Videos", "Documents"}));
+        typeSpinner.setMinimumHeight(dp(48));
+        form.addView(typeSpinner);
+
+        form.addView(text("Date", 14, MUTED));
+        Spinner dateSpinner = new Spinner(this);
+        dateSpinner.setAdapter(new ArrayAdapter<>(this,
+                android.R.layout.simple_spinner_dropdown_item,
+                new String[]{"All dates", "Today", "Last 7 days",
+                        "Last 30 days"}));
+        dateSpinner.setMinimumHeight(dp(48));
+        form.addView(dateSpinner);
+
+        EditText tag = new EditText(this);
+        tag.setHint("Tag (exact, e.g. before)");
+        tag.setMinHeight(dp(48));
+        form.addView(tag);
+        EditText author = new EditText(this);
+        author.setHint("Author name contains…");
+        author.setMinHeight(dp(48));
+        form.addView(author);
+
+        CheckBox favourites = new CheckBox(this);
+        favourites.setText("Favourites only ★");
+        favourites.setTextColor(TEXT);
+        favourites.setMinHeight(dp(48));
+        form.addView(favourites);
+
+        form.addView(text("Sort", 14, MUTED));
+        Spinner sortSpinner = new Spinner(this);
+        sortSpinner.setAdapter(new ArrayAdapter<>(this,
+                android.R.layout.simple_spinner_dropdown_item,
+                new String[]{"Newest first", "Oldest first",
+                        "Favourites first"}));
+        sortSpinner.setMinimumHeight(dp(48));
+        form.addView(sortSpinner);
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(form);
+        new AlertDialog.Builder(this)
+                .setTitle("Filter / sort captures")
+                .setView(scroll)
+                .setPositiveButton("Apply", (dialog, which) -> {
+                    try {
+                        JSONObject filter = new JSONObject();
+                        String[] kinds = {"", "photo", "video", "document"};
+                        String kind = kinds[typeSpinner.getSelectedItemPosition()];
+                        if (!kind.isEmpty()) filter.put("kind", kind);
+                        long now = System.currentTimeMillis() / 1000;
+                        int dateChoice = dateSpinner.getSelectedItemPosition();
+                        if (dateChoice == 1) {
+                            java.util.Calendar cal =
+                                    java.util.Calendar.getInstance();
+                            cal.set(java.util.Calendar.HOUR_OF_DAY, 0);
+                            cal.set(java.util.Calendar.MINUTE, 0);
+                            cal.set(java.util.Calendar.SECOND, 0);
+                            filter.put("from_at", cal.getTimeInMillis() / 1000);
+                        } else if (dateChoice == 2) {
+                            filter.put("from_at", now - 7L * 86_400L);
+                        } else if (dateChoice == 3) {
+                            filter.put("from_at", now - 30L * 86_400L);
+                        }
+                        if (!tag.getText().toString().trim().isEmpty()) {
+                            filter.put("tag", tag.getText().toString().trim());
+                        }
+                        if (!author.getText().toString().trim().isEmpty()) {
+                            filter.put("author",
+                                    author.getText().toString().trim());
+                        }
+                        if (favourites.isChecked()) {
+                            filter.put("favourites_only", true);
+                        }
+                        String[] sorts = {"newest", "oldest", "favourites_first"};
+                        filter.put("sort",
+                                sorts[sortSpinner.getSelectedItemPosition()]);
+                        captureFilter = filter;
+                        StringBuilder label = new StringBuilder();
+                        if (!kind.isEmpty()) label.append(kind).append(" ");
+                        if (favourites.isChecked()) label.append("★ ");
+                        if (filter.has("tag")) {
+                            label.append("#").append(filter.optString("tag"))
+                                    .append(" ");
+                        }
+                        if (filter.has("author")) {
+                            label.append("by ").append(filter.optString("author"))
+                                    .append(" ");
+                        }
+                        if (dateChoice > 0) {
+                            label.append(new String[]{"", "today", "7 days",
+                                    "30 days"}[dateChoice]).append(" ");
+                        }
+                        label.append(new String[]{"newest", "oldest",
+                                "★ first"}[sortSpinner.getSelectedItemPosition()]);
+                        captureFilterLabel = label.toString().trim();
+                        showProject(projectId);
+                    } catch (Exception e) {
+                        toast("Could not apply filter: " + e.getMessage());
+                    }
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
     private View gridCell(String projectId, JSONObject capture,
                           java.util.Map<String, String> uploadStates,
                           java.util.Map<String, Integer> commentCounts) {
@@ -558,11 +1024,10 @@ public class MainActivity extends Activity {
         thumb.setBackgroundColor(CARD);
         thumb.setLayoutParams(new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, dp(104)));
-        thumb.setTag(captureId);
         cell.addView(thumb);
 
         boolean hasGps = !capture.isNull("latitude") && !capture.isNull("longitude");
-        String stamp = Native.stamp(capture.optLong("taken_at"),
+        String stamp = AppSettings.stamp(this, capture.optLong("taken_at"),
                 hasGps ? capture.optDouble("latitude") : 0,
                 hasGps ? capture.optDouble("longitude") : 0,
                 hasGps);
@@ -576,7 +1041,8 @@ public class MainActivity extends Activity {
                 || capture.optString("file_name").toLowerCase().endsWith(".mp4");
         Integer countBoxed = commentCounts.get(captureId);
         int commentCount = countBoxed == null ? 0 : countBoxed;
-        String badges = (isVideo ? " 🎥" : "")
+        String badges = (capture.optBoolean("favourite") ? " ★" : "")
+                + (isVideo ? " 🎥" : "")
                 + (commentCount > 0 ? " 💬" + commentCount : "")
                 + (capture.optBoolean("original_removed") ? " ☁" : "")
                 + ("document".equals(capture.optString("kind")) ? " 📄" : "")
@@ -590,17 +1056,12 @@ public class MainActivity extends Activity {
         cell.addView(caption);
 
         File file = ProjectStore.displayFile(this, projectId, capture);
-        new Thread(() -> {
-            Bitmap bitmap = isVideo ? PhotoFiles.videoFrame(file, 360)
-                    : PhotoFiles.decodeDownsampled(file, 360);
-            if (bitmap != null) {
-                runOnUiThread(() -> {
-                    if (captureId.equals(thumb.getTag())) {
-                        thumb.setImageBitmap(bitmap);
-                    }
-                });
-            }
-        }).start();
+        ThumbCache.loadInto(thumb, file, 360, isVideo);
+        cell.setContentDescription((isVideo ? "Video" : "Photo") + " capture "
+                + capture.optString("file_name") + ", " + stamp
+                + (capture.optString("note").isEmpty() ? ""
+                        : ", " + capture.optString("note")));
+        cell.setMinimumHeight(dp(48));
 
         cell.setOnClickListener(v -> {
             Intent intent = new Intent(this, PhotoViewerActivity.class);
@@ -762,26 +1223,45 @@ public class MainActivity extends Activity {
         } else {
             pendingPhotoName = "DOC_" + System.currentTimeMillis() + ".jpg";
         }
-        Uri uri = ProofProvider.uriFor(projectId, pendingPhotoName);
-        Intent intent = new Intent(video
+        startLiveFix();
+        if (AppSettings.inAppCamera(this)) {
+            Intent intent = new Intent(this, CameraActivity.class);
+            intent.putExtra(CameraActivity.EXTRA_PROJECT_ID, projectId);
+            intent.putExtra(CameraActivity.EXTRA_FILE_NAME, pendingPhotoName);
+            intent.putExtra(CameraActivity.EXTRA_VIDEO, video);
+            startActivityForResult(intent, REQ_INAPP_CAMERA);
+        } else {
+            launchSystemCamera();
+        }
+    }
+
+    /**
+     * System-camera capture for the pending file — the settings
+     * choice, and the automatic fallback when the in-app camera
+     * reports any error, so a shot is never lost to a camera bug.
+     */
+    private void launchSystemCamera() {
+        if (pendingProjectId == null || pendingPhotoName == null) return;
+        Uri uri = ProofProvider.uriFor(pendingProjectId, pendingPhotoName);
+        Intent intent = new Intent(pendingIsVideo
                 ? MediaStore.ACTION_VIDEO_CAPTURE
                 : MediaStore.ACTION_IMAGE_CAPTURE);
         intent.putExtra(MediaStore.EXTRA_OUTPUT, uri);
-        if (video) {
+        if (pendingIsVideo) {
             intent.putExtra(MediaStore.EXTRA_DURATION_LIMIT, 180);
             intent.putExtra(MediaStore.EXTRA_VIDEO_QUALITY, 1);
         }
         intent.addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION
                 | Intent.FLAG_GRANT_READ_URI_PERMISSION);
         if (intent.resolveActivity(getPackageManager()) == null) {
-            toast(video ? "No video camera app found on this device."
+            toast(pendingIsVideo ? "No video camera app found on this device."
                     : "No camera app found on this device.");
             pendingProjectId = null;
             pendingPhotoName = null;
             pendingIsDocument = false;
+            stopLiveFix();
             return;
         }
-        startLiveFix();
         startActivityForResult(intent, REQ_CAMERA);
     }
 
@@ -802,8 +1282,22 @@ public class MainActivity extends Activity {
             else showProjects();
             return;
         }
-        if (requestCode != REQ_CAMERA || pendingProjectId == null
-                || pendingPhotoName == null) {
+        if (requestCode == REQ_INAPP_CAMERA) {
+            String cameraError = data == null ? null
+                    : data.getStringExtra(CameraActivity.EXTRA_CAMERA_ERROR);
+            if (resultCode != RESULT_OK && cameraError != null
+                    && pendingProjectId != null && pendingPhotoName != null) {
+                // In-app camera failed: same pending file, system camera.
+                toast("SiteCam camera unavailable (" + cameraError
+                        + ") — using the system camera.");
+                launchSystemCamera();
+                return;
+            }
+            // Success or user cancel: fall through to the shared path.
+        } else if (requestCode != REQ_CAMERA) {
+            return;
+        }
+        if (pendingProjectId == null || pendingPhotoName == null) {
             return;
         }
         String projectId = pendingProjectId;
@@ -862,7 +1356,7 @@ public class MainActivity extends Activity {
                 if (p == null) return;
                 File dir = ProjectStore.projectDir(this, projectId);
                 File photo = new File(dir, photoName);
-                String stamp = Native.stamp(takenAt,
+                String stamp = AppSettings.stamp(this, takenAt,
                         loc == null ? 0 : loc.getLatitude(),
                         loc == null ? 0 : loc.getLongitude(),
                         loc != null);
@@ -892,6 +1386,7 @@ public class MainActivity extends Activity {
                 capture.put("measurements", new JSONArray());
                 capture.put("thumbnail_file", "");
                 capture.put("original_removed", false);
+                capture.put("favourite", false);
                 CrewStore.stampAuthor(this, capture);
                 // Hash pins the original; the stamped copy is derived.
                 capture.put("sha256", Native.sha256Hex(ProjectStore.readBytes(photo)));
@@ -1083,7 +1578,7 @@ public class MainActivity extends Activity {
         if (capture == null) return "(missing capture)";
         boolean hasGps = !capture.isNull("latitude")
                 && !capture.isNull("longitude");
-        return Native.stamp(capture.optLong("taken_at"),
+        return AppSettings.stamp(this, capture.optLong("taken_at"),
                 hasGps ? capture.optDouble("latitude") : 0,
                 hasGps ? capture.optDouble("longitude") : 0, hasGps)
                 + (capture.optString("note").isEmpty() ? ""

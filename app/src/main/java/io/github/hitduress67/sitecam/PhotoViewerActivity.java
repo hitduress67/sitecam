@@ -181,6 +181,13 @@ public class PhotoViewerActivity extends Activity {
         if (CrewStore.canWrite(this)) {
             row2.addView(rowButton("🎙 Voice", v -> voiceDialog()));
         }
+        row2.addView(rowButton("★", v -> {
+            JSONObject capture = current();
+            if (capture != null) {
+                CaptureActions.toggleFavourite(this, projectId, capture,
+                        () -> reload(capture.optString("id")));
+            }
+        }));
         row2.addView(rowButton("More…", v -> moreMenu()));
         overlay.addView(row2);
 
@@ -211,6 +218,9 @@ public class PhotoViewerActivity extends Activity {
         b.setText(label);
         b.setTextColor(TEXT);
         b.setBackgroundColor(CARD);
+        b.setMinHeight(Math.round(48
+                * getResources().getDisplayMetrics().density));
+        b.setContentDescription(label);
         b.setOnClickListener(onClick);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
@@ -255,7 +265,7 @@ public class PhotoViewerActivity extends Activity {
         String captureId = capture.optString("id");
 
         boolean hasGps = !capture.isNull("latitude") && !capture.isNull("longitude");
-        stampView.setText(Native.stamp(capture.optLong("taken_at"),
+        stampView.setText(AppSettings.stamp(this, capture.optLong("taken_at"),
                 hasGps ? capture.optDouble("latitude") : 0,
                 hasGps ? capture.optDouble("longitude") : 0,
                 hasGps)
@@ -719,7 +729,7 @@ public class PhotoViewerActivity extends Activity {
                                 JSONObject other = others.get(i);
                                 boolean hasGps = !other.isNull("latitude")
                                         && !other.isNull("longitude");
-                                labels[i] = Native.stamp(other.optLong("taken_at"),
+                                labels[i] = AppSettings.stamp(this, other.optLong("taken_at"),
                                         hasGps ? other.optDouble("latitude") : 0,
                                         hasGps ? other.optDouble("longitude") : 0,
                                         hasGps)

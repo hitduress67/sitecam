@@ -609,7 +609,7 @@ public class FormsActivity extends Activity {
                 if (project == null || item == null) return;
                 long takenAt = System.currentTimeMillis() / 1000;
                 Location loc = lastKnownLocation();
-                String stamp = Native.stamp(takenAt,
+                String stamp = AppSettings.stamp(this, takenAt,
                         loc == null ? 0 : loc.getLatitude(),
                         loc == null ? 0 : loc.getLongitude(), loc != null);
                 String stampedName = PhotoFiles.stampedName(photoName);

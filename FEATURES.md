@@ -21,7 +21,7 @@ targeted) · **Equivalent** (different mechanism, same job) ·
 | Timestamp/GPS stamp in metadata + report | Done 0.1.0 |
 | Stamp burned into a copy of the photo | Done 0.2.0 |
 | Live GPS fix at capture | Done 0.2.0 |
-| In-app camera (torch, zoom, front/back, grid overlay) | Planned 0.6 (deferred from 0.3; system camera app used meanwhile) |
+| In-app camera (torch, zoom, front/back, grid overlay) | Done 0.6.0 (Camera2 photo/video, pinch+slider zoom, tap-to-focus; system camera remains a settings choice and the automatic fallback on any camera error; not yet device-verified) |
 | Before/after pairing + side-by-side compare | Done 0.3.0 (manual pairing or before/after tags; synced pinch zoom; report section) |
 | Markup/annotation (pen, arrows/shapes, text, colours, undo) | Done 0.3.0 (pen, arrow, rectangle, circle, text, colours, stroke width, undo/redo, clear; `<name>_markup.jpg` copy) |
 | Voice notes + speech-to-text | Done 0.3.0 as Equivalent: voice notes recorded/played in-app; transcript via Android speech recogniser with offline recognition requested — availability and on-device processing depend on the device's recogniser service, no cloud AI from SiteCam |
@@ -36,16 +36,16 @@ targeted) · **Equivalent** (different mechanism, same job) ·
 | Feature | Status |
 |---|---|
 | Projects with client/address | Done 0.1.0 |
-| Project status + cover photo | Planned 0.6 |
+| Project status + cover photo | Done 0.6.0 (active/on hold/complete/archived, list filter, chosen or newest cover in the project list) |
 | Photo grid + full-screen pinch-zoom viewer | Done 0.2.0 |
 | Edit note/tags, delete with confirmation | Done 0.2.0 |
 | Tags | Done 0.1.0 |
-| Favourites, archive | Planned 0.6 |
-| Duplicate detection by SHA-256 | Planned 0.6 (hashes already recorded) |
-| Search across projects/captures/notes/tags | Planned 0.6 |
-| Filters (date/tag/type) | Planned 0.6 |
-| Timeline per project | Planned 0.6 |
-| Map view | Equivalent planned 0.6: coordinate list + plotted canvas + open-in-maps intent. Offline map tiles are not bundled (size/licensing), documented |
+| Favourites, archive | Done 0.6.0 (star captures in grid/viewer, favourites filter/sort; archive is a project status, hidden until the Archived filter) |
+| Duplicate detection by SHA-256 | Done 0.6.0 (grouped across projects or per project, tap to open a copy; nothing auto-deleted) |
+| Search across projects/captures/notes/tags | Done 0.6.0 (also clients/addresses, codes, transcripts, document text, comments, invoices; core-scored, grouped results) |
+| Filters (date/tag/type) | Done 0.6.0 (plus author, favourites-only, newest/oldest/favourites-first sort; project list filters by status) |
+| Timeline per project | Done 0.6.0 (per project and cross-project, day-grouped; project feed day-grouped too) |
+| Map view | Done 0.6.0 as Equivalent: plotted lat/lon canvas with tappable pins + coordinate list with distance/bearing from here + open-in-maps intent. Offline map tiles are not bundled (size/licensing), documented in-app |
 | Comments on captures/projects | Done 0.5.0 (add/edit/delete, @mentions, in feed + reports) |
 
 ## Team & share
@@ -97,12 +97,12 @@ targeted) · **Equivalent** (different mechanism, same job) ·
 |---|---|
 | Dark UI | Done 0.1.0 |
 | Server settings + test connection | Done 0.2.0 |
-| Settings (stamp format, units, storage) | Planned 0.6 |
-| Onboarding (own-server setup) | Planned 0.6 |
-| Help/about | Planned 0.6 |
-| Accessibility pass, rotation/process-death hardening | Planned 0.6 |
+| Settings (stamp format, units, storage) | Done 0.6.0 (settings hub: stamp format, metric/imperial, camera choice/grid, links to server/branding/crew/data-storage) |
+| Onboarding (own-server setup) | Done 0.6.0 (first-run, skip-able, shown once, replayable from Settings) |
+| Help/about | Done 0.6.0 (in Settings) |
+| Accessibility pass, rotation/process-death hardening | Done 0.6.0 in part: 48dp targets, content descriptions, empty states, thumbnail LRU cache. Full rotation/process-death hardening and a real-device accessibility pass remain for 1.0 |
 | Integrity verify (re-hash vs sidecars) | Done 0.5.0 (streaming re-hash vs capture-time hash, core statuses) — pulled forward from 0.6 |
-| App lock (biometric/PIN) | Planned 0.6 if platform APIs allow without heavy deps |
+| App lock (biometric/PIN) | Done 0.6.0 (PIN salted/iterated hash encrypted under AndroidKeyStore; framework BiometricPrompt API 28+ when available, PIN fallback; re-lock timeout; privacy screen, not device encryption) |
 
 ## Release plan
 
@@ -120,8 +120,17 @@ targeted) · **Equivalent** (different mechanism, same job) ·
   client-update pages, share links, notifications, activity log,
   two-way sync with conflict copies, background uploads,
   export/import/backup, integrity check, storage cleanup.
-- **0.6 Search, map, timeline & polish**: search/filters, map
-  equivalent, timeline, favourites/archive, settings, onboarding,
-  help, accessibility, integrity verify, app lock.
-- **1.0 Parity-complete**: every row above Done or honestly
-  Equivalent/Not-equivalent, verified on a real device.
+- **0.6 Find** (shipped): in-app Camera2 camera with system-camera
+  fallback, search, filters/sort, project status/cover/archive,
+  favourites, duplicate detection, map equivalent, timeline,
+  settings hub, onboarding, help/about, accessibility pass,
+  app lock (PIN/biometric).
+- **1.0 Parity-complete** (next): real-device verification of
+  everything (camera, sync, FGS, notifications, biometrics),
+  rotation/process-death hardening, streaming S3 uploads for very
+  large files, screenshots from a real device, final polish.
+- Every row above must be Done or honestly Equivalent/
+  Not-equivalent at 1.0 — currently only the documented
+  equivalents/non-equivalents (OCR, barcode engine, integrations,
+  cloud AI, card payments, map tiles) remain, plus device
+  verification.

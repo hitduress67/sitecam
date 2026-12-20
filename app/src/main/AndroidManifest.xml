@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="io.github.hitduress67.sitecam"
-    android:versionCode="500"
-    android:versionName="0.5.0">
+    android:versionCode="600"
+    android:versionName="0.6.0">
 
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34" />
 
@@ -17,6 +17,13 @@
 
     <!-- Voice notes. Optional: everything else works without it. -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+
+    <!-- In-app Camera2 camera (0.6.0). Optional: denied or disabled
+         in settings falls back to the system camera app, which needs
+         no CAMERA permission from SiteCam. -->
+    <uses-permission android:name="android.permission.CAMERA" />
+    <!-- Optional biometric app-lock unlock (0.6.0); PIN is the fallback. -->
+    <uses-permission android:name="android.permission.USE_BIOMETRIC" />
 
     <!-- Local upload/sync notifications (0.5.0). Optional runtime
          permission on Android 13+; denied just means no notifications. -->
@@ -45,6 +52,10 @@
         </intent>
         <intent>
             <action android:name="android.media.action.VIDEO_CAPTURE" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="geo" />
         </intent>
     </queries>
     <uses-feature android:name="android.hardware.location.gps" android:required="false" />
@@ -120,6 +131,38 @@
         <activity
             android:name=".DataActivity"
             android:exported="false"
+            android:configChanges="orientation|screenSize|keyboardHidden" />
+
+        <activity
+            android:name=".CameraActivity"
+            android:exported="false"
+            android:screenOrientation="portrait"
+            android:configChanges="orientation|screenSize|keyboardHidden" />
+
+        <activity
+            android:name=".SearchActivity"
+            android:exported="false"
+            android:configChanges="orientation|screenSize|keyboardHidden" />
+
+        <activity
+            android:name=".MapActivity"
+            android:exported="false"
+            android:configChanges="orientation|screenSize|keyboardHidden" />
+
+        <activity
+            android:name=".TimelineActivity"
+            android:exported="false"
+            android:configChanges="orientation|screenSize|keyboardHidden" />
+
+        <activity
+            android:name=".SettingsActivity"
+            android:exported="false"
+            android:configChanges="orientation|screenSize|keyboardHidden" />
+
+        <activity
+            android:name=".LockActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
             android:configChanges="orientation|screenSize|keyboardHidden" />
 
         <service

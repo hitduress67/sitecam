@@ -60,20 +60,31 @@ Codenames are assigned when a release is cut.
 - [x] Export/import project zip, backup/restore, integrity check,
       storage usage + optional cleanup after confirmed upload.
 
-## 0.6 — Search, map, timeline & polish
-- Search across projects/captures/notes/tags; filters; timeline;
-  favourites; archive; duplicate detection by hash.
-- Map equivalent: coordinate list, plotted canvas, open-in-maps
-  (no bundled offline tiles — see FEATURES.md).
-- In-app camera controls: torch, zoom, front/back, grid overlay
-  (deferred from 0.3).
-- Project status/cover, settings (stamp, units, storage),
-  onboarding, help/about, accessibility, app lock. (Integrity
-verify shipped early in 0.5.0.)
+## 0.6 — Find ✓ done (0.6.0, 2026-12-20)
+- [x] Search across projects/captures/notes/tags/comments/invoices;
+      capture filters/sort; cross-project + per-project timeline;
+      favourites; archive (project status); duplicate detection
+      by SHA-256.
+- [x] Map equivalent: plotted lat/lon canvas with tappable pins,
+      coordinate list with distance/bearing, open-in-maps
+      (no bundled offline tiles — see FEATURES.md).
+- [x] In-app Camera2 camera: photo/video, torch, pinch/slider
+      zoom, front/back, grid overlay, tap-to-focus; system camera
+      remains a settings choice and the automatic error fallback.
+- [x] Project status/cover, settings hub (stamp format, units,
+      camera, server/branding/crew/data links), onboarding,
+      help/about, accessibility pass (48dp targets, content
+      descriptions, empty states, thumbnail cache), app lock
+      (PIN + framework biometrics). (Integrity verify shipped
+      early in 0.5.0.)
 
 ## 1.0 — Parity-complete
 - Every FEATURES.md row Done or honestly Equivalent/Not-equivalent,
-  verified on a real device.
+  verified on a real device: camera, GPS, sync against real
+  WebDAV/S3 servers, background uploads, notifications, biometric
+  unlock, rotation/process-death hardening.
+- Stream large files on the S3 path instead of loading in memory.
+- Screenshots from a real device; final polish.
 
 Explicitly not planned: accounts with us, subscriptions, a
 proprietary cloud, a third-party integration marketplace, cloud AI,

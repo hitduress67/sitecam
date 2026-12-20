@@ -16,7 +16,7 @@ only network traffic SiteCam ever makes is to the endpoint you
 configure in Server settings. Until you configure one, everything
 stays on the phone and the app works fully offline.
 
-## What it does (0.5.0 "Crew")
+## What it does (0.6.0 "Find")
 
 - **Projects** — one per job, with client and site address.
 - **Your server, auto-upload** — configure a WebDAV, S3-compatible or
@@ -25,7 +25,10 @@ stays on the phone and the app works fully offline.
   server, with a persistent retry queue, Wi-Fi-only option, per-capture
   upload state, manual upload/retry, and credentials encrypted with
   AndroidKeyStore. See "Server setup" below.
-- **Stamped captures** — photos and video taken through your camera app, saved into
+- **Stamped captures** — photos and video taken with SiteCam's own
+  camera (torch, pinch/slider zoom, front/back, grid overlay,
+  tap-to-focus) or your system camera app (settings choice, and the
+  automatic fallback if the in-app camera ever fails), saved into
   the project with a metadata sidecar: timestamp, GPS (a live fix at
   capture time if you grant location permission), note, tags, and a
   SHA-256 hash pinning the original file's contents at capture time.
@@ -124,6 +127,19 @@ stays on the phone and the app works fully offline.
   project and can delete local originals whose upload is confirmed
   (metadata + thumbnail stay, original remains on your server and
   can be re-downloaded explicitly).
+- **Find it again** — search across projects, clients, addresses,
+  notes, tags, codes, transcripts, comments and invoices; filter
+  captures by type/date/tag/author/favourites and sort them; star
+  favourites; set project status (active/on hold/complete/archived)
+  and a cover photo; spot duplicate captures by SHA-256; see GPS
+  captures on a plotted map with distance/bearing from here and
+  open-in-maps; browse a day-grouped timeline across projects.
+- **Settings, onboarding, app lock** — stamp format, metric/imperial
+  units and camera choice in one settings hub; a skip-able first-run
+  tour explaining the own-server model; optional PIN app lock
+  (salted hash encrypted with AndroidKeyStore, PIN never stored)
+  with fingerprint/face unlock where the device offers it and a
+  re-lock timeout.
 - **No middleman** — no sign-up, no subscription, no tracking, no
   default cloud. The `INTERNET` permission exists solely to reach the
   server you configure.
@@ -157,8 +173,11 @@ metadata and reports rather than burned into frames, very large files
 are hashed/uploaded from memory on the S3 path, document crop is
 rectangular with no perspective correction or OCR, barcode scanning
 needs an installed scanner app (or manual entry), speech-to-text
-depends on the device's recogniser service, and capture still uses
-your system camera app (in-app camera controls are planned).
+depends on the device's recogniser service, the map is a plotted
+coordinate canvas with no bundled tiles (open-in-maps hands off to
+your maps app), and the in-app camera, biometric unlock and other
+device paths still need a real-device pass — the system camera
+fallback exists precisely so a camera failure never loses a shot.
 
 Screenshots will be added once the first release has been used on a real
 device; placeholder images would not be honest.
@@ -169,7 +188,9 @@ device; placeholder images would not be honest.
   formatting, integrity hashing, SigV4 signing, upload paths,
   report filtering/templates and HTML generation, form validation,
   money/invoice totals, crew/mentions, sync conflict decisions,
-  zip validation, WebDAV/S3 listing parsers, unit tests.
+  zip validation, WebDAV/S3 listing parsers, search scoring,
+  capture filters, duplicate grouping, haversine/bearing, PIN
+  hashing, unit tests (48).
 - `app/` — thin Android shell (Java, programmatic UI)
   calling the Rust core over JNI.
 - No Gradle. `build.sh` runs cargo → aapt2 → javac → d8 → zipalign →
@@ -195,7 +216,7 @@ releases supply `KEYSTORE`, `KS_PASS` and `KS_ALIAS` via the environment.
 ## Versioning
 
 Semantic versioning with a codename per minor release, e.g.
-**0.5.0 "Crew"**. Android `versionCode` is derived from the
+**0.6.0 "Find"**. Android `versionCode` is derived from the
 version: `major*10000 + minor*100 + patch` (0.1.0 → 100 going forward;
 the initial 0.1.0 build shipped with versionCode 1 before the scheme
 was written down, and codes only ever increase from there).

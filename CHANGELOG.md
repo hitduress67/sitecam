@@ -6,6 +6,90 @@ and versions follow semantic versioning with a codename per minor
 release. Android `versionCode = major*10000 + minor*100 + patch`
 going forward (the initial 0.1.0 build used versionCode 1).
 
+## [0.6.0 "Find"] - 2026-12-20
+
+Finding things again, plus SiteCam's own camera. Search, map and
+timeline run entirely on the phone over data already there; the
+in-app camera writes into the same stamp/GPS/hash/upload pipeline
+as the system camera, which remains a settings choice and the
+automatic fallback if the in-app camera ever fails.
+
+### Added
+- **In-app camera** (Camera2, no AndroidX): photo and video
+  (MediaRecorder, 3-minute cap) with torch toggle, pinch + slider
+  zoom (digital crop region), front/back switch, rule-of-thirds
+  grid overlay and tap-to-focus metering. The file lands in the
+  project folder under the pending capture name, so stamping, live
+  GPS, hashing, note/tags and auto-upload are unchanged. Any error
+  — permission denied, no camera, session failure — falls back to
+  the system camera app for the same capture; Settings can also
+  choose the system camera permanently. Document scans use the
+  same camera choice.
+- **Search**: across projects (name/client/address/status),
+  captures (note, tags, codes, transcript, document text, author,
+  measurements, file name), comments and estimates/invoices
+  (number, client, status, line items). Every word must match
+  (AND), whole-word and phrase matches rank higher, scoring lives
+  in the Rust core; results are grouped and tap through to the
+  project, capture or invoice list.
+- **Project status, cover, archive**: active / on hold / complete /
+  archived per project, list filter by status (archived hidden
+  until picked), cover photo per project (long-press a capture;
+  newest is the default) shown in the project list.
+- **Favourites**: star captures from the grid long-press menu or
+  the viewer; favourite counts in the project list and timeline.
+- **Capture filters/sort**: type, date (today/7/30 days), tag,
+  author, favourites-only, and newest/oldest/favourites-first
+  ordering — applied by the Rust core, with a showing-X-of-Y line
+  and one-tap clear.
+- **Duplicate detection**: captures sharing a SHA-256, across all
+  projects or one project, grouped oldest-first; tapping a copy
+  opens it. Nothing is auto-deleted.
+- **Map**: GPS captures plotted on a lat/lon canvas (longitude
+  scaled by cos(latitude), north marked, tap a pin), coordinate
+  list with distance/bearing from here (Rust haversine, metric or
+  imperial per settings), and open-in-maps via a `geo:` intent.
+  No map tiles are bundled (size/licensing) — stated on screen.
+- **Timeline**: captures + activity across all projects or one
+  project, grouped by local day (Today/Yesterday/date), tapping
+  through to captures/projects. Project feed activity is also
+  day-grouped now.
+- **Settings hub**: stamp format (date/time/GPS combinations for
+  new burned-in stamps and on-screen stamps; reports keep the
+  full stamp), distance units, camera choice + grid, and links to
+  server, branding, crew and data/storage. Help and about live
+  here too.
+- **Onboarding**: first-run welcome explaining the own-server
+  model (skip-able, shown once, replayable from Settings).
+- **App lock**: optional 4-8 digit PIN — only a salted, iterated
+  SHA-256 (Rust core) is kept, itself encrypted with an
+  AndroidKeyStore key; the PIN is never stored. Optional
+  fingerprint/face unlock via the framework BiometricPrompt
+  (API 28+, availability checked, PIN always the fallback) and a
+  re-lock timeout (immediately / 1 / 5 / 15 minutes / app start
+  only). It is a privacy screen for the app UI, not device
+  encryption, and Settings says so.
+- **Polish/accessibility**: 48dp minimum touch targets on shared
+  buttons/fields, content descriptions on controls, grid cells,
+  covers and the map plot, empty states for search/map/timeline/
+  filters, and an in-memory LRU thumbnail cache (keyed by path,
+  size and mtime) so grid rebuilds stop re-decoding JPEGs.
+- Rust core: search scoring, capture filter/sort, duplicate
+  grouping, haversine/bearing/compass/distance formatting, PIN
+  hashing/verification, project status normalisation, stamp
+  formats, `status`/`cover_capture_id`/`favourite` model fields
+  with serde defaults for old files. 48 tests total.
+
+### Notes
+- The in-app camera is the riskiest piece in this release and is
+  **not device-tested**: verified by core tests, a clean APK build
+  and CI only. That is exactly why every failure path falls back
+  to the system camera and the system camera stays a settings
+  choice. Camera, biometric prompt and app-lock timing all need a
+  real-device pass before 1.0.
+- Search covers data on this phone; projects only on your server
+  appear after download/sync, as before.
+
 ## [0.5.0 "Crew"] - 2026-12-20
 
 Team, share and sync — in SiteCam's model. No accounts, no

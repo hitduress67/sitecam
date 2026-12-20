@@ -328,4 +328,71 @@ final class ProjectStore {
             // Best effort: the JSON entry is already gone.
         }
     }
+    /** Every project on this phone, newest created first (0.6.0). */
+    static java.util.List<JSONObject> allProjects(Context context) {
+        java.util.List<JSONObject> out = new java.util.ArrayList<>();
+        File[] dirs = projectsDir(context).listFiles();
+        if (dirs != null) {
+            for (File d : dirs) {
+                if (d.isDirectory()) {
+                    JSONObject project = load(context, d.getName());
+                    if (project != null) out.add(project);
+                }
+            }
+        }
+        out.sort((a, b) -> Long.compare(b.optLong("created_at"),
+                a.optLong("created_at")));
+        return out;
+    }
+
+    /** All projects as one JSON array, for the Rust search/duplicates. */
+    static String allProjectsJson(Context context) {
+        JSONArray array = new JSONArray();
+        for (JSONObject project : allProjects(context)) array.put(project);
+        return array.toString();
+    }
+
+    /** Normalised project status (mirrors the Rust core, 0.6.0). */
+    static String statusOf(JSONObject project) {
+        String status = project == null ? ""
+                : project.optString("status").trim().toLowerCase(java.util.Locale.US)
+                        .replace(' ', '_').replace('-', '_');
+        switch (status) {
+            case "on_hold": case "hold": case "paused": return "on_hold";
+            case "complete": case "completed": case "done": return "complete";
+            case "archived": case "archive": return "archived";
+            default: return "active";
+        }
+    }
+
+    static String statusLabel(String status) {
+        switch (status == null ? "active" : status) {
+            case "on_hold": return "On hold";
+            case "complete": return "Complete";
+            case "archived": return "Archived";
+            default: return "Active";
+        }
+    }
+
+    /** Cover capture: the chosen one, else the newest capture (0.6.0). */
+    static JSONObject coverCapture(JSONObject project) {
+        if (project == null) return null;
+        String coverId = project.optString("cover_capture_id");
+        if (!coverId.isEmpty()) {
+            JSONObject chosen = findCapture(project, coverId);
+            if (chosen != null) return chosen;
+        }
+        JSONArray captures = project.optJSONArray("captures");
+        JSONObject newest = null;
+        if (captures != null) {
+            for (int i = 0; i < captures.length(); i++) {
+                JSONObject c = captures.optJSONObject(i);
+                if (c != null && (newest == null
+                        || c.optLong("taken_at") >= newest.optLong("taken_at"))) {
+                    newest = c;
+                }
+            }
+        }
+        return newest;
+    }
 }

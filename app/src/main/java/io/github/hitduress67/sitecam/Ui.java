@@ -36,6 +36,8 @@ final class Ui {
         b.setText(label);
         b.setTextColor(TEXT);
         b.setBackgroundColor(CARD);
+        b.setMinHeight(dp(a, 48));
+        b.setContentDescription(label);
         b.setOnClickListener(onClick);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
@@ -51,6 +53,8 @@ final class Ui {
         input.setText(value == null ? "" : value);
         input.setTextColor(TEXT);
         input.setHintTextColor(MUTED);
+        input.setMinHeight(dp(a, 48));
+        input.setContentDescription(hint);
         form.addView(input);
         return input;
     }

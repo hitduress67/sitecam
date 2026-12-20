@@ -79,7 +79,7 @@ public class CompareActivity extends Activity {
         TextView head = new TextView(this);
         boolean hasGps = !capture.isNull("latitude")
                 && !capture.isNull("longitude");
-        head.setText(label + "\n" + Native.stamp(capture.optLong("taken_at"),
+        head.setText(label + "\n" + AppSettings.stamp(this, capture.optLong("taken_at"),
                 hasGps ? capture.optDouble("latitude") : 0,
                 hasGps ? capture.optDouble("longitude") : 0, hasGps)
                 + (capture.optString("note").isEmpty() ? ""

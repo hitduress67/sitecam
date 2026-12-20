@@ -158,7 +158,17 @@ public class FeedActivity extends Activity {
                 }
                 events.sort((a, b) -> Long.compare(
                         b.optLong("created_at"), a.optLong("created_at")));
+                String currentDay = null;
+                java.text.SimpleDateFormat dayFormat =
+                        new java.text.SimpleDateFormat("yyyy-MM-dd",
+                                java.util.Locale.US);
                 for (JSONObject event : events) {
+                    String day = dayFormat.format(
+                            new java.util.Date(event.optLong("created_at") * 1000));
+                    if (!day.equals(currentDay)) {
+                        currentDay = day;
+                        root.addView(Ui.text(this, day, 15, Ui.ACCENT));
+                    }
                     root.addView(Ui.text(this,
                             when(event.optLong("created_at")) + " · "
                                     + event.optString("actor_name")
