@@ -1,12 +1,12 @@
 [package]
-name = "siteproof-core"
-version = "0.1.0"
+name = "sitecam-core"
+version = "0.2.0"
 edition = "2021"
-description = "SiteProof core: projects, captures, checklists, stamps and reports"
+description = "SiteCam core: projects, captures, checklists, stamps and reports"
 license = "MIT"
 
 [lib]
-name = "siteproof"
+name = "sitecam"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]

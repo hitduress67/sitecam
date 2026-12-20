@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# SiteProof APK build without Gradle: cargo -> aapt2 -> javac -> d8 -> zipalign -> apksigner
+# SiteCam APK build without Gradle: cargo -> aapt2 -> javac -> d8 -> zipalign -> apksigner
 #
 #   ./build.sh                     # arm64-v8a (phones), signed with release.keystore
 #   ABI=x86_64 ./build.sh          # emulator/CI ABI
@@ -36,7 +36,7 @@ TRIPLE_ENV="$(echo "$TRIPLE" | tr 'a-z' 'A-Z' | tr '-' '_')"
 export "CARGO_TARGET_${TRIPLE_ENV}_LINKER=$TOOLCHAIN/$CLANG"
 export "CARGO_TARGET_${TRIPLE_ENV}_AR=$TOOLCHAIN/llvm-ar"
 
-echo "==> SiteProof $VERSION (code $VERSION_CODE), ABI $ABI, triple $TRIPLE"
+echo "==> SiteCam $VERSION (code $VERSION_CODE), ABI $ABI, triple $TRIPLE"
 echo "    SDK=$SDK"
 echo "    NDK=$NDK"
 
@@ -53,8 +53,8 @@ mkdir -p "$OUT/compiled" "$OUT/classes" "$OUT/dex" "$OUT/gen" "$OUT/stage/lib/$A
 echo "==> rust ($TRIPLE)"
 cd "$ROOT/core"
 CARGO_TARGET_DIR="$ROOT/core/target" cargo build --release --target "$TRIPLE"
-cp "$ROOT/core/target/$TRIPLE/release/libsiteproof.so" "$OUT/stage/lib/$ABI/"
-ls -lh "$OUT/stage/lib/$ABI/libsiteproof.so"
+cp "$ROOT/core/target/$TRIPLE/release/libsitecam.so" "$OUT/stage/lib/$ABI/"
+ls -lh "$OUT/stage/lib/$ABI/libsitecam.so"
 
 echo "==> aapt2 compile"
 "$BT/aapt2" compile --dir "$APP/res" -o "$OUT/compiled/res.zip"
@@ -87,7 +87,7 @@ cp "$OUT/base.apk" "$OUT/unsigned.apk"
 echo "==> zipalign"
 "$BT/zipalign" -f -p 4 "$OUT/unsigned.apk" "$OUT/aligned.apk"
 
-APK="$DIST/SiteProof-$VERSION-$ABI.apk"
+APK="$DIST/SiteCam-$VERSION-$ABI.apk"
 
 if [ "${SIGN:-1}" = "0" ]; then
   cp "$OUT/aligned.apk" "$APK"
@@ -96,15 +96,15 @@ else
   KEYSTORE="${KEYSTORE:-$ROOT/release.keystore}"
   # Default password is ONLY for the throwaway CI keystore generated below.
   # A real release keystore must be supplied via KEYSTORE/KS_PASS/KS_ALIAS env.
-  KS_PASS="${KS_PASS:-siteproof-ci-throwaway}"
-  KS_ALIAS="${KS_ALIAS:-siteproof}"
+  KS_PASS="${KS_PASS:-sitecam-ci-throwaway}"
+  KS_ALIAS="${KS_ALIAS:-sitecam}"
   if [ ! -f "$KEYSTORE" ]; then
     echo "==> no keystore at $KEYSTORE — generating a throwaway one (do not publish with it)"
     KEYSTORE="$OUT/ci.keystore"
     keytool -genkeypair -keystore "$KEYSTORE" -alias "$KS_ALIAS" \
       -keyalg RSA -keysize 2048 -validity 365 \
       -storepass "$KS_PASS" -keypass "$KS_PASS" \
-      -dname "CN=SiteProof CI, OU=Build, O=SiteProof, C=US" 2>&1 | tail -1
+      -dname "CN=SiteCam CI, OU=Build, O=SiteCam, C=US" 2>&1 | tail -1
   fi
   echo "==> apksigner"
   "$BT/apksigner" sign \

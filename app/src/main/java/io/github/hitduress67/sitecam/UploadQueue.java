@@ -1,0 +1,310 @@
+package io.github.hitduress67.sitecam;
+
+import android.content.Context;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.File;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+
+/**
+ * Persistent upload queue: one JSON file in the app files directory,
+ * one entry per file (original, stamped copy, sidecar). Entries
+ * survive process death; an entry left "uploading" by a dead process
+ * is reset to "pending" on load. Failures retry with exponential
+ * backoff (30s doubling, capped at 30 minutes) whenever the queue is
+ * processed — after a capture, on app start, or manually. There is no
+ * background service in 0.2.0, so uploads run while the app process
+ * is alive; the queue itself is never lost.
+ */
+final class UploadQueue {
+    static final String PENDING = "pending";
+    static final String UPLOADING = "uploading";
+    static final String DONE = "done";
+    static final String FAILED = "failed";
+
+    private static final Object LOCK = new Object();
+    private static boolean workerRunning;
+    private static Runnable changeListener;
+
+    private UploadQueue() {}
+
+    /** Called (on a worker thread) after any entry changes state. */
+    static void setChangeListener(Runnable listener) {
+        changeListener = listener;
+    }
+
+    private static File queueFile(Context context) {
+        return new File(context.getFilesDir(), "upload_queue.json");
+    }
+
+    private static JSONArray load(Context context) {
+        try {
+            File f = queueFile(context);
+            if (!f.exists()) return new JSONArray();
+            JSONArray entries = new JSONArray(ProjectStore.readText(f));
+            boolean reset = false;
+            for (int i = 0; i < entries.length(); i++) {
+                JSONObject e = entries.optJSONObject(i);
+                if (e != null && UPLOADING.equals(e.optString("state"))) {
+                    e.put("state", PENDING);
+                    reset = true;
+                }
+            }
+            if (reset) save(context, entries);
+            return entries;
+        } catch (Exception e) {
+            return new JSONArray();
+        }
+    }
+
+    private static void save(Context context, JSONArray entries) {
+        try {
+            ProjectStore.writeText(queueFile(context), entries.toString(2));
+        } catch (Exception ignored) {
+            // Queue will be rebuilt from captures on manual upload.
+        }
+    }
+
+    /**
+     * Queue every file of a capture that is not already queued/done:
+     * original, stamped copy (if any) and metadata sidecar.
+     */
+    static void enqueueCapture(Context context, String projectId, JSONObject capture) {
+        synchronized (LOCK) {
+            JSONArray entries = load(context);
+            List<String> files = new ArrayList<>();
+            files.add(capture.optString("file_name"));
+            String stamped = capture.optString("stamped_file");
+            if (!stamped.trim().isEmpty()) files.add(stamped);
+            files.add(capture.optString("file_name") + ".json");
+            for (String fileName : files) {
+                if (find(entries, projectId, fileName) != null) continue;
+                try {
+                    JSONObject e = new JSONObject();
+                    e.put("id", UUID.randomUUID().toString());
+                    e.put("project_id", projectId);
+                    e.put("capture_id", capture.optString("id"));
+                    e.put("file_name", fileName);
+                    e.put("taken_at", capture.optLong("taken_at"));
+                    e.put("state", PENDING);
+                    e.put("attempts", 0);
+                    e.put("next_retry_at", 0);
+                    e.put("last_error", "");
+                    entries.put(e);
+                } catch (Exception ignored) {
+                }
+            }
+            save(context, entries);
+        }
+        notifyChanged();
+    }
+
+    private static JSONObject find(JSONArray entries, String projectId, String fileName) {
+        for (int i = 0; i < entries.length(); i++) {
+            JSONObject e = entries.optJSONObject(i);
+            if (e != null && projectId.equals(e.optString("project_id"))
+                    && fileName.equals(e.optString("file_name"))) {
+                return e;
+            }
+        }
+        return null;
+    }
+
+    /** Aggregate state per capture id, for the grid captions. */
+    static Map<String, String> stateByCapture(Context context) {
+        Map<String, String> out = new HashMap<>();
+        JSONArray entries;
+        synchronized (LOCK) {
+            entries = load(context);
+        }
+        for (int i = 0; i < entries.length(); i++) {
+            JSONObject e = entries.optJSONObject(i);
+            if (e == null) continue;
+            String captureId = e.optString("capture_id");
+            String state = e.optString("state");
+            String current = out.get(captureId);
+            out.put(captureId, worse(current, state));
+        }
+        return out;
+    }
+
+    /** uploading > failed > pending > done (most attention-worthy wins). */
+    private static String worse(String a, String b) {
+        if (a == null) return b;
+        if (UPLOADING.equals(a) || UPLOADING.equals(b)) return UPLOADING;
+        if (FAILED.equals(a) || FAILED.equals(b)) return FAILED;
+        if (PENDING.equals(a) || PENDING.equals(b)) return PENDING;
+        return DONE;
+    }
+
+    static int[] counts(Context context, String projectId) {
+        int[] counts = new int[4]; // pending, uploading, done, failed
+        JSONArray entries;
+        synchronized (LOCK) {
+            entries = load(context);
+        }
+        for (int i = 0; i < entries.length(); i++) {
+            JSONObject e = entries.optJSONObject(i);
+            if (e == null) continue;
+            if (projectId != null && !projectId.equals(e.optString("project_id"))) continue;
+            switch (e.optString("state")) {
+                case UPLOADING: counts[1]++; break;
+                case DONE: counts[2]++; break;
+                case FAILED: counts[3]++; break;
+                default: counts[0]++; break;
+            }
+        }
+        return counts;
+    }
+
+    /** Make every failed entry due again (manual retry). */
+    static void retryFailed(Context context, String projectId) {
+        synchronized (LOCK) {
+            JSONArray entries = load(context);
+            for (int i = 0; i < entries.length(); i++) {
+                JSONObject e = entries.optJSONObject(i);
+                if (e == null || !FAILED.equals(e.optString("state"))) continue;
+                if (projectId != null && !projectId.equals(e.optString("project_id"))) {
+                    continue;
+                }
+                try {
+                    e.put("state", PENDING);
+                    e.put("attempts", 0);
+                    e.put("next_retry_at", 0);
+                } catch (Exception ignored) {
+                }
+            }
+            save(context, entries);
+        }
+        notifyChanged();
+    }
+
+    static boolean onWifi(Context context) {
+        try {
+            ConnectivityManager cm = (ConnectivityManager)
+                    context.getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm == null) return false;
+            Network network = cm.getActiveNetwork();
+            if (network == null) return false;
+            NetworkCapabilities caps = cm.getNetworkCapabilities(network);
+            return caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI);
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /**
+     * Drain due entries on a worker thread. {@code force} (manual
+     * "upload now" / retry) ignores the Wi-Fi-only setting; the
+     * auto-upload toggle is the caller's concern.
+     */
+    static void process(Context context, boolean force) {
+        Context app = context.getApplicationContext();
+        synchronized (LOCK) {
+            if (workerRunning) return;
+            workerRunning = true;
+        }
+        new Thread(() -> {
+            try {
+                drain(app, force);
+            } finally {
+                synchronized (LOCK) {
+                    workerRunning = false;
+                }
+                notifyChanged();
+            }
+        }).start();
+    }
+
+    private static void drain(Context context, boolean force) {
+        ServerSettings settings = ServerSettings.load(context);
+        if (!settings.isConfigured()) return;
+        if (!force && settings.wifiOnly && !onWifi(context)) return;
+        while (true) {
+            JSONObject next = null;
+            synchronized (LOCK) {
+                JSONArray entries = load(context);
+                long now = System.currentTimeMillis();
+                for (int i = 0; i < entries.length(); i++) {
+                    JSONObject e = entries.optJSONObject(i);
+                    if (e == null) continue;
+                    String state = e.optString("state");
+                    if ((PENDING.equals(state) || FAILED.equals(state))
+                            && e.optLong("next_retry_at") <= now) {
+                        next = e;
+                        break;
+                    }
+                }
+                if (next != null) {
+                    try {
+                        next.put("state", UPLOADING);
+                    } catch (Exception ignored) {
+                    }
+                    save(context, entries);
+                }
+            }
+            if (next == null) return;
+            notifyChanged();
+            uploadOne(context, settings, next);
+            notifyChanged();
+            // Re-check Wi-Fi between files for long queues.
+            if (!force && settings.wifiOnly && !onWifi(context)) return;
+        }
+    }
+
+    private static void uploadOne(Context context, ServerSettings settings,
+                                  JSONObject entry) {
+        String projectId = entry.optString("project_id");
+        String fileName = entry.optString("file_name");
+        String error = null;
+        try {
+            JSONObject project = ProjectStore.load(context, projectId);
+            String projectName = project == null ? projectId
+                    : project.optString("name", projectId);
+            File file = new File(ProjectStore.projectDir(context, projectId), fileName);
+            if (!file.exists()) {
+                error = "file missing on phone";
+            } else {
+                Uploader.upload(settings, projectName,
+                        entry.optLong("taken_at"), file);
+            }
+        } catch (Exception e) {
+            error = Uploader.friendly(e);
+        }
+        synchronized (LOCK) {
+            JSONArray entries = load(context);
+            JSONObject stored = find(entries, projectId, fileName);
+            if (stored == null) return;
+            try {
+                if (error == null) {
+                    stored.put("state", DONE);
+                    stored.put("last_error", "");
+                } else {
+                    int attempts = stored.optInt("attempts") + 1;
+                    long backoffMs = Math.min(30 * 60 * 1000L,
+                            30_000L << Math.min(attempts, 6));
+                    stored.put("state", FAILED);
+                    stored.put("attempts", attempts);
+                    stored.put("next_retry_at", System.currentTimeMillis() + backoffMs);
+                    stored.put("last_error", error);
+                }
+            } catch (Exception ignored) {
+            }
+            save(context, entries);
+        }
+    }
+
+    private static void notifyChanged() {
+        Runnable listener = changeListener;
+        if (listener != null) listener.run();
+    }
+}

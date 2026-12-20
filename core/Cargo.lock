@@ -228,8 +228,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "siteproof-core"
-version = "0.1.0"
+name = "sitecam-core"
+version = "0.2.0"
 dependencies = [
  "jni",
  "serde",

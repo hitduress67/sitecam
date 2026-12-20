@@ -1,17 +1,20 @@
-//! SiteProof core — original, clean-room implementation.
+//! SiteCam core — original, clean-room implementation.
 //!
-//! Domain logic for offline-first job-site photo documentation:
-//! projects, timestamp/GPS-stamped captures, checklists, integrity
-//! hashing and shareable HTML reports. No network, no accounts.
+//! Domain logic for job-site photo/video documentation that saves
+//! straight to the user's own server: projects, timestamp/GPS-stamped
+//! captures, checklists, integrity hashing, shareable HTML reports,
+//! upload paths and AWS Signature Version 4 signing for S3-compatible
+//! storage. No accounts, no default cloud, no trackers — the only
+//! server involved is the one the user configures.
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-pub const VERSION: &str = "0.1.0";
-pub const CODENAME: &str = "Foundation";
+pub const VERSION: &str = "0.2.0";
+pub const CODENAME: &str = "Capture";
 
 pub fn version_string() -> String {
-    format!("SiteProof {VERSION} \"{CODENAME}\" (core)")
+    format!("SiteCam {VERSION} \"{CODENAME}\" (core)")
 }
 
 /// A job / site. Captures and checklist items belong to a project.
@@ -49,6 +52,27 @@ impl Project {
     pub fn from_json(s: &str) -> Result<Self, serde_json::Error> {
         serde_json::from_str(s)
     }
+    /// Captures newest first (taken_at descending, id as tiebreak) —
+    /// the order the photo grid and viewer present them in.
+    pub fn captures_newest_first(&self) -> Vec<&Capture> {
+        let mut out: Vec<&Capture> = self.captures.iter().collect();
+        out.sort_by(|a, b| b.taken_at.cmp(&a.taken_at).then_with(|| a.id.cmp(&b.id)));
+        out
+    }
+    /// Captures carrying `tag` (case-insensitive, surrounding space ignored).
+    pub fn captures_with_tag<'a>(&'a self, tag: &str) -> Vec<&'a Capture> {
+        let want = tag.trim();
+        self.captures
+            .iter()
+            .filter(|c| c.tags.iter().any(|t| t.trim().eq_ignore_ascii_case(want)))
+            .collect()
+    }
+    /// Remove a capture by id, returning it so the caller can delete
+    /// its files. `None` (and no change) if the id is unknown.
+    pub fn remove_capture(&mut self, id: &str) -> Option<Capture> {
+        let pos = self.captures.iter().position(|c| c.id == id)?;
+        Some(self.captures.remove(pos))
+    }
 }
 
 /// Metadata for one photo. The image file itself lives beside this
@@ -58,6 +82,11 @@ pub struct Capture {
     pub id: String,
     /// File name relative to the project folder.
     pub file_name: String,
+    /// Stamped copy (stamp burned in), relative to the project folder.
+    /// Empty for captures taken before 0.2.0 or if stamping failed.
+    /// The original `file_name` is never modified; `sha256` pins it.
+    #[serde(default)]
+    pub stamped_file: String,
     /// Unix seconds.
     pub taken_at: i64,
     pub latitude: Option<f64>,
@@ -69,6 +98,30 @@ pub struct Capture {
     /// Lowercase hex SHA-256 of the image file.
     #[serde(default)]
     pub sha256: String,
+}
+
+impl Capture {
+    /// File to show in the grid, viewer and report: the stamped copy
+    /// when there is one, otherwise the original.
+    pub fn display_file(&self) -> &str {
+        if self.stamped_file.trim().is_empty() {
+            &self.file_name
+        } else {
+            &self.stamped_file
+        }
+    }
+}
+
+/// Name of the stamped copy for an original: `IMG_1.jpg` ->
+/// `IMG_1_stamped.jpg`. Files without an extension gain `.jpg`
+/// (the stamped copy is always written as JPEG).
+pub fn stamped_file_name(file_name: &str) -> String {
+    match file_name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() && !ext.is_empty() => {
+            format!("{stem}_stamped.{ext}")
+        }
+        _ => format!("{file_name}_stamped.jpg"),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -92,6 +145,103 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 /// Verify bytes still match a recorded hash (case-insensitive).
 pub fn verify_hash(bytes: &[u8], expected_hex: &str) -> bool {
     !expected_hex.is_empty() && sha256_hex(bytes).eq_ignore_ascii_case(expected_hex.trim())
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// HMAC-SHA256 (RFC 2104) over the sha2 crate; used for SigV4.
+pub fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
+    let mut block = [0u8; 64];
+    if key.len() > 64 {
+        let digest = Sha256::digest(key);
+        block[..32].copy_from_slice(&digest);
+    } else {
+        block[..key.len()].copy_from_slice(key);
+    }
+    let mut inner = Sha256::new();
+    inner.update(block.iter().map(|b| b ^ 0x36).collect::<Vec<_>>());
+    inner.update(message);
+    let inner_hash = inner.finalize();
+    let mut outer = Sha256::new();
+    outer.update(block.iter().map(|b| b ^ 0x5c).collect::<Vec<_>>());
+    outer.update(inner_hash);
+    outer.finalize().into()
+}
+
+/// AWS Signature Version 4 `Authorization` header value for an S3
+/// request signed over the headers `host`, `x-amz-content-sha256` and
+/// `x-amz-date` (the caller sends exactly those, with these values).
+/// `canonical_uri` is the already percent-encoded absolute path;
+/// `amz_date` is `YYYYMMDDTHHMMSSZ` and `date` is `YYYYMMDD` (UTC).
+/// Works against AWS S3, MinIO, Backblaze B2's S3 API and friends.
+#[allow(clippy::too_many_arguments)]
+pub fn sigv4_authorization(
+    method: &str,
+    host: &str,
+    canonical_uri: &str,
+    region: &str,
+    access_key: &str,
+    secret_key: &str,
+    payload_sha256_hex: &str,
+    amz_date: &str,
+    date: &str,
+) -> String {
+    let signed_headers = "host;x-amz-content-sha256;x-amz-date";
+    let canonical_request = format!(
+        "{method}\n{canonical_uri}\n\nhost:{host}\n\
+         x-amz-content-sha256:{payload_sha256_hex}\nx-amz-date:{amz_date}\n\n\
+         {signed_headers}\n{payload_sha256_hex}"
+    );
+    let scope = format!("{date}/{region}/s3/aws4_request");
+    let string_to_sign = format!(
+        "AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{}",
+        sha256_hex(canonical_request.as_bytes())
+    );
+    let k_date = hmac_sha256(format!("AWS4{secret_key}").as_bytes(), date.as_bytes());
+    let k_region = hmac_sha256(&k_date, region.as_bytes());
+    let k_service = hmac_sha256(&k_region, b"s3");
+    let k_signing = hmac_sha256(&k_service, b"aws4_request");
+    let signature = hex(&hmac_sha256(&k_signing, string_to_sign.as_bytes()));
+    format!(
+        "AWS4-HMAC-SHA256 Credential={access_key}/{scope}, \
+         SignedHeaders={signed_headers}, Signature={signature}"
+    )
+}
+
+/// One path segment made safe for a server key / WebDAV path: letters,
+/// digits, `-`, `_` and `.` survive, everything else becomes `-`.
+pub fn sanitize_segment(segment: &str) -> String {
+    let cleaned: String = segment
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let cleaned = cleaned.trim_matches('-').to_string();
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        "project".to_string()
+    } else {
+        cleaned
+    }
+}
+
+/// Server-side layout for an uploaded capture file:
+/// `<Project>/<YYYY-MM-DD>/<file_name>` (UTC date of capture).
+pub fn upload_key(project_name: &str, taken_at: i64, file_name: &str) -> String {
+    let date = &format_utc(taken_at)[..10];
+    format!(
+        "{}/{}/{}",
+        sanitize_segment(project_name),
+        date,
+        sanitize_segment(file_name)
+    )
 }
 
 /// Format coordinates as e.g. `51.507400, -0.127800`, or a plain
@@ -143,12 +293,12 @@ pub fn report_html(project: &Project) -> String {
     let mut out = String::new();
     out.push_str("<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">");
     out.push_str("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">");
-    out.push_str(&format!("<title>{} — SiteProof report</title>", escape_html(&project.name)));
+    out.push_str(&format!("<title>{} — SiteCam report</title>", escape_html(&project.name)));
     out.push_str(
         "<style>body{font-family:system-ui,sans-serif;margin:2rem auto;max-width:56rem;\
          padding:0 1rem;background:#111;color:#eee}h1{margin-bottom:.25rem}\
          .meta{color:#aaa}.capture{border:1px solid #333;border-radius:.5rem;\
-         padding:1rem;margin:1rem 0}.capture img{max-width:100%;border-radius:.25rem}\
+         padding:1rem;margin:1rem 0}.capture img,.capture video{max-width:100%;border-radius:.25rem}\
          .stamp{font-variant-numeric:tabular-nums;color:#9fd}.hash{word-break:break-all;\
          color:#888;font-size:.8rem}.tag{background:#234;border-radius:1rem;\
          padding:.1rem .6rem;margin-right:.3rem;font-size:.85rem}</style></head><body>",
@@ -183,11 +333,26 @@ pub fn report_html(project: &Project) -> String {
     }
     for c in &project.captures {
         out.push_str("<div class=\"capture\">");
-        out.push_str(&format!(
-            "<img src=\"{}\" alt=\"{}\">",
-            escape_html(&c.file_name),
-            escape_html(&c.file_name)
-        ));
+        let display = c.display_file();
+        let lower = display.to_ascii_lowercase();
+        if lower.ends_with(".mp4") || lower.ends_with(".mov") || lower.ends_with(".webm") {
+            out.push_str(&format!(
+                "<video controls preload=\"metadata\" src=\"{}\"></video>",
+                escape_html(display)
+            ));
+        } else {
+            out.push_str(&format!(
+                "<img src=\"{}\" alt=\"{}\">",
+                escape_html(display),
+                escape_html(display)
+            ));
+        }
+        if c.display_file() != c.file_name {
+            out.push_str(&format!(
+                "<p class=\"meta\">Stamped copy shown; original {}</p>",
+                escape_html(&c.file_name)
+            ));
+        }
         out.push_str(&format!(
             "<p class=\"stamp\">{}</p>",
             escape_html(&stamp_text(c.taken_at, c.latitude, c.longitude))
@@ -199,7 +364,7 @@ pub fn report_html(project: &Project) -> String {
             out.push_str(&format!("<span class=\"tag\">{}</span>", escape_html(t)));
         }
         if !c.sha256.is_empty() {
-            out.push_str(&format!("<p class=\"hash\">SHA-256 {}</p>", escape_html(&c.sha256)));
+            out.push_str(&format!("<p class=\"hash\">Original SHA-256 {}</p>", escape_html(&c.sha256)));
         }
         out.push_str("</div>");
     }
@@ -227,7 +392,7 @@ mod jni_bridge {
     }
 
     #[no_mangle]
-    pub extern "system" fn Java_io_github_hitduress67_siteproof_Native_version(
+    pub extern "system" fn Java_io_github_hitduress67_sitecam_Native_version(
         mut env: JNIEnv,
         _class: JClass,
     ) -> jstring {
@@ -235,7 +400,7 @@ mod jni_bridge {
     }
 
     #[no_mangle]
-    pub extern "system" fn Java_io_github_hitduress67_siteproof_Native_stamp(
+    pub extern "system" fn Java_io_github_hitduress67_sitecam_Native_stamp(
         mut env: JNIEnv,
         _class: JClass,
         taken_at: i64,
@@ -248,7 +413,7 @@ mod jni_bridge {
     }
 
     #[no_mangle]
-    pub extern "system" fn Java_io_github_hitduress67_siteproof_Native_sha256Hex(
+    pub extern "system" fn Java_io_github_hitduress67_sitecam_Native_sha256Hex(
         mut env: JNIEnv,
         _class: JClass,
         data: jni::objects::JByteArray,
@@ -258,7 +423,49 @@ mod jni_bridge {
     }
 
     #[no_mangle]
-    pub extern "system" fn Java_io_github_hitduress67_siteproof_Native_reportHtml(
+    #[allow(clippy::too_many_arguments)]
+    pub extern "system" fn Java_io_github_hitduress67_sitecam_Native_sigv4Authorization(
+        mut env: JNIEnv,
+        _class: JClass,
+        method: JString,
+        host: JString,
+        canonical_uri: JString,
+        region: JString,
+        access_key: JString,
+        secret_key: JString,
+        payload_sha256_hex: JString,
+        amz_date: JString,
+        date: JString,
+    ) -> jstring {
+        let auth = sigv4_authorization(
+            &from_jstring(&mut env, &method),
+            &from_jstring(&mut env, &host),
+            &from_jstring(&mut env, &canonical_uri),
+            &from_jstring(&mut env, &region),
+            &from_jstring(&mut env, &access_key),
+            &from_jstring(&mut env, &secret_key),
+            &from_jstring(&mut env, &payload_sha256_hex),
+            &from_jstring(&mut env, &amz_date),
+            &from_jstring(&mut env, &date),
+        );
+        to_jstring(&mut env, &auth)
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_io_github_hitduress67_sitecam_Native_uploadKey(
+        mut env: JNIEnv,
+        _class: JClass,
+        project_name: JString,
+        taken_at: i64,
+        file_name: JString,
+    ) -> jstring {
+        let key = upload_key(&from_jstring(&mut env, &project_name), taken_at,
+                             &from_jstring(&mut env, &file_name));
+        to_jstring(&mut env, &key)
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_io_github_hitduress67_sitecam_Native_reportHtml(
         mut env: JNIEnv,
         _class: JClass,
         project_json: JString,
@@ -266,7 +473,7 @@ mod jni_bridge {
         let json = from_jstring(&mut env, &project_json);
         match report_html_from_json(&json) {
             Ok(html) => to_jstring(&mut env, &html),
-            Err(e) => to_jstring(&mut env, &format!("<!-- SiteProof: bad project JSON: {e} -->")),
+            Err(e) => to_jstring(&mut env, &format!("<!-- SiteCam: bad project JSON: {e} -->")),
         }
     }
 }
@@ -282,6 +489,7 @@ mod tests {
         p.captures.push(Capture {
             id: "c1".into(),
             file_name: "IMG_1.jpg".into(),
+            stamped_file: "IMG_1_stamped.jpg".into(),
             taken_at: 1_767_225_600,
             latitude: Some(51.5074),
             longitude: Some(-0.1278),
@@ -300,7 +508,7 @@ mod tests {
 
     #[test]
     fn version_string_names_release() {
-        assert_eq!(version_string(), "SiteProof 0.1.0 \"Foundation\" (core)");
+        assert_eq!(version_string(), "SiteCam 0.2.0 \"Capture\" (core)");
     }
 
     #[test]
@@ -351,7 +559,8 @@ mod tests {
         assert!(html.contains("Kitchen refit &lt;phase 1&gt;"));
         assert!(html.contains("Before &amp; after"));
         assert!(html.contains("51.507400, -0.127800"));
-        assert!(html.contains("IMG_1.jpg"));
+        assert!(html.contains("IMG_1_stamped.jpg"));
+        assert!(html.contains("original IMG_1.jpg"));
         assert!(html.contains("Isolate water"));
         assert!(!html.contains("<phase 1>"));
     }
@@ -363,5 +572,125 @@ mod tests {
         let empty = report_html(&Project::new("e", "Empty", 0));
         assert!(empty.contains("No captures yet."));
         assert!(report_html_from_json("not json").is_err());
+    }
+    #[test]
+    fn stamped_file_naming() {
+        assert_eq!(stamped_file_name("IMG_1.jpg"), "IMG_1_stamped.jpg");
+        assert_eq!(stamped_file_name("a.b.png"), "a.b_stamped.png");
+        assert_eq!(stamped_file_name("noext"), "noext_stamped.jpg");
+        assert_eq!(stamped_file_name(".hidden"), ".hidden_stamped.jpg");
+    }
+
+    #[test]
+    fn old_capture_json_defaults_stamped_empty() {
+        let p = Project::from_json(
+            r#"{"id":"x","name":"Old","created_at":0,"captures":[
+                {"id":"c","file_name":"IMG_9.jpg","taken_at":1,
+                 "latitude":null,"longitude":null}]}"#,
+        )
+        .unwrap();
+        assert_eq!(p.captures[0].stamped_file, "");
+        assert_eq!(p.captures[0].display_file(), "IMG_9.jpg");
+    }
+
+    #[test]
+    fn display_file_prefers_stamped() {
+        let mut c = sample().captures.remove(0);
+        assert_eq!(c.display_file(), "IMG_1_stamped.jpg");
+        c.stamped_file = "  ".into();
+        assert_eq!(c.display_file(), "IMG_1.jpg");
+    }
+
+    #[test]
+    fn captures_sorted_filtered_and_removed() {
+        let mut p = sample();
+        let mut older = p.captures[0].clone();
+        older.id = "c0".into();
+        older.taken_at -= 60;
+        older.tags = vec!["After".into()];
+        p.captures.push(older);
+        let ids: Vec<&str> = p.captures_newest_first().iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, ["c1", "c0"]);
+        assert_eq!(p.captures_with_tag(" before ").len(), 1);
+        assert_eq!(p.captures_with_tag("AFTER").len(), 1);
+        assert!(p.captures_with_tag("missing").is_empty());
+        assert_eq!(p.remove_capture("c0").unwrap().id, "c0");
+        assert!(p.remove_capture("c0").is_none());
+        assert_eq!(p.captures.len(), 1);
+    }
+    #[test]
+    fn hmac_sha256_rfc4231() {
+        // RFC 4231 test case 1.
+        let mac = hmac_sha256(&[0x0b; 20], b"Hi There");
+        assert_eq!(
+            hex(&mac),
+            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+        );
+        // Long key (> block size) path, RFC 4231 test case 6.
+        let mac = hmac_sha256(
+            &[0xaa; 131],
+            b"Test Using Larger Than Block-Size Key - Hash Key First",
+        );
+        assert_eq!(
+            hex(&mac),
+            "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
+        );
+    }
+
+    #[test]
+    fn sigv4_known_answer() {
+        // Expected value computed independently (Python hmac/hashlib)
+        // for exactly these inputs.
+        let payload = sha256_hex(b"hello sitecam");
+        assert_eq!(
+            payload,
+            "f3a5eb0320dacd997432e670a71af921a82db55fac72150b5c18885670cac8a5"
+        );
+        let auth = sigv4_authorization(
+            "PUT",
+            "minio.example.com:9000",
+            "/bucket/Kitchen-refit/2026-12-20/IMG_1.jpg",
+            "us-east-1",
+            "AKIDEXAMPLE",
+            "testsecret",
+            &payload,
+            "20261220T084500Z",
+            "20261220",
+        );
+        assert_eq!(
+            auth,
+            "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20261220/us-east-1/s3/aws4_request, \
+             SignedHeaders=host;x-amz-content-sha256;x-amz-date, \
+             Signature=efffd52bd56dbac7a3b11c567b63cbd621ddb9dbcbaa2a31b71eb58c204ffa80"
+        );
+        // A different secret must change the signature.
+        let other = sigv4_authorization(
+            "PUT", "minio.example.com:9000",
+            "/bucket/Kitchen-refit/2026-12-20/IMG_1.jpg", "us-east-1",
+            "AKIDEXAMPLE", "wrongsecret", &payload, "20261220T084500Z", "20261220",
+        );
+        assert_ne!(auth, other);
+    }
+
+    #[test]
+    fn upload_key_layout_and_sanitising() {
+        assert_eq!(
+            upload_key("Kitchen refit", 1_767_225_600, "IMG_1.jpg"),
+            "Kitchen-refit/2026-01-01/IMG_1.jpg"
+        );
+        assert_eq!(sanitize_segment("a/b\\c:d"), "a-b-c-d");
+        assert_eq!(sanitize_segment("  ..  "), "project");
+        assert_eq!(sanitize_segment(""), "project");
+        assert_eq!(sanitize_segment("Site #4 (north)"), "Site--4--north");
+    }
+
+    #[test]
+    fn report_embeds_video_captures() {
+        let mut p = sample();
+        p.captures[0].file_name = "VID_1.mp4".into();
+        p.captures[0].stamped_file = String::new();
+        let html = report_html(&p);
+        assert!(html.contains("<video controls"));
+        assert!(html.contains("VID_1.mp4"));
     }
 }
