@@ -54,11 +54,17 @@ import java.util.UUID;
  * and speech-to-text, before/after pairing + compare, document
  * scanning (rectangular crop + enhance, manual document text — no
  * bundled OCR), barcode/QR codes, and walkthrough sequences.
+ *
+ * 0.4.0 "Reports": PDF + HTML reports with templates/filters and
+ * company branding, form templates with required photos/fields,
+ * estimates/invoices with core-computed totals, and signature
+ * sign-off.
  */
 public class MainActivity extends Activity {
     private static final int REQ_CAMERA = 1;
     private static final int REQ_LOCATION = 2;
     private static final int REQ_VIEWER = 3;
+    private static final int REQ_LOGO = 4;
     private static final long GPS_WAIT_MS = 8000;
 
     private static final int BG = Color.rgb(0x11, 0x13, 0x16);
@@ -219,6 +225,8 @@ public class MainActivity extends Activity {
         root.addView(button("+ New project", v -> newProjectDialog()));
         root.addView(button("⚙ Server settings", v -> serverSettingsDialog()));
         root.addView(text(ServerSettings.load(this).describe(), 13, MUTED));
+        root.addView(button("🏢 Company branding", v -> brandingDialog()));
+        root.addView(text(BrandingSettings.load(this).describe(this), 13, MUTED));
 
         List<JSONObject> projects = listProjects();
         if (projects.isEmpty()) {
@@ -273,6 +281,9 @@ public class MainActivity extends Activity {
                         p.put("checklist", new JSONArray());
                         p.put("pairs", new JSONArray());
                         p.put("sequences", new JSONArray());
+                        p.put("forms", new JSONArray());
+                        p.put("invoices", new JSONArray());
+                        p.put("signoffs", new JSONArray());
                         saveProject(p);
                         showProject(p.getString("id"));
                     } catch (Exception e) {
@@ -305,7 +316,25 @@ public class MainActivity extends Activity {
         root.addView(button("📷 Capture photo", v -> capturePhoto(id, false)));
         root.addView(button("🎥 Record video", v -> capturePhoto(id, true)));
         root.addView(button("📄 Scan document", v -> captureDocument(id)));
-        root.addView(button("Share HTML report", v -> shareReport(id)));
+        root.addView(button("📋 Report options (PDF / HTML)…",
+                v -> reportOptionsDialog(id)));
+        root.addView(button("☑ Forms & checklists", v -> {
+            Intent intent = new Intent(this, FormsActivity.class);
+            intent.putExtra(FormsActivity.EXTRA_PROJECT_ID, id);
+            startActivityForResult(intent, REQ_VIEWER);
+        }));
+        root.addView(button("🧾 Estimates & invoices", v -> {
+            Intent intent = new Intent(this, InvoicesActivity.class);
+            intent.putExtra(InvoicesActivity.EXTRA_PROJECT_ID, id);
+            startActivityForResult(intent, REQ_VIEWER);
+        }));
+        root.addView(button("✍ Sign-off", v -> {
+            Intent intent = new Intent(this, SignatureActivity.class);
+            intent.putExtra(SignatureActivity.EXTRA_PROJECT_ID, id);
+            intent.putExtra(SignatureActivity.EXTRA_CONTEXT,
+                    p.optString("name"));
+            startActivityForResult(intent, REQ_VIEWER);
+        }));
         int[] counts = UploadQueue.counts(this, id);
         root.addView(text("Uploads: " + counts[2] + " done · " + counts[0]
                 + " pending · " + counts[1] + " uploading · " + counts[3] + " failed",
@@ -659,6 +688,16 @@ public class MainActivity extends Activity {
         super.onActivityResult(requestCode, resultCode, data);
         if (requestCode == REQ_VIEWER) {
             if (openProjectId != null) showProject(openProjectId);
+            return;
+        }
+        if (requestCode == REQ_LOGO) {
+            if (resultCode == RESULT_OK && data != null && data.getData() != null) {
+                boolean ok = BrandingSettings.storeLogo(this, data.getData());
+                toast(ok ? "Company logo saved."
+                        : "That image could not be used as a logo.");
+            }
+            if (openProjectId != null) showProject(openProjectId);
+            else showProjects();
             return;
         }
         if (requestCode != REQ_CAMERA || pendingProjectId == null
@@ -1230,25 +1269,256 @@ public class MainActivity extends Activity {
         return null;
     }
 
-    // ---------- report ----------
+    // ---------- company branding (0.4.0) ----------
 
-    private void shareReport(String projectId) {
-        JSONObject p = loadProject(projectId);
-        if (p == null) return;
-        try {
-            String html = Native.reportHtml(p.toString());
-            File report = new File(ProjectStore.projectDir(this, projectId), "report.html");
-            ProjectStore.writeText(report, html);
-            Uri uri = ProofProvider.uriFor(projectId, "report.html");
-            Intent send = new Intent(Intent.ACTION_SEND);
-            send.setType("text/html");
-            send.putExtra(Intent.EXTRA_STREAM, uri);
-            send.putExtra(Intent.EXTRA_SUBJECT,
-                    p.optString("name") + " — SiteCam report");
-            send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-            startActivity(Intent.createChooser(send, "Share report"));
-        } catch (Exception e) {
-            toast("Could not build report: " + e.getMessage());
+    private void brandingDialog() {
+        BrandingSettings current = BrandingSettings.load(this);
+        LinearLayout form = new LinearLayout(this);
+        form.setOrientation(LinearLayout.VERTICAL);
+        form.setPadding(dp(8), dp(8), dp(8), dp(8));
+        EditText company = field(form, "Company name", current.companyName, false);
+        String[] colourLabels = {"SiteCam orange #E08A3C", "Blue #0055AA",
+                "Green #1E7A34", "Charcoal #222222", "Red #B3261E",
+                "Purple #5E35B1", "Custom (hex below)"};
+        String[] colourValues = {"#E08A3C", "#0055AA", "#1E7A34", "#222222",
+                "#B3261E", "#5E35B1", ""};
+        Spinner colourSpinner = new Spinner(this);
+        colourSpinner.setAdapter(new ArrayAdapter<>(this,
+                android.R.layout.simple_spinner_dropdown_item, colourLabels));
+        int selected = colourValues.length - 1;
+        for (int i = 0; i < colourValues.length - 1; i++) {
+            if (colourValues[i].equalsIgnoreCase(current.headerColour)) {
+                selected = i;
+            }
         }
+        colourSpinner.setSelection(selected);
+        form.addView(text("Report header colour", 14, MUTED));
+        form.addView(colourSpinner);
+        EditText customColour = field(form, "Custom colour #RRGGBB",
+                current.headerColour, false);
+        form.addView(text(BrandingSettings.hasLogo(this)
+                ? "Logo: set (pick again to replace)"
+                : "Logo: none picked yet", 13, MUTED));
+        final AlertDialog[] dialogRef = new AlertDialog[1];
+        form.addView(button("Pick logo image…", v -> {
+            Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            pick.addCategory(Intent.CATEGORY_OPENABLE);
+            pick.setType("image/*");
+            if (pick.resolveActivity(getPackageManager()) == null) {
+                toast("No file picker found on this device.");
+                return;
+            }
+            // Save name/colour first so picking a logo loses nothing.
+            saveBranding(company, colourSpinner, colourValues, customColour);
+            if (dialogRef[0] != null) dialogRef[0].dismiss();
+            startActivityForResult(pick, REQ_LOGO);
+        }));
+        if (BrandingSettings.hasLogo(this)) {
+            form.addView(button("Remove logo", v -> {
+                BrandingSettings.removeLogo(this);
+                toast("Logo removed.");
+                if (dialogRef[0] != null) dialogRef[0].dismiss();
+                if (openProjectId != null) showProject(openProjectId);
+                else showProjects();
+            }));
+        }
+        form.addView(text("Branding is stored on this phone and applied "
+                + "to PDF/HTML reports and invoices.", 13, MUTED));
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(form);
+        dialogRef[0] = new AlertDialog.Builder(this)
+                .setTitle("Company branding")
+                .setView(scroll)
+                .setPositiveButton("Save", (d, w) -> {
+                    if (saveBranding(company, colourSpinner, colourValues,
+                            customColour)) {
+                        toast("Branding saved.");
+                    }
+                    if (openProjectId != null) showProject(openProjectId);
+                    else showProjects();
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private boolean saveBranding(EditText company, Spinner colourSpinner,
+                                 String[] colourValues, EditText customColour) {
+        BrandingSettings branding = BrandingSettings.load(this);
+        branding.companyName = company.getText().toString().trim();
+        String chosen = colourValues[colourSpinner.getSelectedItemPosition()];
+        if (chosen.isEmpty()) {
+            String valid = BrandingSettings.validColour(
+                    customColour.getText().toString());
+            if (valid == null) {
+                toast("Custom colour must look like #RRGGBB — keeping "
+                        + branding.headerColour + ".");
+                branding.save(this);
+                return false;
+            }
+            branding.headerColour = valid;
+        } else {
+            branding.headerColour = chosen;
+        }
+        branding.save(this);
+        return true;
+    }
+
+    // ---------- reports (0.4.0) ----------
+
+    private void reportOptionsDialog(String projectId) {
+        LinearLayout form = new LinearLayout(this);
+        form.setOrientation(LinearLayout.VERTICAL);
+        form.setPadding(dp(8), dp(8), dp(8), dp(8));
+        String[] templateLabels = {"Standard", "Client update", "Detailed"};
+        String[] templateValues = {"standard", "client", "detailed"};
+        Spinner templateSpinner = new Spinner(this);
+        templateSpinner.setAdapter(new ArrayAdapter<>(this,
+                android.R.layout.simple_spinner_dropdown_item, templateLabels));
+        form.addView(text("Template", 14, MUTED));
+        form.addView(templateSpinner);
+        EditText from = field(form, "From date YYYY-MM-DD (optional)", "", false);
+        EditText to = field(form, "To date YYYY-MM-DD (optional)", "", false);
+        EditText tag = field(form, "Only tag (optional, e.g. after)", "", false);
+        CheckBox checklist = checkBox(form, "Include checklist", true);
+        CheckBox pairs = checkBox(form, "Include before/after pairs", true);
+        CheckBox transcripts = checkBox(form,
+                "Include voice notes & transcripts", true);
+        CheckBox forms = checkBox(form, "Include forms", true);
+        CheckBox signoff = checkBox(form, "Include sign-off", true);
+        form.addView(text("PDF embeds the photos. HTML references the "
+                + "capture files beside it, so share/upload it with the "
+                + "project folder for images to show.", 13, MUTED));
+        final AlertDialog[] dialogRef = new AlertDialog[1];
+        form.addView(button("Share PDF report", v -> {
+            JSONObject options = collectReportOptions(templateSpinner,
+                    templateValues, from, to, tag, checklist, pairs,
+                    transcripts, forms, signoff, false);
+            if (options == null) return;
+            if (dialogRef[0] != null) dialogRef[0].dismiss();
+            generateReport(projectId, options, true, false);
+        }));
+        form.addView(button("Share HTML report", v -> {
+            JSONObject options = collectReportOptions(templateSpinner,
+                    templateValues, from, to, tag, checklist, pairs,
+                    transcripts, forms, signoff, true);
+            if (options == null) return;
+            if (dialogRef[0] != null) dialogRef[0].dismiss();
+            generateReport(projectId, options, false, false);
+        }));
+        form.addView(button("⬆ Upload PDF to my server", v -> {
+            JSONObject options = collectReportOptions(templateSpinner,
+                    templateValues, from, to, tag, checklist, pairs,
+                    transcripts, forms, signoff, false);
+            if (options == null) return;
+            if (dialogRef[0] != null) dialogRef[0].dismiss();
+            generateReport(projectId, options, true, true);
+        }));
+        form.addView(button("⬆ Upload HTML to my server", v -> {
+            JSONObject options = collectReportOptions(templateSpinner,
+                    templateValues, from, to, tag, checklist, pairs,
+                    transcripts, forms, signoff, true);
+            if (options == null) return;
+            if (dialogRef[0] != null) dialogRef[0].dismiss();
+            generateReport(projectId, options, false, true);
+        }));
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(form);
+        dialogRef[0] = new AlertDialog.Builder(this)
+                .setTitle("Report options")
+                .setView(scroll)
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private CheckBox checkBox(LinearLayout form, String label, boolean checked) {
+        CheckBox box = new CheckBox(this);
+        box.setText(label);
+        box.setChecked(checked);
+        form.addView(box);
+        return box;
+    }
+
+    /** Report options JSON for the core; null + toast on a bad date. */
+    private JSONObject collectReportOptions(Spinner templateSpinner,
+            String[] templateValues, EditText from, EditText to, EditText tag,
+            CheckBox checklist, CheckBox pairs, CheckBox transcripts,
+            CheckBox forms, CheckBox signoff, boolean embedLogo) {
+        try {
+            JSONObject options = new JSONObject();
+            options.put("template",
+                    templateValues[templateSpinner.getSelectedItemPosition()]);
+            String fromText = from.getText().toString().trim();
+            String toText = to.getText().toString().trim();
+            if (!fromText.isEmpty()) {
+                options.put("from_at", java.time.LocalDate.parse(fromText)
+                        .atStartOfDay(java.time.ZoneOffset.UTC)
+                        .toEpochSecond());
+            }
+            if (!toText.isEmpty()) {
+                options.put("to_at", java.time.LocalDate.parse(toText)
+                        .atTime(23, 59, 59)
+                        .toEpochSecond(java.time.ZoneOffset.UTC));
+            }
+            options.put("tag", tag.getText().toString().trim());
+            options.put("include_checklist", checklist.isChecked());
+            options.put("include_pairs", pairs.isChecked());
+            options.put("include_transcripts", transcripts.isChecked());
+            options.put("include_forms", forms.isChecked());
+            options.put("include_signoff", signoff.isChecked());
+            options.put("branding", BrandingSettings.load(this)
+                    .toJson(this, embedLogo));
+            return options;
+        } catch (Exception e) {
+            toast("Dates must look like YYYY-MM-DD.");
+            return null;
+        }
+    }
+
+    private void generateReport(String projectId, JSONObject options,
+                                boolean pdf, boolean upload) {
+        JSONObject project = loadProject(projectId);
+        if (project == null) return;
+        toast("Building " + (pdf ? "PDF" : "HTML") + " report…");
+        new Thread(() -> {
+            try {
+                File file;
+                if (pdf) {
+                    file = PdfReports.writeProjectPdf(this, project, options);
+                } else {
+                    String html = Native.reportHtmlOptions(
+                            project.toString(), options.toString());
+                    file = new File(ProjectStore.projectDir(this, projectId),
+                            "report.html");
+                    ProjectStore.writeText(file, html);
+                }
+                String fileName = file.getName();
+                runOnUiThread(() -> {
+                    if (upload) {
+                        UploadQueue.enqueueFile(this, projectId, fileName);
+                        UploadQueue.process(this, true);
+                        toast(ServerSettings.load(this).isConfigured()
+                                ? "Queued for upload to your server: " + fileName
+                                : "Queued: " + fileName
+                                        + ". Configure your server in "
+                                        + "Server settings to send it.");
+                        if (projectId.equals(openProjectId)) {
+                            showProject(projectId);
+                        }
+                    } else {
+                        Uri uri = ProofProvider.uriFor(projectId, fileName);
+                        Intent send = new Intent(Intent.ACTION_SEND);
+                        send.setType(pdf ? "application/pdf" : "text/html");
+                        send.putExtra(Intent.EXTRA_STREAM, uri);
+                        send.putExtra(Intent.EXTRA_SUBJECT,
+                                project.optString("name") + " — SiteCam report");
+                        send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                        startActivity(Intent.createChooser(send, "Share report"));
+                    }
+                });
+            } catch (Exception e) {
+                runOnUiThread(() ->
+                        toast("Could not build report: " + e.getMessage()));
+            }
+        }).start();
     }
 }

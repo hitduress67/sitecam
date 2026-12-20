@@ -65,6 +65,8 @@ public class ProofProvider extends ContentProvider {
     public String getType(Uri uri) {
         String name = uri.getLastPathSegment();
         if (name != null && name.endsWith(".html")) return "text/html";
+        if (name != null && name.endsWith(".pdf")) return "application/pdf";
+        if (name != null && name.endsWith(".png")) return "image/png";
         if (name != null && name.endsWith(".json")) return "application/json";
         if (name != null && name.endsWith(".mp4")) return "video/mp4";
         if (name != null && name.endsWith(".m4a")) return "audio/mp4";

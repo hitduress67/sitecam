@@ -129,6 +129,41 @@ final class UploadQueue {
         notifyChanged();
     }
 
+    /**
+     * Queue one project file (report PDF/HTML, invoice, signature) for
+     * upload to the user's server. Re-queueing resets a done entry to
+     * pending so regenerated documents are sent again.
+     */
+    static void enqueueFile(Context context, String projectId, String fileName) {
+        synchronized (LOCK) {
+            JSONArray entries = load(context);
+            JSONObject existing = find(entries, projectId, fileName);
+            try {
+                if (existing != null) {
+                    existing.put("state", PENDING);
+                    existing.put("attempts", 0);
+                    existing.put("next_retry_at", 0);
+                    existing.put("taken_at", System.currentTimeMillis() / 1000);
+                } else {
+                    JSONObject e = new JSONObject();
+                    e.put("id", UUID.randomUUID().toString());
+                    e.put("project_id", projectId);
+                    e.put("capture_id", "");
+                    e.put("file_name", fileName);
+                    e.put("taken_at", System.currentTimeMillis() / 1000);
+                    e.put("state", PENDING);
+                    e.put("attempts", 0);
+                    e.put("next_retry_at", 0);
+                    e.put("last_error", "");
+                    entries.put(e);
+                }
+            } catch (Exception ignored) {
+            }
+            save(context, entries);
+        }
+        notifyChanged();
+    }
+
     private static JSONObject find(JSONArray entries, String projectId, String fileName) {
         for (int i = 0; i < entries.length(); i++) {
             JSONObject e = entries.optJSONObject(i);

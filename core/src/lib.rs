@@ -10,8 +10,8 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-pub const VERSION: &str = "0.3.0";
-pub const CODENAME: &str = "Markup";
+pub const VERSION: &str = "0.4.0";
+pub const CODENAME: &str = "Reports";
 
 pub fn version_string() -> String {
     format!("SiteCam {VERSION} \"{CODENAME}\" (core)")
@@ -38,6 +38,15 @@ pub struct Project {
     /// Named walkthrough sequences of capture ids (0.3.0).
     #[serde(default)]
     pub sequences: Vec<Walkthrough>,
+    /// Form/checklist instances from templates (0.4.0).
+    #[serde(default)]
+    pub forms: Vec<FormInstance>,
+    /// Estimates and invoices for this project (0.4.0).
+    #[serde(default)]
+    pub invoices: Vec<Invoice>,
+    /// Signature sign-offs attached to the project (0.4.0).
+    #[serde(default)]
+    pub signoffs: Vec<Signoff>,
 }
 
 impl Project {
@@ -52,6 +61,9 @@ impl Project {
             checklist: Vec::new(),
             pairs: Vec::new(),
             sequences: Vec::new(),
+            forms: Vec::new(),
+            invoices: Vec::new(),
+            signoffs: Vec::new(),
         }
     }
     pub fn to_json(&self) -> Result<String, serde_json::Error> {
@@ -128,6 +140,14 @@ impl Project {
         self.pairs.retain(|p| p.before_id != id && p.after_id != id);
         for seq in &mut self.sequences {
             seq.capture_ids.retain(|c| c != id);
+        }
+        for form in &mut self.forms {
+            for item in &mut form.items {
+                if item.photo_capture_id == id {
+                    item.photo_capture_id.clear();
+                    if item.required_photo { item.done = false; item.done_at = None; }
+                }
+            }
         }
         Some(removed)
     }
@@ -496,24 +516,741 @@ fn escape_html(s: &str) -> String {
         .replace('"', "&quot;")
 }
 
+
+// ---------- 0.4.0: branding, report options, forms, money, invoices, sign-off ----------
+
+/// Company branding applied to HTML/PDF reports and invoices.
+/// `header_colour` is `#RRGGBB`; `logo_data_uri` is an optional
+/// `data:image/...;base64,...` URI embedded in HTML (the PDF path
+/// draws the logo bitmap directly in the Android shell).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Branding {
+    #[serde(default)]
+    pub company_name: String,
+    #[serde(default = "default_header_colour")]
+    pub header_colour: String,
+    #[serde(default)]
+    pub logo_data_uri: String,
+}
+fn default_header_colour() -> String { "#E08A3C".to_string() }
+impl Default for Branding {
+    fn default() -> Self {
+        Self { company_name: String::new(),
+               header_colour: default_header_colour(),
+               logo_data_uri: String::new() }
+    }
+}
+impl Branding {
+    /// Validated `#RRGGBB`, falling back to the SiteCam accent.
+    pub fn colour(&self) -> &str {
+        let c = self.header_colour.trim();
+        if c.len() == 7 && c.starts_with('#')
+            && c[1..].chars().all(|ch| ch.is_ascii_hexdigit()) {
+            return c;
+        }
+        "#E08A3C"
+    }
+}
+
+/// Options for one report run (HTML in Rust, PDF in the shell — the
+/// shell asks Rust which captures pass the filter so both agree).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReportOptions {
+    /// "standard" | "client" | "detailed".
+    #[serde(default = "default_template")]
+    pub template: String,
+    /// Inclusive unix-second bounds on capture time; None = open.
+    #[serde(default)]
+    pub from_at: Option<i64>,
+    #[serde(default)]
+    pub to_at: Option<i64>,
+    /// Only captures carrying this tag (case-insensitive); empty = all.
+    #[serde(default)]
+    pub tag: String,
+    #[serde(default = "default_true")]
+    pub include_checklist: bool,
+    #[serde(default = "default_true")]
+    pub include_pairs: bool,
+    #[serde(default = "default_true")]
+    pub include_transcripts: bool,
+    #[serde(default = "default_true")]
+    pub include_forms: bool,
+    #[serde(default = "default_true")]
+    pub include_signoff: bool,
+    #[serde(default)]
+    pub branding: Branding,
+}
+fn default_template() -> String { "standard".to_string() }
+fn default_true() -> bool { true }
+impl Default for ReportOptions {
+    fn default() -> Self {
+        Self { template: default_template(), from_at: None, to_at: None,
+               tag: String::new(), include_checklist: true,
+               include_pairs: true, include_transcripts: true,
+               include_forms: true, include_signoff: true,
+               branding: Branding::default() }
+    }
+}
+impl ReportOptions {
+    pub fn template_name(&self) -> &str {
+        match self.template.trim().to_ascii_lowercase().as_str() {
+            "client" => "client",
+            "detailed" => "detailed",
+            _ => "standard",
+        }
+    }
+    pub fn capture_included(&self, c: &Capture) -> bool {
+        if let Some(from) = self.from_at { if c.taken_at < from { return false; } }
+        if let Some(to) = self.to_at { if c.taken_at > to { return false; } }
+        let tag = self.tag.trim();
+        if !tag.is_empty()
+            && !c.tags.iter().any(|t| t.trim().eq_ignore_ascii_case(tag)) {
+            return false;
+        }
+        true
+    }
+    /// Ids of captures passing the filter, in project order. The PDF
+    /// renderer consumes exactly this list.
+    pub fn included_capture_ids(&self, project: &Project) -> Vec<String> {
+        project.captures.iter()
+            .filter(|c| self.capture_included(c))
+            .map(|c| c.id.clone()).collect()
+    }
+    fn filter_description(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(from) = self.from_at {
+            parts.push(format!("from {}", &format_utc(from)[..10]));
+        }
+        if let Some(to) = self.to_at {
+            parts.push(format!("to {}", &format_utc(to)[..10]));
+        }
+        if !self.tag.trim().is_empty() {
+            parts.push(format!("tag \"{}\"", self.tag.trim()));
+        }
+        parts.join(" · ")
+    }
+}
+
+/// One line of a form template. `kind` is "check", "text", "number",
+/// "yesno" or "date". A required-photo check cannot be ticked until
+/// a photo capture is attached.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FormItemDef {
+    pub id: String,
+    pub label: String,
+    #[serde(default = "default_check")]
+    pub kind: String,
+    #[serde(default)]
+    pub required: bool,
+    #[serde(default)]
+    pub required_photo: bool,
+}
+fn default_check() -> String { "check".to_string() }
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FormTemplate {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub items: Vec<FormItemDef>,
+}
+
+/// State of one form item on a project.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FormItemState {
+    pub id: String,
+    pub label: String,
+    #[serde(default = "default_check")]
+    pub kind: String,
+    #[serde(default)]
+    pub required: bool,
+    #[serde(default)]
+    pub required_photo: bool,
+    #[serde(default)]
+    pub done: bool,
+    #[serde(default)]
+    pub done_at: Option<i64>,
+    /// Field value for text/number/yesno/date items.
+    #[serde(default)]
+    pub value: String,
+    /// Capture id of the attached photo, empty if none.
+    #[serde(default)]
+    pub photo_capture_id: String,
+}
+
+impl FormItemState {
+    /// Why this item cannot be ticked yet, if anything blocks it.
+    pub fn tick_blocker(&self) -> Option<String> {
+        if self.required_photo && self.photo_capture_id.trim().is_empty() {
+            Some(format!("\"{}\" needs a photo before it can be ticked", self.label))
+        } else {
+            None
+        }
+    }
+    /// Field-value problem, if the entered value is invalid. Empty
+    /// values are only a problem when the field is required (that is
+    /// reported by form validation, not here).
+    pub fn value_error(&self) -> Option<String> {
+        let v = self.value.trim();
+        if v.is_empty() { return None; }
+        match self.kind.as_str() {
+            "number" => match v.parse::<f64>() {
+                Ok(n) if n.is_finite() => None,
+                _ => Some(format!("\"{}\" must be a number", self.label)),
+            },
+            "yesno" => {
+                if v.eq_ignore_ascii_case("yes") || v.eq_ignore_ascii_case("no") {
+                    None
+                } else {
+                    Some(format!("\"{}\" must be Yes or No", self.label))
+                }
+            }
+            "date" => {
+                if valid_ymd(v) { None }
+                else { Some(format!("\"{}\" must be a date (YYYY-MM-DD)", self.label)) }
+            }
+            _ => None,
+        }
+    }
+    /// Satisfied = ticked (with photo if required) or a valid
+    /// non-empty field value.
+    pub fn is_satisfied(&self) -> bool {
+        if self.value_error().is_some() { return false; }
+        if self.kind == "check" {
+            self.done && self.tick_blocker().is_none()
+        } else {
+            !self.value.trim().is_empty()
+                && (!self.required_photo || !self.photo_capture_id.trim().is_empty())
+        }
+    }
+}
+
+/// Strict `YYYY-MM-DD` with a real calendar day (leap years included).
+pub fn valid_ymd(s: &str) -> bool {
+    let parts: Vec<&str> = s.trim().split('-').collect();
+    if parts.len() != 3 { return false; }
+    let (Ok(y), Ok(m), Ok(d)) = (parts[0].parse::<i64>(),
+        parts[1].parse::<u32>(), parts[2].parse::<u32>()) else {
+        return false;
+    };
+    if parts[0].len() != 4 || !(1..=12).contains(&m) || d == 0 { return false; }
+    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    let days = [31, if leap { 29 } else { 28 }, 31, 30, 31, 30,
+                31, 31, 30, 31, 30, 31][(m - 1) as usize];
+    d <= days
+}
+
+/// A form filled in on one project, instantiated from a template.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FormInstance {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub template_name: String,
+    #[serde(default)]
+    pub created_at: i64,
+    #[serde(default)]
+    pub items: Vec<FormItemState>,
+}
+
+impl FormInstance {
+    pub fn from_template(id: impl Into<String>, template: &FormTemplate,
+                         created_at: i64) -> Self {
+        Self {
+            id: id.into(),
+            name: template.name.clone(),
+            template_name: template.name.clone(),
+            created_at,
+            items: template.items.iter().map(|d| FormItemState {
+                id: d.id.clone(), label: d.label.clone(),
+                kind: d.kind.clone(), required: d.required,
+                required_photo: d.required_photo, done: false,
+                done_at: None, value: String::new(),
+                photo_capture_id: String::new(),
+            }).collect(),
+        }
+    }
+    /// As a reusable template (custom save-as-template).
+    pub fn to_template(&self, id: impl Into<String>,
+                       name: impl Into<String>) -> FormTemplate {
+        FormTemplate {
+            id: id.into(), name: name.into(),
+            items: self.items.iter().map(|i| FormItemDef {
+                id: i.id.clone(), label: i.label.clone(),
+                kind: i.kind.clone(), required: i.required,
+                required_photo: i.required_photo,
+            }).collect(),
+        }
+    }
+    /// Whole-percent completion over all items (0 for an empty form).
+    pub fn completion_percent(&self) -> u32 {
+        if self.items.is_empty() { return 0; }
+        let done = self.items.iter().filter(|i| i.is_satisfied()).count();
+        ((done * 100) / self.items.len()) as u32
+    }
+    /// Problems stopping this form being complete: unsatisfied
+    /// required items and invalid field values.
+    pub fn validation_errors(&self) -> Vec<String> {
+        let mut errors = Vec::new();
+        for item in &self.items {
+            if let Some(e) = item.value_error() { errors.push(e); }
+            if item.required && !item.is_satisfied() {
+                if let Some(blocker) = item.tick_blocker() {
+                    errors.push(blocker);
+                } else if item.kind == "check" {
+                    errors.push(format!("\"{}\" is not ticked", item.label));
+                } else if item.value.trim().is_empty() {
+                    errors.push(format!("\"{}\" is required", item.label));
+                } else if item.required_photo
+                    && item.photo_capture_id.trim().is_empty() {
+                    errors.push(format!("\"{}\" needs a photo", item.label));
+                }
+            }
+        }
+        errors
+    }
+    pub fn is_complete(&self) -> bool {
+        !self.items.is_empty() && self.validation_errors().is_empty()
+            && self.items.iter().filter(|i| i.required)
+                .all(|i| i.is_satisfied())
+    }
+}
+
+fn def(id: &str, label: &str, kind: &str, required: bool,
+       required_photo: bool) -> FormItemDef {
+    FormItemDef { id: id.into(), label: label.into(), kind: kind.into(),
+                  required, required_photo }
+}
+
+/// Built-in form templates. Original wording, generic trade stages.
+pub fn builtin_form_templates() -> Vec<FormTemplate> {
+    vec![
+        FormTemplate { id: "builtin-first-fix".into(), name: "First fix".into(),
+            items: vec![
+                def("ff1", "Services routed and clipped", "check", true, true),
+                def("ff2", "Back boxes / noggins fitted", "check", true, false),
+                def("ff3", "Pressure / continuity test passed", "yesno", true, false),
+                def("ff4", "Test reading", "number", false, false),
+                def("ff5", "Notes for second fix", "text", false, false),
+                def("ff6", "First fix complete date", "date", true, false),
+            ]},
+        FormTemplate { id: "builtin-second-fix".into(), name: "Second fix".into(),
+            items: vec![
+                def("sf1", "Fittings installed and level", "check", true, true),
+                def("sf2", "Sealant / making good done", "check", true, false),
+                def("sf3", "Everything tested working", "yesno", true, false),
+                def("sf4", "Customer shown how it works", "check", false, false),
+                def("sf5", "Completion date", "date", true, false),
+            ]},
+        FormTemplate { id: "builtin-snagging".into(), name: "Snagging".into(),
+            items: vec![
+                def("sn1", "Snag photographed", "check", true, true),
+                def("sn2", "Snag description", "text", true, false),
+                def("sn3", "Severity (1-5)", "number", true, false),
+                def("sn4", "Rectified", "yesno", true, false),
+                def("sn5", "Rectified photo attached", "check", false, true),
+                def("sn6", "Sign-off date", "date", false, false),
+            ]},
+    ]
+}
+
+/// Parse a custom template typed as one item per line:
+/// `Label | check|text|number|yesno|date | required | photo`
+/// (trailing parts optional). Blank lines are skipped.
+pub fn parse_template_lines(name: &str, text: &str) -> Result<FormTemplate, String> {
+    let mut items = Vec::new();
+    for (n, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() { continue; }
+        let parts: Vec<&str> = line.split('|').map(|p| p.trim()).collect();
+        let label = parts[0];
+        if label.is_empty() {
+            return Err(format!("line {}: missing label", n + 1));
+        }
+        let kind = parts.get(1).copied().unwrap_or("check").to_ascii_lowercase();
+        if !matches!(kind.as_str(), "check" | "text" | "number" | "yesno" | "date") {
+            return Err(format!("line {}: unknown type \"{kind}\"", n + 1));
+        }
+        let flags = parts.get(2..).map(|f| f.join(" ")).unwrap_or_default().to_ascii_lowercase();
+        items.push(FormItemDef {
+            id: format!("item-{}", items.len() + 1),
+            label: label.to_string(), kind,
+            required: flags.contains("required"),
+            required_photo: flags.contains("photo"),
+        });
+    }
+    if items.is_empty() { return Err("add at least one item line".into()); }
+    if name.trim().is_empty() { return Err("give the template a name".into()); }
+    Ok(FormTemplate { id: String::new(), name: name.trim().to_string(), items })
+}
+
+// ----- money: integer minor units only, never floats -----
+
+/// Parse a money amount like `12`, `12.3`, `12.34`, `£1,234.56` into
+/// minor units (pence/cents). Rejects >2 decimal places and junk.
+pub fn parse_money_minor(s: &str) -> Option<i64> {
+    let cleaned: String = s.trim().chars()
+        .filter(|c| !matches!(c, '£' | '$' | '€' | ',' | ' '))
+        .collect();
+    parse_decimal_scaled(&cleaned, 2)
+}
+
+/// Parse a quantity into thousandths (`2.5` -> 2500). Up to 3 dp.
+pub fn parse_qty_milli(s: &str) -> Option<i64> {
+    parse_decimal_scaled(s.trim(), 3)
+}
+
+/// Parse a percent like `20` or `7.5` into basis points (2000 / 750).
+pub fn parse_percent_bps(s: &str) -> Option<i64> {
+    parse_decimal_scaled(s.trim().trim_end_matches('%').trim(), 2)
+}
+
+fn parse_decimal_scaled(s: &str, scale_dp: u32) -> Option<i64> {
+    if s.is_empty() { return None; }
+    let (sign, body) = match s.strip_prefix('-') {
+        Some(rest) => (-1i64, rest),
+        None => (1i64, s.strip_prefix('+').unwrap_or(s)),
+    };
+    let (whole, frac) = match body.split_once('.') {
+        Some((w, f)) => (w, f),
+        None => (body, ""),
+    };
+    if whole.is_empty() && frac.is_empty() { return None; }
+    if !whole.chars().all(|c| c.is_ascii_digit())
+        || !frac.chars().all(|c| c.is_ascii_digit()) { return None; }
+    if frac.len() > scale_dp as usize { return None; }
+    let scale = 10i64.pow(scale_dp);
+    let whole_val: i64 = if whole.is_empty() { 0 } else { whole.parse().ok()? };
+    let mut frac_val: i64 = if frac.is_empty() { 0 } else { frac.parse().ok()? };
+    for _ in frac.len()..scale_dp as usize { frac_val *= 10; }
+    whole_val.checked_mul(scale)?.checked_add(frac_val)
+        .map(|v| sign * v)
+}
+
+/// `123456` minor with `£` -> `£1,234.56`; negatives `-£5.00`.
+pub fn format_money(minor: i64, currency: &str) -> String {
+    let sign = if minor < 0 { "-" } else { "" };
+    let abs = minor.unsigned_abs();
+    let whole = (abs / 100).to_string();
+    let mut grouped = String::new();
+    for (i, ch) in whole.chars().enumerate() {
+        if i > 0 && (whole.len() - i) % 3 == 0 { grouped.push(','); }
+        grouped.push(ch);
+    }
+    format!("{sign}{currency}{grouped}.{:02}", abs % 100)
+}
+
+/// Quantity thousandths for display: 2500 -> `2.5`, 2000 -> `2`.
+pub fn format_qty(qty_milli: i64) -> String {
+    let sign = if qty_milli < 0 { "-" } else { "" };
+    let abs = qty_milli.unsigned_abs();
+    let frac = format!("{:03}", abs % 1000);
+    let frac = frac.trim_end_matches('0');
+    if frac.is_empty() {
+        format!("{sign}{}", abs / 1000)
+    } else {
+        format!("{sign}{}.{frac}", abs / 1000)
+    }
+}
+
+fn round_half_up_div(numerator: i128, denominator: i128) -> i64 {
+    // Half away from zero, so credit lines round symmetrically.
+    let sign = if numerator < 0 { -1 } else { 1 };
+    let n = numerator.abs();
+    (sign * ((n + denominator / 2) / denominator)) as i64
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LineItem {
+    pub description: String,
+    /// Quantity x 1000 (so 2.5 hours is 2500).
+    #[serde(default)]
+    pub qty_milli: i64,
+    /// Unit price in minor units.
+    #[serde(default)]
+    pub unit_price_minor: i64,
+}
+impl LineItem {
+    /// Line total in minor units, rounded half away from zero.
+    pub fn total_minor(&self) -> i64 {
+        round_half_up_div(self.qty_milli as i128 * self.unit_price_minor as i128, 1000)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct InvoiceTotals {
+    pub subtotal_minor: i64,
+    pub discount_minor: i64,
+    pub tax_minor: i64,
+    pub total_minor: i64,
+}
+
+/// An estimate or invoice. Money is integer minor units; tax rate is
+/// basis points (20% VAT = 2000). No card payments: `bank_details`
+/// carries the payment instructions the user already uses.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Invoice {
+    pub id: String,
+    /// "invoice" or "estimate".
+    #[serde(default = "default_invoice_kind")]
+    pub kind: String,
+    #[serde(default)]
+    pub number: String,
+    #[serde(default)]
+    pub client: String,
+    /// `YYYY-MM-DD`.
+    #[serde(default)]
+    pub issue_date: String,
+    #[serde(default)]
+    pub due_date: String,
+    /// "draft" | "sent" | "paid" (estimates: draft/sent/accepted).
+    #[serde(default = "default_draft")]
+    pub status: String,
+    #[serde(default = "default_currency")]
+    pub currency: String,
+    #[serde(default)]
+    pub items: Vec<LineItem>,
+    #[serde(default)]
+    pub tax_rate_bps: i64,
+    #[serde(default)]
+    pub discount_minor: i64,
+    #[serde(default)]
+    pub bank_details: String,
+    #[serde(default)]
+    pub notes: String,
+    /// Signoff id attached to this document, empty if none.
+    #[serde(default)]
+    pub signoff_id: String,
+    #[serde(default)]
+    pub created_at: i64,
+}
+fn default_invoice_kind() -> String { "invoice".to_string() }
+fn default_draft() -> String { "draft".to_string() }
+fn default_currency() -> String { "£".to_string() }
+
+impl Invoice {
+    pub fn is_estimate(&self) -> bool { self.kind == "estimate" }
+    pub fn title(&self) -> &'static str {
+        if self.is_estimate() { "Estimate" } else { "Invoice" }
+    }
+    /// Subtotal, then discount (clamped to 0..=subtotal when the
+    /// subtotal is positive), then tax on the discounted amount,
+    /// each step rounded half away from zero to whole minor units.
+    pub fn totals(&self) -> InvoiceTotals {
+        let subtotal: i64 = self.items.iter().map(|i| i.total_minor()).sum();
+        let discount = if subtotal > 0 {
+            self.discount_minor.clamp(0, subtotal)
+        } else {
+            0
+        };
+        let taxable = subtotal - discount;
+        let tax = round_half_up_div(
+            taxable as i128 * self.tax_rate_bps.max(0) as i128, 10_000);
+        InvoiceTotals {
+            subtotal_minor: subtotal, discount_minor: discount,
+            tax_minor: tax, total_minor: taxable + tax,
+        }
+    }
+    pub fn validation_errors(&self) -> Vec<String> {
+        let mut errors = Vec::new();
+        if self.number.trim().is_empty() {
+            errors.push("document number is required".into());
+        }
+        if !self.issue_date.trim().is_empty() && !valid_ymd(&self.issue_date) {
+            errors.push("issue date must be YYYY-MM-DD".into());
+        }
+        if !self.due_date.trim().is_empty() && !valid_ymd(&self.due_date) {
+            errors.push("due date must be YYYY-MM-DD".into());
+        }
+        if self.items.is_empty() {
+            errors.push("add at least one line item".into());
+        }
+        for (n, item) in self.items.iter().enumerate() {
+            if item.description.trim().is_empty() {
+                errors.push(format!("line {} needs a description", n + 1));
+            }
+            if item.qty_milli == 0 {
+                errors.push(format!("line {} quantity is zero", n + 1));
+            }
+        }
+        if self.tax_rate_bps < 0 {
+            errors.push("tax rate cannot be negative".into());
+        }
+        if self.discount_minor < 0 {
+            errors.push("discount cannot be negative".into());
+        }
+        errors
+    }
+}
+
+/// A drawn signature with the signer's name and date. The PNG lives
+/// in the project folder; `context` says what was signed (project
+/// name, invoice number, ...).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Signoff {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub signed_at: i64,
+    #[serde(default)]
+    pub signature_file: String,
+    #[serde(default)]
+    pub context: String,
+}
+
+fn branding_header_html(branding: &Branding, title: &str) -> String {
+    let mut out = format!(
+        "<header style=\"border-bottom:4px solid {};padding-bottom:.75rem;margin-bottom:1rem\">",
+        branding.colour());
+    if branding.logo_data_uri.starts_with("data:image/") {
+        out.push_str(&format!(
+            "<img src=\"{}\" alt=\"\" style=\"max-height:4rem;max-width:12rem;display:block;margin-bottom:.5rem\">",
+            escape_html(&branding.logo_data_uri)));
+    }
+    if !branding.company_name.trim().is_empty() {
+        out.push_str(&format!("<div style=\"font-size:1.25rem;font-weight:700\">{}</div>",
+            escape_html(branding.company_name.trim())));
+    }
+    out.push_str(&format!("<h1 style=\"margin:.25rem 0\">{}</h1></header>",
+        escape_html(title)));
+    out
+}
+
+/// Self-contained HTML for one estimate/invoice, branded, with the
+/// attached signature (referenced by file name, like capture images)
+/// when the project has the matching sign-off.
+pub fn invoice_html(project: &Project, invoice: &Invoice,
+                    branding: &Branding) -> String {
+    let totals = invoice.totals();
+    let cur = if invoice.currency.trim().is_empty() { "£" }
+              else { invoice.currency.trim() };
+    let mut out = String::new();
+    out.push_str("<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">");
+    out.push_str("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">");
+    out.push_str(&format!("<title>{} {} — {}</title>",
+        invoice.title(), escape_html(&invoice.number),
+        escape_html(&project.name)));
+    out.push_str(
+        "<style>body{font-family:system-ui,sans-serif;margin:2rem auto;max-width:50rem;\
+         padding:0 1rem;background:#111;color:#eee}table{width:100%;border-collapse:collapse}\
+         th,td{border-bottom:1px solid #333;padding:.5rem;text-align:left}\
+         td.n,th.n{text-align:right;font-variant-numeric:tabular-nums}\
+         .meta{color:#aaa}.total{font-size:1.2rem;font-weight:700}\
+         .sig{max-width:16rem;background:#fff;border-radius:.25rem}</style></head><body>");
+    out.push_str(&branding_header_html(branding,
+        &format!("{} {}", invoice.title(), invoice.number)));
+    out.push_str(&format!("<p class=\"meta\">Project: {} · Status: {}</p>",
+        escape_html(&project.name), escape_html(&invoice.status)));
+    if !invoice.client.trim().is_empty() {
+        out.push_str(&format!("<p>Client: {}</p>", escape_html(&invoice.client)));
+    }
+    if !project.address.trim().is_empty() {
+        out.push_str(&format!("<p class=\"meta\">{}</p>",
+            escape_html(&project.address)));
+    }
+    out.push_str(&format!("<p class=\"meta\">Issued: {}{}</p>",
+        escape_html(&invoice.issue_date),
+        if invoice.due_date.trim().is_empty() { String::new() }
+        else { format!(" · Due: {}", escape_html(&invoice.due_date)) }));
+    out.push_str("<table><tr><th>Description</th><th class=\"n\">Qty</th>\
+                  <th class=\"n\">Unit price</th><th class=\"n\">Amount</th></tr>");
+    for item in &invoice.items {
+        out.push_str(&format!(
+            "<tr><td>{}</td><td class=\"n\">{}</td><td class=\"n\">{}</td>\
+             <td class=\"n\">{}</td></tr>",
+            escape_html(&item.description), format_qty(item.qty_milli),
+            format_money(item.unit_price_minor, cur),
+            format_money(item.total_minor(), cur)));
+    }
+    out.push_str(&format!(
+        "<tr><td colspan=\"3\" class=\"n\">Subtotal</td><td class=\"n\">{}</td></tr>",
+        format_money(totals.subtotal_minor, cur)));
+    if totals.discount_minor != 0 {
+        out.push_str(&format!(
+            "<tr><td colspan=\"3\" class=\"n\">Discount</td><td class=\"n\">-{}</td></tr>",
+            format_money(totals.discount_minor, cur)));
+    }
+    if invoice.tax_rate_bps != 0 {
+        out.push_str(&format!(
+            "<tr><td colspan=\"3\" class=\"n\">Tax/VAT ({}%)</td><td class=\"n\">{}</td></tr>",
+            format_qty(invoice.tax_rate_bps * 10),
+            format_money(totals.tax_minor, cur)));
+    }
+    out.push_str(&format!(
+        "<tr><td colspan=\"3\" class=\"n total\">Total</td>\
+         <td class=\"n total\">{}</td></tr></table>",
+        format_money(totals.total_minor, cur)));
+    if !invoice.notes.trim().is_empty() {
+        out.push_str(&format!("<p>{}</p>", escape_html(&invoice.notes)));
+    }
+    if !invoice.bank_details.trim().is_empty() {
+        out.push_str(&format!("<h2>Payment details</h2><p>{}</p>",
+            escape_html(&invoice.bank_details).replace('\n', "<br>")));
+    }
+    if let Some(signoff) = project.signoffs.iter()
+        .find(|s| !invoice.signoff_id.is_empty() && s.id == invoice.signoff_id) {
+        out.push_str(&signoff_html(signoff));
+    }
+    out.push_str(&format!("<p class=\"meta\">Generated by {}</p></body></html>\n",
+        escape_html(&version_string())));
+    out
+}
+
+fn signoff_html(signoff: &Signoff) -> String {
+    let mut out = String::from("<h2>Sign-off</h2>");
+    if !signoff.signature_file.trim().is_empty() {
+        out.push_str(&format!("<img class=\"sig\" src=\"{}\" alt=\"Signature\">",
+            escape_html(&signoff.signature_file)));
+    }
+    out.push_str(&format!("<p>Signed by {} · {} UTC{}</p>",
+        escape_html(&signoff.name),
+        &format_utc(signoff.signed_at)[..10],
+        if signoff.context.trim().is_empty() { String::new() }
+        else { format!(" · {}", escape_html(&signoff.context)) }));
+    out
+}
+
 /// Self-contained HTML report for a project: inline CSS, no external
 /// assets, captures referenced by relative file name so the report can
 /// sit in the project folder and be shared as-is.
 pub fn report_html(project: &Project) -> String {
+    report_html_with_options(project, &ReportOptions::default())
+}
+
+/// Report with template/filter/section options and branding.
+/// Templates: `client` is a friendly update (no hashes or codes),
+/// `detailed` adds hashes, codes, document text and walkthroughs,
+/// `standard` sits between. Section toggles and the date/tag filter
+/// apply in every template.
+pub fn report_html_with_options(project: &Project, options: &ReportOptions) -> String {
+    let template = options.template_name();
+    let included: Vec<&Capture> = project.captures.iter()
+        .filter(|c| options.capture_included(c)).collect();
+    let included_ids: std::collections::HashSet<&str> =
+        included.iter().map(|c| c.id.as_str()).collect();
     let mut out = String::new();
     out.push_str("<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">");
     out.push_str("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">");
     out.push_str(&format!("<title>{} — SiteCam report</title>", escape_html(&project.name)));
-    out.push_str(
-        "<style>body{font-family:system-ui,sans-serif;margin:2rem auto;max-width:56rem;\
-         padding:0 1rem;background:#111;color:#eee}h1{margin-bottom:.25rem}\
-         .meta{color:#aaa}.capture{border:1px solid #333;border-radius:.5rem;\
-         padding:1rem;margin:1rem 0}.capture img,.capture video{max-width:100%;border-radius:.25rem}\
-         .stamp{font-variant-numeric:tabular-nums;color:#9fd}.hash{word-break:break-all;\
-         color:#888;font-size:.8rem}.pair{display:flex;gap:1rem}.pair figure{flex:1;margin:0}.pair img{max-width:100%}         figcaption{color:#aaa}.tag{background:#234;border-radius:1rem;\
-         padding:.1rem .6rem;margin-right:.3rem;font-size:.85rem}</style></head><body>",
-    );
-    out.push_str(&format!("<h1>{}</h1>", escape_html(&project.name)));
+    out.push_str(&format!(
+        "<style>body{{font-family:system-ui,sans-serif;margin:2rem auto;max-width:56rem;\
+         padding:0 1rem;background:#111;color:#eee}}h1{{margin-bottom:.25rem}}\
+         .meta{{color:#aaa}}.capture{{border:1px solid #333;border-radius:.5rem;\
+         padding:1rem;margin:1rem 0}}.capture img,.capture video{{max-width:100%;border-radius:.25rem}}\
+         .stamp{{font-variant-numeric:tabular-nums;color:{}}}.hash{{word-break:break-all;\
+         color:#888;font-size:.8rem}}.pair{{display:flex;gap:1rem}}.pair figure{{flex:1;margin:0}}\
+         .pair img{{max-width:100%}}figcaption{{color:#aaa}}\
+         .tag{{background:#234;border-radius:1rem;padding:.1rem .6rem;margin-right:.3rem;\
+         font-size:.85rem}}.sig{{max-width:16rem;background:#fff;border-radius:.25rem}}\
+         .bar{{background:#333;border-radius:.5rem;height:.6rem}}\
+         .bar div{{background:{};height:.6rem;border-radius:.5rem}}</style></head><body>",
+        options.branding.colour(), options.branding.colour()));
+    let heading = if template == "client" {
+        format!("{} — client update", project.name)
+    } else {
+        project.name.clone()
+    };
+    out.push_str(&branding_header_html(&options.branding, &heading));
     if !project.client.is_empty() || !project.address.is_empty() {
         out.push_str(&format!(
             "<p class=\"meta\">{} {}</p>",
@@ -521,14 +1258,18 @@ pub fn report_html(project: &Project) -> String {
             escape_html(&project.address)
         ));
     }
+    let filter = options.filter_description();
     out.push_str(&format!(
-        "<p class=\"meta\">Created {} UTC · {} capture(s) · Generated by {}</p>",
+        "<p class=\"meta\">Created {} UTC · {} of {} capture(s){} · {} template · Generated by {}</p>",
         format_utc(project.created_at),
+        included.len(),
         project.captures.len(),
+        if filter.is_empty() { String::new() } else { format!(" · {filter}") },
+        template,
         escape_html(&version_string())
     ));
 
-    if !project.checklist.is_empty() {
+    if options.include_checklist && !project.checklist.is_empty() {
         out.push_str("<h2>Checklist</h2><ul>");
         for item in &project.checklist {
             let mark = if item.done { "&#9746;" } else { "&#9744;" };
@@ -537,46 +1278,92 @@ pub fn report_html(project: &Project) -> String {
         out.push_str("</ul>");
     }
 
-    if !project.pairs.is_empty() {
-        out.push_str("<h2>Before / after</h2>");
+    if options.include_forms {
+        for form in &project.forms {
+            out.push_str(&format!("<h2>Form: {} ({}% complete)</h2>",
+                escape_html(&form.name), form.completion_percent()));
+            out.push_str(&format!(
+                "<div class=\"bar\"><div style=\"width:{}%\"></div></div><ul>",
+                form.completion_percent()));
+            for item in &form.items {
+                let mark = if item.is_satisfied() { "&#9746;" } else { "&#9744;" };
+                let mut line = format!("<li>{mark} {}", escape_html(&item.label));
+                if item.kind != "check" && !item.value.trim().is_empty() {
+                    line.push_str(&format!(": {}", escape_html(item.value.trim())));
+                }
+                if item.required { line.push_str(" (required)"); }
+                if !item.photo_capture_id.trim().is_empty() {
+                    if let Some(cap) = project.capture(&item.photo_capture_id) {
+                        line.push_str(&format!(
+                            "<br><img src=\"{}\" alt=\"{}\" style=\"max-width:16rem\">",
+                            escape_html(cap.display_file()),
+                            escape_html(cap.display_file())));
+                    }
+                } else if item.required_photo {
+                    line.push_str(" — photo required, none attached");
+                }
+                line.push_str("</li>");
+                out.push_str(&line);
+            }
+            out.push_str("</ul>");
+        }
+    }
+
+    if options.include_pairs && !project.pairs.is_empty() {
+        let mut pair_html = String::new();
         for pair in &project.pairs {
+            if !included_ids.contains(pair.before_id.as_str())
+                || !included_ids.contains(pair.after_id.as_str()) {
+                continue;
+            }
             if let (Some(b), Some(a)) =
                 (project.capture(&pair.before_id), project.capture(&pair.after_id))
             {
                 if !pair.label.trim().is_empty() {
-                    out.push_str(&format!("<h3>{}</h3>", escape_html(&pair.label)));
+                    pair_html.push_str(&format!("<h3>{}</h3>", escape_html(&pair.label)));
                 }
-                out.push_str("<div class=\"pair\">");
+                pair_html.push_str("<div class=\"pair\">");
                 for (cap, name) in [(b, "Before"), (a, "After")] {
-                    out.push_str(&format!(
+                    pair_html.push_str(&format!(
                         "<figure><img src=\"{}\" alt=\"{}\"><figcaption>{} · {}</figcaption></figure>",
                         escape_html(cap.display_file()), escape_html(cap.display_file()),
                         name, escape_html(&stamp_text(cap.taken_at, cap.latitude, cap.longitude))));
                 }
-                out.push_str("</div>");
+                pair_html.push_str("</div>");
             }
+        }
+        if !pair_html.is_empty() {
+            out.push_str("<h2>Before / after</h2>");
+            out.push_str(&pair_html);
         }
     }
 
-    for seq in &project.sequences {
-        let caps = project.sequence_captures(seq);
-        if caps.is_empty() { continue; }
-        out.push_str(&format!("<h2>Walkthrough: {}</h2><ol>", escape_html(&seq.name)));
-        for c in caps {
-            out.push_str(&format!(
-                "<li>{} — {}{}</li>", escape_html(c.display_file()),
-                escape_html(&stamp_text(c.taken_at, c.latitude, c.longitude)),
-                if c.note.is_empty() { String::new() }
-                else { format!(" · {}", escape_html(&c.note)) }));
+    if template == "detailed" {
+        for seq in &project.sequences {
+            let caps: Vec<&Capture> = project.sequence_captures(seq).into_iter()
+                .filter(|c| included_ids.contains(c.id.as_str())).collect();
+            if caps.is_empty() { continue; }
+            out.push_str(&format!("<h2>Walkthrough: {}</h2><ol>", escape_html(&seq.name)));
+            for c in caps {
+                out.push_str(&format!(
+                    "<li>{} — {}{}</li>", escape_html(c.display_file()),
+                    escape_html(&stamp_text(c.taken_at, c.latitude, c.longitude)),
+                    if c.note.is_empty() { String::new() }
+                    else { format!(" · {}", escape_html(&c.note)) }));
+            }
+            out.push_str("</ol>");
         }
-        out.push_str("</ol>");
     }
 
     out.push_str("<h2>Captures</h2>");
-    if project.captures.is_empty() {
-        out.push_str("<p>No captures yet.</p>");
+    if included.is_empty() {
+        out.push_str(if project.captures.is_empty() {
+            "<p>No captures yet.</p>"
+        } else {
+            "<p>No captures match this report.</p>"
+        });
     }
-    for c in &project.captures {
+    for c in &included {
         out.push_str("<div class=\"capture\">");
         let display = c.display_file();
         let lower = display.to_ascii_lowercase();
@@ -592,7 +1379,7 @@ pub fn report_html(project: &Project) -> String {
                 escape_html(display)
             ));
         }
-        if c.display_file() != c.file_name {
+        if template != "client" && c.display_file() != c.file_name {
             let what = if !c.markup_file.trim().is_empty() { "Markup copy" }
                 else if !c.scan_file.trim().is_empty() { "Document scan" }
                 else { "Stamped copy" };
@@ -611,34 +1398,44 @@ pub fn report_html(project: &Project) -> String {
         for t in &c.tags {
             out.push_str(&format!("<span class=\"tag\">{}</span>", escape_html(t)));
         }
-        if !c.voice_file.trim().is_empty() {
-            out.push_str(&format!(
-                "<p><audio controls preload=\"metadata\" src=\"{}\"></audio></p>",
-                escape_html(&c.voice_file)));
+        if options.include_transcripts {
+            if !c.voice_file.trim().is_empty() {
+                out.push_str(&format!(
+                    "<p><audio controls preload=\"metadata\" src=\"{}\"></audio></p>",
+                    escape_html(&c.voice_file)));
+            }
+            if !c.transcript.trim().is_empty() {
+                out.push_str(&format!("<p>Transcript: {}</p>", escape_html(&c.transcript)));
+            }
         }
-        if !c.transcript.trim().is_empty() {
-            out.push_str(&format!("<p>Transcript: {}</p>", escape_html(&c.transcript)));
-        }
-        if !c.document_text.trim().is_empty() {
+        if template == "detailed" && !c.document_text.trim().is_empty() {
             out.push_str(&format!("<p>Document text: {}</p>",
                 escape_html(&c.document_text)));
         }
-        for code in &c.codes {
-            out.push_str(&format!("<p>Code ({}): {}</p>",
-                escape_html(&code.format), escape_html(&code.value)));
-        }
-        if !c.measurements.is_empty() {
-            out.push_str("<ul>");
-            for m in &c.measurements {
-                out.push_str(&format!("<li>Measurement: {}</li>",
-                    escape_html(&m.display())));
+        if template != "client" {
+            for code in &c.codes {
+                out.push_str(&format!("<p>Code ({}): {}</p>",
+                    escape_html(&code.format), escape_html(&code.value)));
             }
-            out.push_str("</ul>");
+            if !c.measurements.is_empty() {
+                out.push_str("<ul>");
+                for m in &c.measurements {
+                    out.push_str(&format!("<li>Measurement: {}</li>",
+                        escape_html(&m.display())));
+                }
+                out.push_str("</ul>");
+            }
         }
-        if !c.sha256.is_empty() {
+        if template == "detailed" && !c.sha256.is_empty() {
             out.push_str(&format!("<p class=\"hash\">Original SHA-256 {}</p>", escape_html(&c.sha256)));
         }
         out.push_str("</div>");
+    }
+
+    if options.include_signoff {
+        for signoff in &project.signoffs {
+            out.push_str(&signoff_html(signoff));
+        }
     }
     out.push_str("</body></html>\n");
     out
@@ -647,6 +1444,95 @@ pub fn report_html(project: &Project) -> String {
 /// Report from a project JSON document (the JNI entry point's shape).
 pub fn report_html_from_json(project_json: &str) -> Result<String, serde_json::Error> {
     Ok(report_html(&Project::from_json(project_json)?))
+}
+
+pub fn report_html_options_from_json(project_json: &str, options_json: &str)
+    -> Result<String, serde_json::Error> {
+    let project = Project::from_json(project_json)?;
+    let options: ReportOptions = if options_json.trim().is_empty() {
+        ReportOptions::default()
+    } else {
+        serde_json::from_str(options_json)?
+    };
+    Ok(report_html_with_options(&project, &options))
+}
+
+/// JSON array of capture ids passing the report filter (PDF parity).
+pub fn report_capture_ids_from_json(project_json: &str, options_json: &str)
+    -> Result<String, serde_json::Error> {
+    let project = Project::from_json(project_json)?;
+    let options: ReportOptions = if options_json.trim().is_empty() {
+        ReportOptions::default()
+    } else {
+        serde_json::from_str(options_json)?
+    };
+    serde_json::to_string(&options.included_capture_ids(&project))
+}
+
+pub fn invoice_html_from_json(project_json: &str, invoice_id: &str,
+                              branding_json: &str)
+    -> Result<String, String> {
+    let project = Project::from_json(project_json)
+        .map_err(|e| format!("bad project JSON: {e}"))?;
+    let branding: Branding = if branding_json.trim().is_empty() {
+        Branding::default()
+    } else {
+        serde_json::from_str(branding_json)
+            .map_err(|e| format!("bad branding JSON: {e}"))?
+    };
+    let invoice = project.invoices.iter().find(|i| i.id == invoice_id)
+        .ok_or_else(|| "invoice not found".to_string())?;
+    Ok(invoice_html(&project, invoice, &branding))
+}
+
+/// Totals + validation for one invoice JSON document, as JSON:
+/// `{subtotal_minor, discount_minor, tax_minor, total_minor, errors}`.
+pub fn invoice_totals_json(invoice_json: &str) -> String {
+    match serde_json::from_str::<Invoice>(invoice_json) {
+        Ok(invoice) => {
+            let t = invoice.totals();
+            serde_json::json!({
+                "subtotal_minor": t.subtotal_minor,
+                "discount_minor": t.discount_minor,
+                "tax_minor": t.tax_minor,
+                "total_minor": t.total_minor,
+                "errors": invoice.validation_errors(),
+            }).to_string()
+        }
+        Err(e) => serde_json::json!({
+            "subtotal_minor": 0, "discount_minor": 0, "tax_minor": 0,
+            "total_minor": 0, "errors": [format!("bad invoice: {e}")],
+        }).to_string(),
+    }
+}
+
+/// `{percent, complete, errors}` for one form-instance JSON document.
+pub fn form_validation_json(form_json: &str) -> String {
+    match serde_json::from_str::<FormInstance>(form_json) {
+        Ok(form) => serde_json::json!({
+            "percent": form.completion_percent(),
+            "complete": form.is_complete(),
+            "errors": form.validation_errors(),
+        }).to_string(),
+        Err(e) => serde_json::json!({
+            "percent": 0, "complete": false,
+            "errors": [format!("bad form: {e}")],
+        }).to_string(),
+    }
+}
+
+pub fn builtin_templates_json() -> String {
+    serde_json::to_string(&builtin_form_templates())
+        .unwrap_or_else(|_| "[]".to_string())
+}
+
+/// Parse custom template lines; JSON template or `{"error": "..."}`.
+pub fn parse_template_json(name: &str, text: &str) -> String {
+    match parse_template_lines(name, text) {
+        Ok(template) => serde_json::to_string(&template)
+            .unwrap_or_else(|_| "{}".to_string()),
+        Err(e) => serde_json::json!({ "error": e }).to_string(),
+    }
 }
 
 #[cfg(target_os = "android")]
@@ -748,7 +1634,118 @@ mod jni_bridge {
             Err(e) => to_jstring(&mut env, &format!("<!-- SiteCam: bad project JSON: {e} -->")),
         }
     }
+    #[no_mangle]
+    pub extern "system" fn Java_io_github_hitduress67_sitecam_Native_reportHtmlOptions(
+        mut env: JNIEnv, _class: JClass,
+        project_json: JString, options_json: JString,
+    ) -> jstring {
+        let project = from_jstring(&mut env, &project_json);
+        let options = from_jstring(&mut env, &options_json);
+        match report_html_options_from_json(&project, &options) {
+            Ok(html) => to_jstring(&mut env, &html),
+            Err(e) => to_jstring(&mut env,
+                &format!("<!-- SiteCam: bad report input: {e} -->")),
+        }
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_io_github_hitduress67_sitecam_Native_reportCaptureIds(
+        mut env: JNIEnv, _class: JClass,
+        project_json: JString, options_json: JString,
+    ) -> jstring {
+        let project = from_jstring(&mut env, &project_json);
+        let options = from_jstring(&mut env, &options_json);
+        match report_capture_ids_from_json(&project, &options) {
+            Ok(ids) => to_jstring(&mut env, &ids),
+            Err(_) => to_jstring(&mut env, "[]"),
+        }
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_io_github_hitduress67_sitecam_Native_invoiceHtml(
+        mut env: JNIEnv, _class: JClass,
+        project_json: JString, invoice_id: JString, branding_json: JString,
+    ) -> jstring {
+        let project = from_jstring(&mut env, &project_json);
+        let id = from_jstring(&mut env, &invoice_id);
+        let branding = from_jstring(&mut env, &branding_json);
+        match invoice_html_from_json(&project, &id, &branding) {
+            Ok(html) => to_jstring(&mut env, &html),
+            Err(e) => to_jstring(&mut env,
+                &format!("<!-- SiteCam: {e} -->")),
+        }
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_io_github_hitduress67_sitecam_Native_invoiceTotalsJson(
+        mut env: JNIEnv, _class: JClass, invoice_json: JString,
+    ) -> jstring {
+        let json = from_jstring(&mut env, &invoice_json);
+        to_jstring(&mut env, &invoice_totals_json(&json))
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_io_github_hitduress67_sitecam_Native_formValidationJson(
+        mut env: JNIEnv, _class: JClass, form_json: JString,
+    ) -> jstring {
+        let json = from_jstring(&mut env, &form_json);
+        to_jstring(&mut env, &form_validation_json(&json))
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_io_github_hitduress67_sitecam_Native_builtinTemplatesJson(
+        mut env: JNIEnv, _class: JClass,
+    ) -> jstring {
+        to_jstring(&mut env, &builtin_templates_json())
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_io_github_hitduress67_sitecam_Native_parseTemplateJson(
+        mut env: JNIEnv, _class: JClass, name: JString, text: JString,
+    ) -> jstring {
+        let name = from_jstring(&mut env, &name);
+        let text = from_jstring(&mut env, &text);
+        to_jstring(&mut env, &parse_template_json(&name, &text))
+    }
+
+    /// Minor units, or i64::MIN when the amount does not parse.
+    #[no_mangle]
+    pub extern "system" fn Java_io_github_hitduress67_sitecam_Native_parseMoneyMinor(
+        mut env: JNIEnv, _class: JClass, text: JString,
+    ) -> i64 {
+        parse_money_minor(&from_jstring(&mut env, &text)).unwrap_or(i64::MIN)
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_io_github_hitduress67_sitecam_Native_parseQtyMilli(
+        mut env: JNIEnv, _class: JClass, text: JString,
+    ) -> i64 {
+        parse_qty_milli(&from_jstring(&mut env, &text)).unwrap_or(i64::MIN)
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_io_github_hitduress67_sitecam_Native_parsePercentBps(
+        mut env: JNIEnv, _class: JClass, text: JString,
+    ) -> i64 {
+        parse_percent_bps(&from_jstring(&mut env, &text)).unwrap_or(i64::MIN)
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_io_github_hitduress67_sitecam_Native_formatMoney(
+        mut env: JNIEnv, _class: JClass, minor: i64, currency: JString,
+    ) -> jstring {
+        let currency = from_jstring(&mut env, &currency);
+        to_jstring(&mut env, &format_money(minor, &currency))
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_io_github_hitduress67_sitecam_Native_formatQty(
+        mut env: JNIEnv, _class: JClass, qty_milli: i64,
+    ) -> jstring {
+        to_jstring(&mut env, &format_qty(qty_milli))
+    }
 }
+
 
 #[cfg(test)]
 mod tests {
@@ -788,7 +1785,7 @@ mod tests {
 
     #[test]
     fn version_string_names_release() {
-        assert_eq!(version_string(), "SiteCam 0.3.0 \"Markup\" (core)");
+        assert_eq!(version_string(), "SiteCam 0.4.0 \"Reports\" (core)");
     }
 
     #[test]
@@ -1112,7 +2109,8 @@ mod tests {
             before_id: "c1".into(), after_id: "c2".into(), created_at: 0 }).unwrap();
         p.sequences.push(Walkthrough { id: "s".into(), name: "Arrival".into(),
             capture_ids: vec!["c1".into(), "c2".into()], created_at: 0 });
-        let html = report_html(&p);
+        let html = report_html_with_options(&p, &ReportOptions {
+            template: "detailed".into(), ..ReportOptions::default() });
         for needle in ["IMG_1_markup.jpg", "Markup copy shown",
                        "<audio controls", "IMG_1_voice.m4a",
                        "boiler &lt;isolated&gt;", "Invoice 42",
@@ -1124,5 +2122,252 @@ mod tests {
         // Round-trip keeps the new fields.
         let back = Project::from_json(&p.to_json().unwrap()).unwrap();
         assert_eq!(p, back);
+    }
+
+    #[test]
+    fn money_parsing_and_formatting() {
+        assert_eq!(parse_money_minor("12"), Some(1200));
+        assert_eq!(parse_money_minor("12.3"), Some(1230));
+        assert_eq!(parse_money_minor("£1,234.56"), Some(123456));
+        assert_eq!(parse_money_minor("-5.00"), Some(-500));
+        assert_eq!(parse_money_minor("12.345"), None);
+        assert_eq!(parse_money_minor("abc"), None);
+        assert_eq!(parse_money_minor(""), None);
+        assert_eq!(parse_money_minor("1.2.3"), None);
+        assert_eq!(parse_qty_milli("2.5"), Some(2500));
+        assert_eq!(parse_qty_milli("0.125"), Some(125));
+        assert_eq!(parse_qty_milli("1.0001"), None);
+        assert_eq!(parse_percent_bps("20"), Some(2000));
+        assert_eq!(parse_percent_bps("7.5%"), Some(750));
+        assert_eq!(format_money(123456, "£"), "£1,234.56");
+        assert_eq!(format_money(-500, "£"), "-£5.00");
+        assert_eq!(format_money(5, "$"), "$0.05");
+        assert_eq!(format_money(100000000, "£"), "£1,000,000.00");
+        assert_eq!(format_qty(2500), "2.5");
+        assert_eq!(format_qty(2000), "2");
+        assert_eq!(format_qty(125), "0.125");
+    }
+
+    fn sample_invoice() -> Invoice {
+        Invoice {
+            id: "inv1".into(), kind: "invoice".into(), number: "INV-001".into(),
+            client: "A. Client".into(), issue_date: "2026-12-20".into(),
+            due_date: "2027-01-03".into(), status: "draft".into(),
+            currency: "£".into(),
+            items: vec![
+                LineItem { description: "Labour".into(),
+                           qty_milli: 2500, unit_price_minor: 6000 },
+                LineItem { description: "Parts".into(),
+                           qty_milli: 1000, unit_price_minor: 4999 },
+            ],
+            tax_rate_bps: 2000, discount_minor: 0,
+            bank_details: "Sort code 00-00-00".into(), notes: String::new(),
+            signoff_id: String::new(), created_at: 0,
+        }
+    }
+
+    #[test]
+    fn invoice_totals_rounding_discount_tax() {
+        // 2.5 x £60 = £150.00; parts £49.99; subtotal £199.99.
+        // VAT 20% of 19999 = 3999.8 -> 4000. Total £239.99.
+        let inv = sample_invoice();
+        let t = inv.totals();
+        assert_eq!(t.subtotal_minor, 19999);
+        assert_eq!(t.tax_minor, 4000);
+        assert_eq!(t.total_minor, 23999);
+        // Line rounding half away from zero: 0.5 x 1p = 0.5p -> 1p;
+        // credit line -0.5 x 1p -> -1p.
+        let half = LineItem { description: "x".into(),
+            qty_milli: 500, unit_price_minor: 1 };
+        assert_eq!(half.total_minor(), 1);
+        let credit = LineItem { qty_milli: -500, ..half.clone() };
+        assert_eq!(credit.total_minor(), -1);
+        // Discount clamps at the subtotal; tax applies after discount.
+        let mut inv2 = sample_invoice();
+        inv2.discount_minor = 999999;
+        let t2 = inv2.totals();
+        assert_eq!(t2.discount_minor, 19999);
+        assert_eq!(t2.tax_minor, 0);
+        assert_eq!(t2.total_minor, 0);
+        let mut inv3 = sample_invoice();
+        inv3.discount_minor = 9999; // taxable 10000, VAT 2000
+        assert_eq!(inv3.totals().total_minor, 12000);
+        // Zero tax rate and validation.
+        let mut inv4 = sample_invoice();
+        inv4.tax_rate_bps = 0;
+        assert_eq!(inv4.totals().total_minor, 19999);
+        assert!(inv4.validation_errors().is_empty());
+        inv4.items.clear();
+        inv4.issue_date = "20/12/2026".into();
+        assert_eq!(inv4.validation_errors().len(), 2);
+        let json = invoice_totals_json(&serde_json::to_string(&inv).unwrap());
+        assert!(json.contains("\"total_minor\":23999"), "{json}");
+    }
+
+    #[test]
+    fn invoice_html_branded_with_signature() {
+        let mut p = sample();
+        let mut inv = sample_invoice();
+        inv.signoff_id = "sig1".into();
+        p.invoices.push(inv);
+        p.signoffs.push(Signoff { id: "sig1".into(), name: "J. Client".into(),
+            signed_at: 1_767_225_600, signature_file: "signature_1.png".into(),
+            context: "INV-001".into() });
+        let branding = Branding { company_name: "Acme <Plumbing>".into(),
+            header_colour: "#123456".into(), logo_data_uri: String::new() };
+        let html = invoice_html(&p, &p.invoices[0], &branding);
+        for needle in ["Invoice INV-001", "Acme &lt;Plumbing&gt;", "#123456",
+                       "£150.00", "£239.99", "Tax/VAT (20%)",
+                       "Sort code 00-00-00", "signature_1.png",
+                       "Signed by J. Client"] {
+            assert!(html.contains(needle), "missing {needle}");
+        }
+        // Bad colour falls back; estimate title differs.
+        let bad = Branding { header_colour: "red".into(), ..Branding::default() };
+        assert_eq!(bad.colour(), "#E08A3C");
+        let mut est = sample_invoice();
+        est.kind = "estimate".into();
+        assert_eq!(est.title(), "Estimate");
+        // JSON entry point + unknown id.
+        let via_json = invoice_html_from_json(
+            &p.to_json().unwrap(), "inv1",
+            &serde_json::to_string(&branding).unwrap()).unwrap();
+        assert!(via_json.contains("INV-001"));
+        assert!(invoice_html_from_json(&p.to_json().unwrap(), "nope", "").is_err());
+    }
+
+    #[test]
+    fn form_templates_validation_and_completion() {
+        let templates = builtin_form_templates();
+        let names: Vec<&str> = templates.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["First fix", "Second fix", "Snagging"]);
+        let mut form = FormInstance::from_template("f1", &templates[0], 0);
+        assert_eq!(form.completion_percent(), 0);
+        assert!(!form.is_complete());
+        // Required-photo item cannot be satisfied by ticking alone.
+        form.items[0].done = true;
+        assert!(!form.items[0].is_satisfied());
+        assert!(form.items[0].tick_blocker().is_some());
+        assert!(form.validation_errors().iter()
+            .any(|e| e.contains("needs a photo")));
+        form.items[0].photo_capture_id = "c1".into();
+        assert!(form.items[0].is_satisfied());
+        // Field validation: number, yes/no, date (incl. leap years).
+        form.items[3].value = "not-a-number".into();
+        assert!(form.items[3].value_error().is_some());
+        form.items[3].value = "230.5".into();
+        assert!(form.items[3].value_error().is_none());
+        form.items[2].value = "maybe".into();
+        assert!(form.items[2].value_error().is_some());
+        form.items[2].value = "Yes".into();
+        assert!(form.items[2].is_satisfied());
+        assert!(valid_ymd("2024-02-29"));
+        assert!(!valid_ymd("2026-02-29"));
+        assert!(!valid_ymd("2026-13-01"));
+        assert!(!valid_ymd("20-12-2026"));
+        // Complete the required set.
+        form.items[1].done = true;
+        form.items[5].value = "2026-12-20".into();
+        assert!(form.is_complete(), "{:?}", form.validation_errors());
+        // 4 of 6 satisfied (optional reading + notes empty/ticked? reading set).
+        assert_eq!(form.completion_percent(), 83);
+        // Save-as-template round trip.
+        let custom = form.to_template("t1", "My first fix");
+        assert_eq!(custom.items.len(), 6);
+        assert!(custom.items[0].required_photo);
+        let json = form_validation_json(&serde_json::to_string(&form).unwrap());
+        assert!(json.contains("\"percent\":83"), "{json}");
+        assert!(builtin_templates_json().contains("Snagging"));
+    }
+
+    #[test]
+    fn custom_template_line_parsing() {
+        let t = parse_template_lines("Boiler swap",
+            "Old boiler removed | check | required | photo\n\
+             Serial number | text | required\n\
+             Pressure (bar) | number\n\
+             \n\
+             Customer happy | yesno | required").unwrap();
+        assert_eq!(t.items.len(), 4);
+        assert!(t.items[0].required && t.items[0].required_photo);
+        assert_eq!(t.items[2].kind, "number");
+        assert!(!t.items[2].required);
+        assert!(parse_template_lines("X", "Thing | bogus").is_err());
+        assert!(parse_template_lines("X", "  \n ").is_err());
+        assert!(parse_template_lines("", "Thing").is_err());
+        assert!(parse_template_json("X", "Thing | bogus").contains("error"));
+    }
+
+    #[test]
+    fn report_options_filter_templates_sections_branding() {
+        let mut p = sample();
+        let mut later = p.captures[0].clone();
+        later.id = "c2".into();
+        later.file_name = "IMG_2.jpg".into();
+        later.stamped_file = String::new();
+        later.taken_at += 86_400 * 10;
+        later.tags = vec!["after".into()];
+        later.note = "Later note".into();
+        later.transcript = "secret transcript".into();
+        p.captures.push(later);
+        p.forms.push(FormInstance::from_template(
+            "f1", &builtin_form_templates()[2], 0));
+        p.signoffs.push(Signoff { id: "s1".into(), name: "J. Client".into(),
+            signed_at: 1_767_225_600, signature_file: "signature_1.png".into(),
+            context: String::new() });
+        let branding = Branding { company_name: "Acme Plumbing".into(),
+            header_colour: "#0055AA".into(),
+            logo_data_uri: "data:image/png;base64,iVBORw0=".into() };
+
+        // Tag filter + transcripts off + client template.
+        let opts = ReportOptions {
+            template: "client".into(), tag: "AFTER".into(),
+            include_transcripts: false, branding: branding.clone(),
+            ..ReportOptions::default() };
+        assert_eq!(opts.included_capture_ids(&p), ["c2"]);
+        let html = report_html_with_options(&p, &opts);
+        for needle in ["Acme Plumbing", "#0055AA", "data:image/png",
+                       "client update", "Later note", "Form: Snagging",
+                       "signature_1.png", "1 of 2 capture(s)"] {
+            assert!(html.contains(needle), "missing {needle}");
+        }
+        assert!(!html.contains("secret transcript"));
+        assert!(!html.contains("Before &amp; after")); // filtered out
+        assert!(!html.contains("SHA-256")); // client hides hashes
+
+        // Date range filter.
+        let opts = ReportOptions {
+            from_at: Some(1_767_225_600), to_at: Some(1_767_225_600),
+            ..ReportOptions::default() };
+        assert_eq!(opts.included_capture_ids(&p), ["c1"]);
+
+        // Sections off.
+        let opts = ReportOptions {
+            include_checklist: false, include_forms: false,
+            include_signoff: false, ..ReportOptions::default() };
+        let html = report_html_with_options(&p, &opts);
+        assert!(!html.contains("Isolate water"));
+        assert!(!html.contains("Form: Snagging"));
+        assert!(!html.contains("signature_1.png"));
+
+        // JSON entry points agree.
+        let ids = report_capture_ids_from_json(&p.to_json().unwrap(),
+            r#"{"tag":"before"}"#).unwrap();
+        assert_eq!(ids, "[\"c1\"]");
+        let html = report_html_options_from_json(&p.to_json().unwrap(),
+            r#"{"template":"detailed"}"#).unwrap();
+        assert!(html.contains("detailed template"));
+        // Old project JSON still loads with empty 0.4 collections.
+        let old = Project::from_json(
+            r#"{"id":"x","name":"Old","created_at":0}"#).unwrap();
+        assert!(old.forms.is_empty() && old.invoices.is_empty()
+            && old.signoffs.is_empty());
+        // Deleting a form's photo capture unticks the required item.
+        let mut p2 = p.clone();
+        p2.forms[0].items[0].done = true;
+        p2.forms[0].items[0].photo_capture_id = "c1".into();
+        p2.remove_capture("c1");
+        assert!(!p2.forms[0].items[0].done);
+        assert!(p2.forms[0].items[0].photo_capture_id.is_empty());
     }
 }

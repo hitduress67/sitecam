@@ -34,13 +34,16 @@ Codenames are assigned when a release is cut.
 - [x] Walkthrough sequences: named, ordered, slideshow player.
 - In-app camera controls moved to 0.6.
 
-## 0.4 — Reports, forms & invoices
-- PDF reports alongside HTML, templates, date/tag/type filters,
-  before/after sections, logo/header customisation.
-- Checklist templates, required photos/fields, forms.
-- Signature sign-off.
-- Estimates/invoices: line items, totals, PDF (no card payments —
-  documented in FEATURES.md).
+## 0.4 — Reports ✓ done (0.4.0, 2026-12-20)
+- [x] PDF reports alongside HTML, Standard/Client update/Detailed
+      templates, date/tag filters, section toggles, company
+      branding (name, logo, header colour).
+- [x] Checklist/form templates (first fix, second fix, snagging,
+      custom), required photos/fields, completion %.
+- [x] Signature sign-off attached to project/invoice.
+- [x] Estimates/invoices: line items, tax/VAT, discount, exact
+      integer-minor-unit totals, branded PDF/HTML, share/upload
+      (no card payments — documented in FEATURES.md).
 
 ## 0.5 — Team, share & sync
 - Crew profiles + roles (local; shared via the same WebDAV/S3

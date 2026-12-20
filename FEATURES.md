@@ -66,15 +66,15 @@ targeted) · **Equivalent** (different mechanism, same job) ·
 | Feature | Status |
 |---|---|
 | HTML report per project | Done 0.1.0 (video embedded 0.2.0) |
-| PDF reports + templates | Planned 0.4 |
-| Report filters, before/after sections | Before/after + walkthrough sections Done 0.3.0 (HTML); filters/templates Planned 0.4 |
-| Checklist results in report | Done 0.1.0 (HTML) |
-| Checklist templates, required photos/fields | Planned 0.4 |
-| Forms | Planned 0.4 |
-| Signature sign-off | Planned 0.4 |
-| Logo/header customisation | Planned 0.4 |
-| Estimates/invoices (line items, totals, PDF) | Planned 0.4 |
-| Card payments (e.g. Stripe) | Not equivalent: no payment processing; invoice PDF can be paid however you already take payment |
+| PDF reports + templates | Done 0.4.0 (PdfDocument A4, paginated, embedded images; Standard/Client update/Detailed in PDF+HTML) |
+| Report filters, before/after sections | Done 0.4.0 (date-range + tag filters, section toggles for checklist/pairs/transcripts/forms/sign-off; core decides included captures for both PDF and HTML) |
+| Checklist results in report | Done 0.1.0 (HTML); PDF + form results 0.4.0 |
+| Checklist templates, required photos/fields | Done 0.4.0 (first fix/second fix/snagging + custom templates; required-photo items cannot tick without an attached capture; required text/number/yes-no/date fields validated in core) |
+| Forms | Done 0.4.0 (instances per project, completion %, validation errors, results in PDF/HTML reports) |
+| Signature sign-off | Done 0.4.0 (drawn signature PNG + name/date, attached to project or invoice/estimate, shown in PDF/HTML) |
+| Logo/header customisation | Done 0.4.0 (company name, logo picked and stored locally, header colour presets/custom hex; applied to reports + invoices) |
+| Estimates/invoices (line items, totals, PDF) | Done 0.4.0 (integer minor units, tax/VAT + discount, status/dates/client, branded PDF+HTML, share/upload; bank-details field for payment instructions) |
+| Card payments (e.g. Stripe) | Not equivalent: no payment processing; invoice PDF/HTML carries bank details and can be paid however you already take payment |
 
 ## Sync & storage
 
@@ -113,9 +113,9 @@ targeted) · **Equivalent** (different mechanism, same job) ·
   enhance, manual text — no OCR engine), barcode/QR via scanner app
   or manual entry, walkthrough sequences. In-app camera controls
   deferred to 0.6.
-- **0.4 Reports, forms & invoices**: PDF/templates/filters,
-  checklist templates + required fields, forms, signatures,
-  estimates/invoices.
+- **0.4 Reports** (shipped): PDF+HTML reports with
+  templates/filters/branding, form templates + required
+  photos/fields, signatures, estimates/invoices.
 - **0.5 Team, share & sync**: crew profiles/roles, comments,
   client-update pages, share links, notifications, activity log,
   two-way sync, export/import.

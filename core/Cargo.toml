@@ -1,8 +1,8 @@
 [package]
 name = "sitecam-core"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
-description = "SiteCam core: projects, captures, checklists, stamps and reports"
+description = "SiteCam core: projects, captures, forms, invoices, stamps and reports"
 license = "MIT"
 
 [lib]

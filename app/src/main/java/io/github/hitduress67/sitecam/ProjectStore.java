@@ -234,6 +234,26 @@ final class ProjectStore {
                         }
                     }
                 }
+                JSONArray forms = project.optJSONArray("forms");
+                if (forms != null) {
+                    for (int j = 0; j < forms.length(); j++) {
+                        JSONObject form = forms.optJSONObject(j);
+                        JSONArray items = form == null ? null
+                                : form.optJSONArray("items");
+                        if (items == null) continue;
+                        for (int k = 0; k < items.length(); k++) {
+                            JSONObject item = items.optJSONObject(k);
+                            if (item != null && captureId.equals(
+                                    item.optString("photo_capture_id"))) {
+                                item.put("photo_capture_id", "");
+                                if (item.optBoolean("required_photo")) {
+                                    item.put("done", false);
+                                    item.put("done_at", JSONObject.NULL);
+                                }
+                            }
+                        }
+                    }
+                }
                 save(context, project);
             } catch (Exception ignored) {
                 // Capture entry is already removed; pruning is best effort.

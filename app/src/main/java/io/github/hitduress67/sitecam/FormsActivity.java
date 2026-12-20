@@ -1,0 +1,719 @@
+package io.github.hitduress67.sitecam;
+
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.Intent;
+import android.graphics.Bitmap;
+import android.location.Location;
+import android.location.LocationManager;
+import android.net.Uri;
+import android.os.Bundle;
+import android.provider.MediaStore;
+import android.text.InputType;
+import android.view.View;
+import android.widget.ArrayAdapter;
+import android.widget.Button;
+import android.widget.CheckBox;
+import android.widget.EditText;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.Spinner;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.File;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.UUID;
+
+/**
+ * Forms & checklists (0.4.0): instances from built-in templates
+ * (first fix, second fix, snagging) or the user's own saved
+ * templates. Required-photo items cannot be ticked until a photo is
+ * attached (taken now or picked from the project's captures);
+ * required text/number/yes-no/date fields are validated by the Rust
+ * core, which also reports completion %.
+ */
+public class FormsActivity extends Activity {
+    public static final String EXTRA_PROJECT_ID = "project_id";
+    private static final int REQ_CAMERA = 1;
+
+    private LinearLayout root;
+    private String projectId;
+    private String openFormId;
+    private String pendingFormId;
+    private String pendingItemId;
+    private String pendingPhotoName;
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        projectId = getIntent().getStringExtra(EXTRA_PROJECT_ID);
+        ScrollView scroll = new ScrollView(this);
+        scroll.setBackgroundColor(Ui.BG);
+        root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setPadding(48, 48, 48, 48);
+        scroll.addView(root);
+        setContentView(scroll);
+        showList();
+    }
+
+    @Override
+    public void onBackPressed() {
+        if (openFormId != null) showList();
+        else super.onBackPressed();
+    }
+
+    private JSONObject loadProject() {
+        return ProjectStore.load(this, projectId);
+    }
+
+    private void saveProject(JSONObject project) {
+        try {
+            ProjectStore.save(this, project);
+        } catch (Exception e) {
+            toast("Could not save: " + e.getMessage());
+        }
+    }
+
+    private JSONObject findForm(JSONObject project, String formId) {
+        JSONArray forms = project == null ? null : project.optJSONArray("forms");
+        if (forms == null) return null;
+        for (int i = 0; i < forms.length(); i++) {
+            JSONObject form = forms.optJSONObject(i);
+            if (form != null && formId.equals(form.optString("id"))) return form;
+        }
+        return null;
+    }
+
+    private JSONObject findItem(JSONObject form, String itemId) {
+        JSONArray items = form == null ? null : form.optJSONArray("items");
+        if (items == null) return null;
+        for (int i = 0; i < items.length(); i++) {
+            JSONObject item = items.optJSONObject(i);
+            if (item != null && itemId.equals(item.optString("id"))) return item;
+        }
+        return null;
+    }
+
+    private JSONObject validation(JSONObject form) {
+        try {
+            return new JSONObject(Native.formValidationJson(form.toString()));
+        } catch (Exception e) {
+            return new JSONObject();
+        }
+    }
+
+    // ---------- list ----------
+
+    private void showList() {
+        openFormId = null;
+        JSONObject project = loadProject();
+        root.removeAllViews();
+        root.addView(Ui.text(this, "Forms & checklists", 26, Ui.TEXT));
+        if (project == null) {
+            root.addView(Ui.text(this, "Project not found.", 15, Ui.MUTED));
+            return;
+        }
+        root.addView(Ui.text(this, project.optString("name"), 15, Ui.MUTED));
+        JSONArray forms = project.optJSONArray("forms");
+        if (forms == null || forms.length() == 0) {
+            root.addView(Ui.text(this,
+                    "No forms yet. Start one from a template — first fix, "
+                            + "second fix, snagging, or your own.",
+                    15, Ui.MUTED));
+        } else {
+            for (int i = 0; i < forms.length(); i++) {
+                JSONObject form = forms.optJSONObject(i);
+                if (form == null) continue;
+                String formId = form.optString("id");
+                JSONObject v = validation(form);
+                root.addView(Ui.button(this,
+                        form.optString("name") + "\n" + v.optInt("percent")
+                                + "% complete"
+                                + (v.optBoolean("complete") ? " · complete ✓" : ""),
+                        view -> showForm(formId)));
+            }
+        }
+        root.addView(Ui.button(this, "+ New form from template",
+                v -> pickTemplate()));
+        root.addView(Ui.button(this, "+ New custom template",
+                v -> customTemplateDialog()));
+        JSONArray checklist = project.optJSONArray("checklist");
+        if (checklist != null && checklist.length() > 0) {
+            root.addView(Ui.button(this, "Save project checklist as template",
+                    v -> saveChecklistAsTemplate()));
+        }
+        root.addView(Ui.button(this, "← Back to project", v -> finish()));
+    }
+
+    private void pickTemplate() {
+        List<JSONObject> templates = FormTemplates.all(this);
+        if (templates.isEmpty()) {
+            toast("No templates available.");
+            return;
+        }
+        String[] labels = new String[templates.size()];
+        for (int i = 0; i < templates.size(); i++) {
+            JSONObject t = templates.get(i);
+            int count = t.optJSONArray("items") == null
+                    ? 0 : t.optJSONArray("items").length();
+            labels[i] = t.optString("name") + " (" + count + " items)";
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("Form template")
+                .setItems(labels, (d, which) -> createForm(templates.get(which)))
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void createForm(JSONObject template) {
+        JSONObject project = loadProject();
+        if (project == null) return;
+        try {
+            JSONObject form = FormTemplates.instantiate(template);
+            JSONArray forms = project.optJSONArray("forms");
+            if (forms == null) {
+                forms = new JSONArray();
+                project.put("forms", forms);
+            }
+            forms.put(form);
+            saveProject(project);
+            toast("Form started: " + form.optString("name"));
+            showForm(form.optString("id"));
+        } catch (Exception e) {
+            toast("Could not create form: " + e.getMessage());
+        }
+    }
+
+    private void customTemplateDialog() {
+        LinearLayout form = new LinearLayout(this);
+        form.setOrientation(LinearLayout.VERTICAL);
+        EditText name = Ui.field(this, form, "Template name (e.g. Boiler swap)", "");
+        EditText lines = new EditText(this);
+        lines.setHint("One item per line:\n"
+                + "Old boiler removed | check | required | photo\n"
+                + "Serial number | text | required\n"
+                + "Pressure (bar) | number\n"
+                + "Customer happy | yesno | required\n"
+                + "Completion | date | required");
+        lines.setMinLines(6);
+        lines.setGravity(android.view.Gravity.TOP);
+        form.addView(lines);
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(form);
+        new AlertDialog.Builder(this)
+                .setTitle("Custom template")
+                .setView(scroll)
+                .setPositiveButton("Save template", (d, w) -> {
+                    try {
+                        JSONObject template = new JSONObject(
+                                Native.parseTemplateJson(
+                                        name.getText().toString(),
+                                        lines.getText().toString()));
+                        if (!template.optString("error").isEmpty()) {
+                            toast(template.optString("error"));
+                            return;
+                        }
+                        if (FormTemplates.saveCustom(this, template)) {
+                            toast("Template saved: "
+                                    + template.optString("name"));
+                            createForm(template);
+                        } else {
+                            toast("Could not save template.");
+                        }
+                    } catch (Exception e) {
+                        toast("Could not save template: " + e.getMessage());
+                    }
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void saveChecklistAsTemplate() {
+        JSONObject project = loadProject();
+        JSONArray checklist = project == null
+                ? null : project.optJSONArray("checklist");
+        if (checklist == null || checklist.length() == 0) return;
+        EditText name = new EditText(this);
+        name.setHint("Template name");
+        name.setText(project.optString("name") + " checklist");
+        new AlertDialog.Builder(this)
+                .setTitle("Save checklist as template")
+                .setView(name)
+                .setPositiveButton("Save", (d, w) -> {
+                    String templateName = name.getText().toString().trim();
+                    if (templateName.isEmpty()) {
+                        toast("Give the template a name.");
+                        return;
+                    }
+                    try {
+                        JSONObject template = new JSONObject();
+                        template.put("id", UUID.randomUUID().toString());
+                        template.put("name", templateName);
+                        JSONArray items = new JSONArray();
+                        for (int i = 0; i < checklist.length(); i++) {
+                            JSONObject item = checklist.optJSONObject(i);
+                            if (item == null) continue;
+                            JSONObject def = new JSONObject();
+                            def.put("id", item.optString("id",
+                                    UUID.randomUUID().toString()));
+                            def.put("label", item.optString("label"));
+                            def.put("kind", "check");
+                            def.put("required", false);
+                            def.put("required_photo", false);
+                            items.put(def);
+                        }
+                        template.put("items", items);
+                        toast(FormTemplates.saveCustom(this, template)
+                                ? "Template saved: " + templateName
+                                : "Could not save template.");
+                    } catch (Exception e) {
+                        toast("Could not save template.");
+                    }
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    // ---------- one form ----------
+
+    private void showForm(String formId) {
+        JSONObject project = loadProject();
+        JSONObject form = findForm(project, formId);
+        if (form == null) {
+            toast("Form not found.");
+            showList();
+            return;
+        }
+        openFormId = formId;
+        root.removeAllViews();
+        root.addView(Ui.text(this, form.optString("name"), 24, Ui.TEXT));
+        JSONObject v = validation(form);
+        root.addView(Ui.text(this, v.optInt("percent") + "% complete"
+                + (v.optBoolean("complete") ? " · complete ✓" : ""),
+                15, Ui.ACCENT));
+        JSONArray errors = v.optJSONArray("errors");
+        if (errors != null && errors.length() > 0) {
+            StringBuilder sb = new StringBuilder("Still needed:");
+            for (int i = 0; i < errors.length(); i++) {
+                sb.append("\n• ").append(errors.optString(i));
+            }
+            root.addView(Ui.text(this, sb.toString(), 13, Ui.MUTED));
+        }
+
+        JSONArray items = form.optJSONArray("items");
+        if (items != null) {
+            for (int i = 0; i < items.length(); i++) {
+                JSONObject item = items.optJSONObject(i);
+                if (item != null) addItemView(project, formId, item);
+            }
+        }
+
+        root.addView(Ui.button(this, "Check completion", view -> {
+            JSONObject fresh = findForm(loadProject(), formId);
+            if (fresh == null) return;
+            JSONObject result = validation(fresh);
+            JSONArray errs = result.optJSONArray("errors");
+            if (result.optBoolean("complete")) {
+                toast("Form complete ✓ (" + result.optInt("percent") + "%)");
+            } else if (errs != null && errs.length() > 0) {
+                StringBuilder sb = new StringBuilder();
+                for (int i = 0; i < errs.length(); i++) {
+                    if (sb.length() > 0) sb.append("\n");
+                    sb.append("• ").append(errs.optString(i));
+                }
+                new AlertDialog.Builder(this)
+                        .setTitle("Not complete yet")
+                        .setMessage(sb.toString())
+                        .setPositiveButton("OK", null)
+                        .show();
+            } else {
+                toast(result.optInt("percent") + "% complete.");
+            }
+            showForm(formId);
+        }));
+        root.addView(Ui.button(this, "Save as template",
+                view -> saveFormAsTemplate(formId)));
+        root.addView(Ui.button(this, "Delete form",
+                view -> confirmDeleteForm(formId)));
+        root.addView(Ui.button(this, "← All forms", view -> showList()));
+    }
+
+    private void addItemView(JSONObject project, String formId, JSONObject item) {
+        String itemId = item.optString("id");
+        String kind = item.optString("kind", "check");
+        boolean required = item.optBoolean("required");
+        boolean requiredPhoto = item.optBoolean("required_photo");
+        String label = item.optString("label")
+                + (required ? " *" : "")
+                + (requiredPhoto ? " 📷" : "");
+
+        if ("check".equals(kind)) {
+            CheckBox box = new CheckBox(this);
+            box.setText(label);
+            box.setTextColor(Ui.TEXT);
+            box.setTextSize(16);
+            box.setChecked(item.optBoolean("done"));
+            box.setOnCheckedChangeListener((btn, checked) -> {
+                if (checked && requiredPhoto
+                        && item.optString("photo_capture_id").trim().isEmpty()) {
+                    btn.setChecked(false);
+                    toast("Attach a photo first — this item requires one.");
+                    attachPhotoDialog(formId, itemId);
+                    return;
+                }
+                mutateItem(formId, itemId, fresh -> {
+                    fresh.put("done", checked);
+                    fresh.put("done_at", checked
+                            ? System.currentTimeMillis() / 1000
+                            : JSONObject.NULL);
+                });
+                showForm(formId);
+            });
+            root.addView(box);
+        } else {
+            root.addView(Ui.text(this, label, 16, Ui.TEXT));
+            if ("yesno".equals(kind)) {
+                Spinner spinner = new Spinner(this);
+                String[] options = {"", "Yes", "No"};
+                spinner.setAdapter(new ArrayAdapter<>(this,
+                        android.R.layout.simple_spinner_dropdown_item, options));
+                String value = item.optString("value");
+                spinner.setSelection("Yes".equalsIgnoreCase(value) ? 1
+                        : "No".equalsIgnoreCase(value) ? 2 : 0);
+                root.addView(spinner);
+                root.addView(Ui.button(this, "Save answer", view -> {
+                    String chosen = options[spinner.getSelectedItemPosition()];
+                    mutateItem(formId, itemId,
+                            fresh -> fresh.put("value", chosen));
+                    showForm(formId);
+                }));
+            } else {
+                EditText input = new EditText(this);
+                input.setText(item.optString("value"));
+                input.setTextColor(Ui.TEXT);
+                input.setHint("number".equals(kind) ? "Number"
+                        : "date".equals(kind) ? "YYYY-MM-DD" : "Text");
+                if ("number".equals(kind)) {
+                    input.setInputType(InputType.TYPE_CLASS_NUMBER
+                            | InputType.TYPE_NUMBER_FLAG_DECIMAL
+                            | InputType.TYPE_NUMBER_FLAG_SIGNED);
+                }
+                root.addView(input);
+                root.addView(Ui.button(this, "Save value", view -> {
+                    String value = input.getText().toString().trim();
+                    mutateItem(formId, itemId,
+                            fresh -> fresh.put("value", value));
+                    JSONObject freshForm = findForm(loadProject(), formId);
+                    JSONObject freshItem = findItem(freshForm, itemId);
+                    if (freshItem != null) {
+                        // Surface core validation for this field at once.
+                        JSONObject result = validation(freshForm);
+                        JSONArray errs = result.optJSONArray("errors");
+                        if (errs != null) {
+                            for (int i = 0; i < errs.length(); i++) {
+                                if (errs.optString(i).contains(
+                                        item.optString("label"))) {
+                                    toast(errs.optString(i));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    showForm(formId);
+                }));
+            }
+        }
+
+        // Photo attachment (required-photo items, or already attached).
+        String photoId = item.optString("photo_capture_id");
+        if (requiredPhoto || !photoId.trim().isEmpty()) {
+            JSONObject photo = ProjectStore.findCapture(project, photoId);
+            if (photo != null) {
+                ImageView thumb = new ImageView(this);
+                thumb.setScaleType(ImageView.ScaleType.CENTER_CROP);
+                thumb.setBackgroundColor(Ui.CARD);
+                thumb.setLayoutParams(new LinearLayout.LayoutParams(
+                        Ui.dp(this, 160), Ui.dp(this, 110)));
+                root.addView(thumb);
+                File file = ProjectStore.displayFile(this, projectId, photo);
+                new Thread(() -> {
+                    Bitmap bitmap = PhotoFiles.decodeDownsampled(file, 360);
+                    if (bitmap != null) {
+                        runOnUiThread(() -> thumb.setImageBitmap(bitmap));
+                    }
+                }).start();
+                root.addView(Ui.text(this,
+                        "Photo attached: " + photo.optString("file_name"),
+                        12, Ui.MUTED));
+            } else if (requiredPhoto) {
+                root.addView(Ui.text(this, "Photo required — none attached yet.",
+                        13, Ui.ACCENT));
+            }
+            root.addView(Ui.button(this,
+                    photo == null ? "📷 Attach photo" : "Change photo",
+                    view -> attachPhotoDialog(formId, itemId)));
+        }
+        View divider = new View(this);
+        divider.setBackgroundColor(Ui.CARD);
+        divider.setLayoutParams(new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 2));
+        root.addView(divider);
+    }
+
+    private interface ItemMutation {
+        void apply(JSONObject item) throws Exception;
+    }
+
+    private void mutateItem(String formId, String itemId, ItemMutation mutation) {
+        JSONObject project = loadProject();
+        JSONObject item = findItem(findForm(project, formId), itemId);
+        if (project == null || item == null) return;
+        try {
+            mutation.apply(item);
+            saveProject(project);
+        } catch (Exception e) {
+            toast("Could not update item.");
+        }
+    }
+
+    private void attachPhotoDialog(String formId, String itemId) {
+        new AlertDialog.Builder(this)
+                .setTitle("Attach photo")
+                .setItems(new String[]{"Take photo now",
+                        "Pick an existing capture"}, (d, which) -> {
+                    if (which == 0) takeFormPhoto(formId, itemId);
+                    else pickExistingCapture(formId, itemId);
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void pickExistingCapture(String formId, String itemId) {
+        JSONObject project = loadProject();
+        JSONArray captures = project == null
+                ? null : project.optJSONArray("captures");
+        if (captures == null || captures.length() == 0) {
+            toast("No captures in this project yet — take one instead.");
+            return;
+        }
+        List<JSONObject> list = new ArrayList<>();
+        for (int i = captures.length() - 1; i >= 0; i--) {
+            JSONObject c = captures.optJSONObject(i);
+            if (c != null && !"video".equals(c.optString("kind"))) list.add(c);
+        }
+        if (list.isEmpty()) {
+            toast("No photo captures to pick.");
+            return;
+        }
+        String[] labels = new String[list.size()];
+        for (int i = 0; i < list.size(); i++) {
+            JSONObject c = list.get(i);
+            labels[i] = c.optString("file_name")
+                    + (c.optString("note").isEmpty() ? ""
+                            : " · " + c.optString("note"));
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("Pick a capture")
+                .setItems(labels, (d, which) -> {
+                    String captureId = list.get(which).optString("id");
+                    mutateItem(formId, itemId, fresh -> {
+                        fresh.put("photo_capture_id", captureId);
+                        if ("check".equals(fresh.optString("kind"))) {
+                            fresh.put("done", true);
+                            fresh.put("done_at",
+                                    System.currentTimeMillis() / 1000);
+                        }
+                    });
+                    toast("Photo attached.");
+                    showForm(formId);
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void takeFormPhoto(String formId, String itemId) {
+        pendingFormId = formId;
+        pendingItemId = itemId;
+        pendingPhotoName = "FORM_" + System.currentTimeMillis() + ".jpg";
+        Uri uri = ProofProvider.uriFor(projectId, pendingPhotoName);
+        Intent intent = new Intent(MediaStore.ACTION_IMAGE_CAPTURE);
+        intent.putExtra(MediaStore.EXTRA_OUTPUT, uri);
+        intent.addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                | Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        if (intent.resolveActivity(getPackageManager()) == null) {
+            toast("No camera app found on this device.");
+            pendingFormId = null;
+            return;
+        }
+        startActivityForResult(intent, REQ_CAMERA);
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode != REQ_CAMERA || pendingFormId == null) return;
+        String formId = pendingFormId;
+        String itemId = pendingItemId;
+        String photoName = pendingPhotoName;
+        pendingFormId = null;
+        pendingItemId = null;
+        pendingPhotoName = null;
+        File photo = new File(ProjectStore.projectDir(this, projectId), photoName);
+        if (resultCode != RESULT_OK || !photo.exists() || photo.length() == 0) {
+            if (photo.exists()) photo.delete();
+            toast("Photo cancelled.");
+            return;
+        }
+        // The form photo becomes a real project capture (stamped,
+        // hashed, sidecar, upload queue) and is attached to the item.
+        new Thread(() -> {
+            try {
+                JSONObject project = loadProject();
+                JSONObject item = findItem(findForm(project, formId), itemId);
+                if (project == null || item == null) return;
+                long takenAt = System.currentTimeMillis() / 1000;
+                Location loc = lastKnownLocation();
+                String stamp = Native.stamp(takenAt,
+                        loc == null ? 0 : loc.getLatitude(),
+                        loc == null ? 0 : loc.getLongitude(), loc != null);
+                String stampedName = PhotoFiles.stampedName(photoName);
+                boolean stampedOk = PhotoFiles.burnStamp(photo,
+                        new File(ProjectStore.projectDir(this, projectId),
+                                stampedName), stamp);
+                JSONObject capture = new JSONObject();
+                String captureId = UUID.randomUUID().toString();
+                capture.put("id", captureId);
+                capture.put("file_name", photoName);
+                capture.put("stamped_file", stampedOk ? stampedName : "");
+                capture.put("taken_at", takenAt);
+                capture.put("latitude",
+                        loc == null ? JSONObject.NULL : loc.getLatitude());
+                capture.put("longitude",
+                        loc == null ? JSONObject.NULL : loc.getLongitude());
+                capture.put("note", "Form photo: " + item.optString("label"));
+                capture.put("tags", new JSONArray().put("form"));
+                capture.put("kind", "photo");
+                capture.put("markup_file", "");
+                capture.put("scan_file", "");
+                capture.put("voice_file", "");
+                capture.put("transcript", "");
+                capture.put("document_text", "");
+                capture.put("codes", new JSONArray());
+                capture.put("measurements", new JSONArray());
+                capture.put("sha256",
+                        Native.sha256Hex(ProjectStore.readBytes(photo)));
+                JSONArray captures = project.optJSONArray("captures");
+                if (captures == null) {
+                    captures = new JSONArray();
+                    project.put("captures", captures);
+                }
+                captures.put(capture);
+                item.put("photo_capture_id", captureId);
+                if ("check".equals(item.optString("kind"))) {
+                    item.put("done", true);
+                    item.put("done_at", takenAt);
+                }
+                ProjectStore.save(this, project);
+                ProjectStore.writeSidecar(this, projectId, capture);
+                if (ServerSettings.load(this).autoUpload) {
+                    UploadQueue.enqueueCapture(this, projectId, capture);
+                    UploadQueue.process(this, false);
+                }
+                runOnUiThread(() -> {
+                    toast("Photo attached · " + stamp);
+                    showForm(formId);
+                });
+            } catch (Exception e) {
+                runOnUiThread(() ->
+                        toast("Could not attach photo: " + e.getMessage()));
+            }
+        }).start();
+    }
+
+    private Location lastKnownLocation() {
+        try {
+            LocationManager lm = (LocationManager)
+                    getSystemService(LOCATION_SERVICE);
+            if (lm == null) return null;
+            Location best = null;
+            for (String provider : new String[]{
+                    LocationManager.GPS_PROVIDER,
+                    LocationManager.NETWORK_PROVIDER}) {
+                Location loc = lm.getLastKnownLocation(provider);
+                if (loc != null && (best == null
+                        || loc.getTime() > best.getTime())) {
+                    best = loc;
+                }
+            }
+            return best;
+        } catch (Exception e) {
+            return null; // permission denied etc. — photo still attaches
+        }
+    }
+
+    private void saveFormAsTemplate(String formId) {
+        JSONObject form = findForm(loadProject(), formId);
+        if (form == null) return;
+        EditText name = new EditText(this);
+        name.setHint("Template name");
+        name.setText(form.optString("name"));
+        new AlertDialog.Builder(this)
+                .setTitle("Save as template")
+                .setView(name)
+                .setPositiveButton("Save", (d, w) -> {
+                    String templateName = name.getText().toString().trim();
+                    if (templateName.isEmpty()) {
+                        toast("Give the template a name.");
+                        return;
+                    }
+                    try {
+                        JSONObject template = FormTemplates.asTemplate(
+                                form, templateName);
+                        toast(FormTemplates.saveCustom(this, template)
+                                ? "Template saved: " + templateName
+                                : "Could not save template.");
+                    } catch (Exception e) {
+                        toast("Could not save template.");
+                    }
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void confirmDeleteForm(String formId) {
+        new AlertDialog.Builder(this)
+                .setTitle("Delete this form?")
+                .setMessage("Captures and photos are kept; only the form "
+                        + "instance is removed.")
+                .setPositiveButton("Delete", (d, w) -> {
+                    JSONObject project = loadProject();
+                    JSONArray forms = project == null
+                            ? null : project.optJSONArray("forms");
+                    if (forms != null) {
+                        for (int i = forms.length() - 1; i >= 0; i--) {
+                            JSONObject form = forms.optJSONObject(i);
+                            if (form != null && formId.equals(
+                                    form.optString("id"))) {
+                                forms.remove(i);
+                            }
+                        }
+                        saveProject(project);
+                    }
+                    toast("Form deleted.");
+                    showList();
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void toast(String s) {
+        Toast.makeText(this, s, Toast.LENGTH_LONG).show();
+    }
+}

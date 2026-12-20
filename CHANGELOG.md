@@ -6,6 +6,73 @@ and versions follow semantic versioning with a codename per minor
 release. Android `versionCode = major*10000 + minor*100 + patch`
 going forward (the initial 0.1.0 build used versionCode 1).
 
+## [0.4.0 "Reports"] - 2026-12-20
+
+Paperwork catches up with capture: branded PDF/HTML reports with
+templates and filters, real forms with required photos and fields,
+estimates/invoices with exact totals, and signature sign-off — all
+on-device, shared or uploaded to your own server like everything
+else.
+
+### Added
+- **PDF reports** (Android `PdfDocument`, A4, paginated): branded
+  header with company name/logo/colour, project summary, checklist,
+  form results with attached photos, before/after pairs side by
+  side, captures with embedded downsampled images (video frame for
+  video), stamps, notes, tags, transcripts, codes, measurements,
+  hashes (Detailed), and sign-off signatures. Share through the
+  share sheet or queue for upload to your server, alongside HTML.
+- **Report options**: template (Standard / Client update /
+  Detailed), date-range and tag filters, and include/exclude
+  toggles for checklist, before/after pairs, voice
+  notes/transcripts, forms and sign-off. Filtering and template
+  logic live in the Rust core, so HTML and PDF include exactly the
+  same captures. Client update hides hashes/codes/measurements;
+  Detailed adds hashes, document text and walkthrough sections.
+  (Standard no longer prints hashes/document text — use Detailed.)
+- **Company branding**: company name, header colour (presets or
+  custom `#RRGGBB`) and a logo image picked from your files and
+  stored locally (downsampled PNG). Applied to HTML reports
+  (logo embedded), PDF reports and invoices.
+- **Forms & checklist templates**: built-in First fix, Second fix
+  and Snagging templates; custom templates typed line-by-line
+  (`Label | check|text|number|yesno|date | required | photo`),
+  saved from a filled form, or saved from the project checklist.
+  Form instances per project show completion % and what is still
+  needed. Required-photo items cannot be ticked until a photo is
+  attached — take one now (it becomes a stamped, hashed project
+  capture) or pick an existing capture. Required fields are
+  validated in the core (number, yes/no, real calendar dates).
+  Results appear in reports.
+- **Estimates & invoices**: line items (description, quantity,
+  unit price), tax/VAT rate, discount, subtotal/tax/total computed
+  in the Rust core in integer minor units with half-away-from-zero
+  rounding (no floats near money). Number, client, issue/due
+  dates, status (draft/sent/paid/accepted), currency symbol, notes
+  and bank details for payment instructions. Branded PDF and HTML
+  generation, share or upload to your server. No card payments —
+  pay however you already take payment (see FEATURES.md).
+- **Signature sign-off**: draw on a signing pad, add the signer's
+  name; the PNG is saved in the project folder with name/date and
+  attached to the project or to an invoice/estimate, shown in
+  PDF/HTML reports and invoice documents, and queued for upload
+  when auto-upload is on.
+- Rust core: branding/report-options filtering and templates, form
+  templates/validation/completion, money parsing/formatting,
+  invoice model/totals/validation, invoice HTML, sign-offs — all
+  with serde defaults so pre-0.4.0 project files keep working.
+  30 tests total.
+- Upload queue: generated documents (report/invoice PDF+HTML,
+  signatures) can be queued for your server; regenerating a
+  document re-queues it. Deleting a capture that a form item
+  required unticks that item.
+
+### Notes
+- HTML reports still reference capture files by name (share/upload
+  them with the project folder for images); PDF embeds images.
+- Not device-tested: verified by core tests, a clean APK build and
+  CI. PDF layout and the signing pad need a real-device pass.
+
 ## [0.3.0 "Markup"] - 2026-12-20
 
 Annotate, measure, dictate, scan and compare — on top of the same

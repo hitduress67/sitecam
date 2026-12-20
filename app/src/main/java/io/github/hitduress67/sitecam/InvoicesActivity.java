@@ -1,0 +1,629 @@
+package io.github.hitduress67.sitecam;
+
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.Intent;
+import android.net.Uri;
+import android.os.Bundle;
+import android.text.InputType;
+import android.view.View;
+import android.widget.ArrayAdapter;
+import android.widget.Button;
+import android.widget.EditText;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.Spinner;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.File;
+import java.time.LocalDate;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.UUID;
+
+/**
+ * Estimates & invoices (0.4.0): line items, tax/VAT, discount and
+ * totals computed by the Rust core in integer minor units; branded
+ * PDF/HTML documents to share or upload to the user's own server.
+ * No card payments — bank details are printed for payment however
+ * the user already takes it.
+ */
+public class InvoicesActivity extends Activity {
+    public static final String EXTRA_PROJECT_ID = "project_id";
+
+    private LinearLayout root;
+    private String projectId;
+    private String openInvoiceId;   // null = list; "" = new unsaved
+
+    // Editor fields (rebuilt each time the editor opens).
+    private Spinner kindSpinner;
+    private Spinner statusSpinner;
+    private EditText numberField;
+    private EditText clientField;
+    private EditText issueField;
+    private EditText dueField;
+    private EditText currencyField;
+    private EditText taxField;
+    private EditText discountField;
+    private EditText bankField;
+    private EditText notesField;
+    private LinearLayout linesBox;
+    private TextView totalsView;
+    private final List<EditText[]> lineFields = new ArrayList<>();
+    private String editorKind = "invoice";
+    private String editorSignoffId = "";
+    private long editorCreatedAt;
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        projectId = getIntent().getStringExtra(EXTRA_PROJECT_ID);
+        ScrollView scroll = new ScrollView(this);
+        scroll.setBackgroundColor(Ui.BG);
+        root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setPadding(48, 48, 48, 48);
+        scroll.addView(root);
+        setContentView(scroll);
+        showList();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        // Returning from sign-off: refresh so the signature shows.
+        if (openInvoiceId != null && !openInvoiceId.isEmpty()) {
+            showEditor(openInvoiceId);
+        }
+    }
+
+    @Override
+    public void onBackPressed() {
+        if (openInvoiceId != null) showList();
+        else super.onBackPressed();
+    }
+
+    private JSONObject loadProject() {
+        return ProjectStore.load(this, projectId);
+    }
+
+    private JSONObject findInvoice(JSONObject project, String invoiceId) {
+        JSONArray invoices = project == null
+                ? null : project.optJSONArray("invoices");
+        if (invoices == null) return null;
+        for (int i = 0; i < invoices.length(); i++) {
+            JSONObject invoice = invoices.optJSONObject(i);
+            if (invoice != null && invoiceId.equals(invoice.optString("id"))) {
+                return invoice;
+            }
+        }
+        return null;
+    }
+
+    private JSONObject totals(JSONObject invoice) {
+        try {
+            return new JSONObject(Native.invoiceTotalsJson(invoice.toString()));
+        } catch (Exception e) {
+            return new JSONObject();
+        }
+    }
+
+    // ---------- list ----------
+
+    private void showList() {
+        openInvoiceId = null;
+        JSONObject project = loadProject();
+        root.removeAllViews();
+        root.addView(Ui.text(this, "Estimates & invoices", 26, Ui.TEXT));
+        if (project == null) {
+            root.addView(Ui.text(this, "Project not found.", 15, Ui.MUTED));
+            return;
+        }
+        root.addView(Ui.text(this, project.optString("name"), 15, Ui.MUTED));
+        JSONArray invoices = project.optJSONArray("invoices");
+        if (invoices == null || invoices.length() == 0) {
+            root.addView(Ui.text(this,
+                    "No estimates or invoices yet. Totals, tax/VAT and "
+                            + "discounts are worked out exactly (integer "
+                            + "pence/cents) by the core.",
+                    15, Ui.MUTED));
+        } else {
+            for (int i = invoices.length() - 1; i >= 0; i--) {
+                JSONObject invoice = invoices.optJSONObject(i);
+                if (invoice == null) continue;
+                String invoiceId = invoice.optString("id");
+                String currency = invoice.optString("currency", "£");
+                root.addView(Ui.button(this,
+                        ("estimate".equals(invoice.optString("kind"))
+                                ? "Estimate " : "Invoice ")
+                                + invoice.optString("number") + " · "
+                                + invoice.optString("status", "draft") + "\n"
+                                + Native.formatMoney(
+                                        totals(invoice).optLong("total_minor"),
+                                        currency)
+                                + (invoice.optString("client").isEmpty() ? ""
+                                        : " · " + invoice.optString("client")),
+                        v -> showEditor(invoiceId)));
+            }
+        }
+        root.addView(Ui.button(this, "+ New invoice", v -> newDocument("invoice")));
+        root.addView(Ui.button(this, "+ New estimate", v -> newDocument("estimate")));
+        root.addView(Ui.button(this, "← Back to project", v -> finish()));
+    }
+
+    private void newDocument(String kind) {
+        JSONObject project = loadProject();
+        if (project == null) return;
+        JSONArray invoices = project.optJSONArray("invoices");
+        int count = 0;
+        if (invoices != null) {
+            for (int i = 0; i < invoices.length(); i++) {
+                JSONObject inv = invoices.optJSONObject(i);
+                if (inv != null && kind.equals(inv.optString("kind"))) count++;
+            }
+        }
+        try {
+            JSONObject invoice = new JSONObject();
+            invoice.put("id", "");
+            invoice.put("kind", kind);
+            invoice.put("number", ("estimate".equals(kind) ? "EST-" : "INV-")
+                    + String.format(java.util.Locale.ROOT, "%03d", count + 1));
+            invoice.put("client", project.optString("client"));
+            invoice.put("issue_date", LocalDate.now().toString());
+            invoice.put("due_date", LocalDate.now().plusDays(14).toString());
+            invoice.put("status", "draft");
+            invoice.put("currency", "£");
+            invoice.put("items", new JSONArray());
+            invoice.put("tax_rate_bps", 2000);
+            invoice.put("discount_minor", 0);
+            invoice.put("bank_details", "");
+            invoice.put("notes", "");
+            invoice.put("signoff_id", "");
+            invoice.put("created_at", System.currentTimeMillis() / 1000);
+            openInvoiceId = "";
+            buildEditor(invoice);
+        } catch (Exception e) {
+            toast("Could not start document.");
+        }
+    }
+
+    // ---------- editor ----------
+
+    private void showEditor(String invoiceId) {
+        JSONObject invoice = findInvoice(loadProject(), invoiceId);
+        if (invoice == null) {
+            toast("Document not found.");
+            showList();
+            return;
+        }
+        openInvoiceId = invoiceId;
+        buildEditor(invoice);
+    }
+
+    private void buildEditor(JSONObject invoice) {
+        editorKind = invoice.optString("kind", "invoice");
+        editorSignoffId = invoice.optString("signoff_id");
+        editorCreatedAt = invoice.optLong("created_at",
+                System.currentTimeMillis() / 1000);
+        root.removeAllViews();
+        root.addView(Ui.text(this,
+                ("estimate".equals(editorKind) ? "Estimate " : "Invoice ")
+                        + invoice.optString("number"), 24, Ui.TEXT));
+
+        kindSpinner = spinner(new String[]{"Invoice", "Estimate"},
+                "estimate".equals(editorKind) ? 1 : 0);
+        root.addView(Ui.text(this, "Document type", 13, Ui.MUTED));
+        root.addView(kindSpinner);
+        numberField = Ui.field(this, root, "Number (e.g. INV-001)",
+                invoice.optString("number"));
+        clientField = Ui.field(this, root, "Client",
+                invoice.optString("client"));
+        issueField = Ui.field(this, root, "Issue date (YYYY-MM-DD)",
+                invoice.optString("issue_date"));
+        dueField = Ui.field(this, root, "Due date (YYYY-MM-DD, optional)",
+                invoice.optString("due_date"));
+        String[] statuses = {"draft", "sent", "paid", "accepted"};
+        int statusIndex = 0;
+        for (int i = 0; i < statuses.length; i++) {
+            if (statuses[i].equals(invoice.optString("status"))) statusIndex = i;
+        }
+        statusSpinner = spinner(statuses, statusIndex);
+        root.addView(Ui.text(this, "Status", 13, Ui.MUTED));
+        root.addView(statusSpinner);
+        currencyField = Ui.field(this, root, "Currency symbol (e.g. £, $, €)",
+                invoice.optString("currency", "£"));
+        taxField = Ui.field(this, root, "Tax/VAT rate % (e.g. 20)",
+                Native.formatQty(invoice.optLong("tax_rate_bps") * 10));
+        taxField.setInputType(InputType.TYPE_CLASS_NUMBER
+                | InputType.TYPE_NUMBER_FLAG_DECIMAL);
+        discountField = Ui.field(this, root, "Discount (e.g. 25.00)",
+                Native.formatMoney(invoice.optLong("discount_minor"), ""));
+        discountField.setInputType(InputType.TYPE_CLASS_NUMBER
+                | InputType.TYPE_NUMBER_FLAG_DECIMAL);
+
+        root.addView(Ui.text(this, "Line items", 19, Ui.TEXT));
+        linesBox = new LinearLayout(this);
+        linesBox.setOrientation(LinearLayout.VERTICAL);
+        root.addView(linesBox);
+        lineFields.clear();
+        JSONArray items = invoice.optJSONArray("items");
+        if (items != null) {
+            for (int i = 0; i < items.length(); i++) {
+                JSONObject item = items.optJSONObject(i);
+                if (item != null) {
+                    addLineRow(item.optString("description"),
+                            Native.formatQty(item.optLong("qty_milli")),
+                            Native.formatMoney(
+                                    item.optLong("unit_price_minor"), ""));
+                }
+            }
+        }
+        if (lineFields.isEmpty()) addLineRow("", "1", "");
+        root.addView(Ui.button(this, "+ Add line item",
+                v -> addLineRow("", "1", "")));
+
+        totalsView = Ui.text(this, "", 15, Ui.ACCENT);
+        root.addView(totalsView);
+        root.addView(Ui.button(this, "Recalculate totals",
+                v -> refreshTotals()));
+
+        bankField = multiField("Bank details for payment "
+                + "(sort code / account / IBAN…)",
+                invoice.optString("bank_details"));
+        notesField = multiField("Notes", invoice.optString("notes"));
+
+        root.addView(Ui.button(this, "Save", v -> saveEditor(true)));
+
+        if (openInvoiceId != null && !openInvoiceId.isEmpty()) {
+            String invoiceId = openInvoiceId;
+            root.addView(Ui.text(this, "Share / upload", 19, Ui.TEXT));
+            root.addView(Ui.button(this, "Share PDF",
+                    v -> exportDocument(invoiceId, true, false)));
+            root.addView(Ui.button(this, "Share HTML",
+                    v -> exportDocument(invoiceId, false, false)));
+            root.addView(Ui.button(this, "⬆ Upload PDF to my server",
+                    v -> exportDocument(invoiceId, true, true)));
+            root.addView(Ui.button(this, "⬆ Upload HTML to my server",
+                    v -> exportDocument(invoiceId, false, true)));
+            JSONObject project = loadProject();
+            String signer = signerName(project, editorSignoffId);
+            root.addView(Ui.button(this,
+                    signer.isEmpty() ? "✍ Add sign-off"
+                            : "✍ Signed by " + signer + " — sign again",
+                    v -> {
+                        saveEditor(false);
+                        Intent intent = new Intent(this, SignatureActivity.class);
+                        intent.putExtra(SignatureActivity.EXTRA_PROJECT_ID,
+                                projectId);
+                        intent.putExtra(SignatureActivity.EXTRA_INVOICE_ID,
+                                invoiceId);
+                        intent.putExtra(SignatureActivity.EXTRA_CONTEXT,
+                                ("estimate".equals(editorKind)
+                                        ? "Estimate " : "Invoice ")
+                                        + numberField.getText().toString().trim());
+                        startActivity(intent);
+                    }));
+            root.addView(Ui.button(this, "Delete document",
+                    v -> confirmDelete(invoiceId)));
+        }
+        root.addView(Ui.button(this, "← All documents", v -> showList()));
+        refreshTotals();
+    }
+
+    private Spinner spinner(String[] options, int selected) {
+        Spinner spinner = new Spinner(this);
+        spinner.setAdapter(new ArrayAdapter<>(this,
+                android.R.layout.simple_spinner_dropdown_item, options));
+        spinner.setSelection(selected);
+        return spinner;
+    }
+
+    private EditText multiField(String hint, String value) {
+        EditText input = new EditText(this);
+        input.setHint(hint);
+        input.setText(value == null ? "" : value);
+        input.setTextColor(Ui.TEXT);
+        input.setHintTextColor(Ui.MUTED);
+        input.setMinLines(2);
+        input.setGravity(android.view.Gravity.TOP);
+        root.addView(input);
+        return input;
+    }
+
+    private void addLineRow(String description, String qty, String unitPrice) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.VERTICAL);
+        row.setPadding(0, Ui.dp(this, 6), 0, Ui.dp(this, 6));
+        EditText desc = new EditText(this);
+        desc.setHint("Description (e.g. Labour, 2.5 hours)");
+        desc.setText(description);
+        desc.setTextColor(Ui.TEXT);
+        desc.setHintTextColor(Ui.MUTED);
+        row.addView(desc);
+        LinearLayout numbers = new LinearLayout(this);
+        numbers.setOrientation(LinearLayout.HORIZONTAL);
+        EditText qtyField = new EditText(this);
+        qtyField.setHint("Qty");
+        qtyField.setText(qty);
+        qtyField.setTextColor(Ui.TEXT);
+        qtyField.setHintTextColor(Ui.MUTED);
+        qtyField.setInputType(InputType.TYPE_CLASS_NUMBER
+                | InputType.TYPE_NUMBER_FLAG_DECIMAL
+                | InputType.TYPE_NUMBER_FLAG_SIGNED);
+        qtyField.setLayoutParams(new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        EditText priceField = new EditText(this);
+        priceField.setHint("Unit price");
+        priceField.setText(unitPrice);
+        priceField.setTextColor(Ui.TEXT);
+        priceField.setHintTextColor(Ui.MUTED);
+        priceField.setInputType(InputType.TYPE_CLASS_NUMBER
+                | InputType.TYPE_NUMBER_FLAG_DECIMAL
+                | InputType.TYPE_NUMBER_FLAG_SIGNED);
+        priceField.setLayoutParams(new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        numbers.addView(qtyField);
+        numbers.addView(priceField);
+        row.addView(numbers);
+        EditText[] fields = {desc, qtyField, priceField};
+        Button remove = Ui.button(this, "Remove line", v -> {
+            linesBox.removeView(row);
+            lineFields.remove(fields);
+            refreshTotals();
+        });
+        row.addView(remove);
+        linesBox.addView(row);
+        lineFields.add(fields);
+    }
+
+    /** Build the invoice JSON from the editor; null + toast on bad input. */
+    private JSONObject collectInvoice(boolean reportErrors) {
+        try {
+            JSONObject invoice = new JSONObject();
+            invoice.put("id", openInvoiceId == null || openInvoiceId.isEmpty()
+                    ? UUID.randomUUID().toString() : openInvoiceId);
+            invoice.put("kind",
+                    kindSpinner.getSelectedItemPosition() == 1
+                            ? "estimate" : "invoice");
+            invoice.put("number", numberField.getText().toString().trim());
+            invoice.put("client", clientField.getText().toString().trim());
+            invoice.put("issue_date", issueField.getText().toString().trim());
+            invoice.put("due_date", dueField.getText().toString().trim());
+            invoice.put("status",
+                    statusSpinner.getSelectedItem().toString());
+            String currency = currencyField.getText().toString().trim();
+            invoice.put("currency", currency.isEmpty() ? "£" : currency);
+            long taxBps = Native.parsePercentBps(
+                    taxField.getText().toString().trim().isEmpty()
+                            ? "0" : taxField.getText().toString());
+            if (taxBps == Long.MIN_VALUE) {
+                if (reportErrors) toast("Tax/VAT rate is not a valid percent.");
+                return null;
+            }
+            invoice.put("tax_rate_bps", taxBps);
+            long discount = Native.parseMoneyMinor(
+                    discountField.getText().toString().trim().isEmpty()
+                            ? "0" : discountField.getText().toString());
+            if (discount == Long.MIN_VALUE) {
+                if (reportErrors) toast("Discount is not a valid amount.");
+                return null;
+            }
+            invoice.put("discount_minor", discount);
+            JSONArray items = new JSONArray();
+            for (int i = 0; i < lineFields.size(); i++) {
+                EditText[] fields = lineFields.get(i);
+                String desc = fields[0].getText().toString().trim();
+                String qtyText = fields[1].getText().toString().trim();
+                String priceText = fields[2].getText().toString().trim();
+                if (desc.isEmpty() && qtyText.isEmpty() && priceText.isEmpty()) {
+                    continue; // blank row
+                }
+                long qty = Native.parseQtyMilli(qtyText.isEmpty() ? "1" : qtyText);
+                long price = Native.parseMoneyMinor(
+                        priceText.isEmpty() ? "0" : priceText);
+                if (qty == Long.MIN_VALUE || price == Long.MIN_VALUE) {
+                    if (reportErrors) {
+                        toast("Line " + (i + 1)
+                                + ": quantity or unit price is not a number.");
+                    }
+                    return null;
+                }
+                JSONObject item = new JSONObject();
+                item.put("description", desc);
+                item.put("qty_milli", qty);
+                item.put("unit_price_minor", price);
+                items.put(item);
+            }
+            invoice.put("items", items);
+            invoice.put("bank_details", bankField.getText().toString().trim());
+            invoice.put("notes", notesField.getText().toString().trim());
+            invoice.put("signoff_id", editorSignoffId);
+            invoice.put("created_at", editorCreatedAt);
+            return invoice;
+        } catch (Exception e) {
+            if (reportErrors) toast("Could not read the form.");
+            return null;
+        }
+    }
+
+    private void refreshTotals() {
+        JSONObject invoice = collectInvoice(false);
+        if (invoice == null) {
+            totalsView.setText("Totals: check the numbers entered.");
+            return;
+        }
+        JSONObject t = totals(invoice);
+        String currency = invoice.optString("currency", "£");
+        StringBuilder sb = new StringBuilder()
+                .append("Subtotal ")
+                .append(Native.formatMoney(t.optLong("subtotal_minor"), currency));
+        if (t.optLong("discount_minor") != 0) {
+            sb.append(" · Discount -")
+                    .append(Native.formatMoney(
+                            t.optLong("discount_minor"), currency));
+        }
+        if (invoice.optLong("tax_rate_bps") != 0) {
+            sb.append(" · Tax/VAT ")
+                    .append(Native.formatMoney(t.optLong("tax_minor"), currency));
+        }
+        sb.append("\nTotal ")
+                .append(Native.formatMoney(t.optLong("total_minor"), currency));
+        totalsView.setText(sb.toString());
+    }
+
+    private void saveEditor(boolean announce) {
+        JSONObject invoice = collectInvoice(true);
+        if (invoice == null) return;
+        JSONObject t = totals(invoice);
+        JSONArray errors = t.optJSONArray("errors");
+        if (errors != null && errors.length() > 0) {
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < errors.length(); i++) {
+                if (sb.length() > 0) sb.append("\n");
+                sb.append("• ").append(errors.optString(i));
+            }
+            new AlertDialog.Builder(this)
+                    .setTitle("Fix these first")
+                    .setMessage(sb.toString())
+                    .setPositiveButton("OK", null)
+                    .show();
+            return;
+        }
+        JSONObject project = loadProject();
+        if (project == null) return;
+        try {
+            JSONArray invoices = project.optJSONArray("invoices");
+            if (invoices == null) {
+                invoices = new JSONArray();
+                project.put("invoices", invoices);
+            }
+            boolean replaced = false;
+            for (int i = 0; i < invoices.length(); i++) {
+                JSONObject existing = invoices.optJSONObject(i);
+                if (existing != null && invoice.optString("id")
+                        .equals(existing.optString("id"))) {
+                    invoices.put(i, invoice);
+                    replaced = true;
+                }
+            }
+            if (!replaced) invoices.put(invoice);
+            ProjectStore.save(this, project);
+            openInvoiceId = invoice.optString("id");
+            if (announce) {
+                toast("Saved · Total " + Native.formatMoney(
+                        t.optLong("total_minor"),
+                        invoice.optString("currency", "£")));
+            }
+            showEditor(openInvoiceId);
+        } catch (Exception e) {
+            toast("Could not save: " + e.getMessage());
+        }
+    }
+
+    private String signerName(JSONObject project, String signoffId) {
+        JSONArray signoffs = project == null
+                ? null : project.optJSONArray("signoffs");
+        if (signoffs == null || signoffId == null || signoffId.isEmpty()) {
+            return "";
+        }
+        for (int i = 0; i < signoffs.length(); i++) {
+            JSONObject signoff = signoffs.optJSONObject(i);
+            if (signoff != null && signoffId.equals(signoff.optString("id"))) {
+                return signoff.optString("name");
+            }
+        }
+        return "";
+    }
+
+    /** Generate PDF/HTML (saving first) then share or queue for upload. */
+    private void exportDocument(String invoiceId, boolean pdf, boolean upload) {
+        saveEditor(false);
+        if (openInvoiceId == null || openInvoiceId.isEmpty()) return;
+        String savedId = openInvoiceId;
+        new Thread(() -> {
+            try {
+                JSONObject project = loadProject();
+                JSONObject invoice = findInvoice(project, savedId);
+                if (project == null || invoice == null) {
+                    throw new Exception("document not found");
+                }
+                File file;
+                if (pdf) {
+                    file = PdfReports.writeInvoicePdf(this, project, invoice);
+                } else {
+                    String html = Native.invoiceHtml(project.toString(), savedId,
+                            BrandingSettings.load(this)
+                                    .toJson(this, true).toString());
+                    file = new File(ProjectStore.projectDir(this, projectId),
+                            PdfReports.invoiceFileStem(invoice) + ".html");
+                    ProjectStore.writeText(file, html);
+                }
+                String fileName = file.getName();
+                runOnUiThread(() -> {
+                    if (upload) {
+                        UploadQueue.enqueueFile(this, projectId, fileName);
+                        UploadQueue.process(this, true);
+                        toast(ServerSettings.load(this).isConfigured()
+                                ? "Queued for upload to your server: " + fileName
+                                : "Queued: " + fileName
+                                        + ". Configure your server in "
+                                        + "Server settings to send it.");
+                    } else {
+                        shareFile(fileName, pdf ? "application/pdf" : "text/html",
+                                ("estimate".equals(invoice.optString("kind"))
+                                        ? "Estimate " : "Invoice ")
+                                        + invoice.optString("number"));
+                    }
+                });
+            } catch (Exception e) {
+                runOnUiThread(() -> toast("Could not build document: "
+                        + e.getMessage()));
+            }
+        }).start();
+    }
+
+    private void shareFile(String fileName, String mime, String subject) {
+        Uri uri = ProofProvider.uriFor(projectId, fileName);
+        Intent send = new Intent(Intent.ACTION_SEND);
+        send.setType(mime);
+        send.putExtra(Intent.EXTRA_STREAM, uri);
+        send.putExtra(Intent.EXTRA_SUBJECT, subject);
+        send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        startActivity(Intent.createChooser(send, "Share " + subject));
+    }
+
+    private void confirmDelete(String invoiceId) {
+        new AlertDialog.Builder(this)
+                .setTitle("Delete this document?")
+                .setPositiveButton("Delete", (d, w) -> {
+                    JSONObject project = loadProject();
+                    JSONArray invoices = project == null
+                            ? null : project.optJSONArray("invoices");
+                    if (invoices != null) {
+                        for (int i = invoices.length() - 1; i >= 0; i--) {
+                            JSONObject invoice = invoices.optJSONObject(i);
+                            if (invoice != null && invoiceId.equals(
+                                    invoice.optString("id"))) {
+                                invoices.remove(i);
+                            }
+                        }
+                        try {
+                            ProjectStore.save(this, project);
+                        } catch (Exception ignored) {
+                        }
+                    }
+                    toast("Document deleted.");
+                    showList();
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void toast(String s) {
+        Toast.makeText(this, s, Toast.LENGTH_LONG).show();
+    }
+}

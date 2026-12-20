@@ -16,7 +16,7 @@ only network traffic SiteCam ever makes is to the endpoint you
 configure in Server settings. Until you configure one, everything
 stays on the phone and the app works fully offline.
 
-## What it does (0.3.0 "Markup")
+## What it does (0.4.0 "Reports")
 
 - **Projects** — one per job, with client and site address.
 - **Your server, auto-upload** — configure a WebDAV, S3-compatible or
@@ -58,9 +58,27 @@ stays on the phone and the app works fully offline.
 - **Walkthroughs** — order captures into a named sequence and play it
   as a slideshow with stamps and notes.
 - **Checklists** — per-project items you can tick off as the job goes.
-- **HTML reports** — one self-contained report file per project with
-  stamps, notes, tags, checklist state and hashes, shareable through
-  Android's share sheet.
+- **Forms & templates** — First fix, Second fix and Snagging
+  templates built in, plus your own (typed line-by-line, saved from
+  a filled form, or saved from the project checklist). Required-
+  photo items cannot be ticked until a photo is attached (taken now
+  or picked from captures); required text/number/yes-no/date fields
+  are validated, with completion % per form.
+- **Reports, PDF and HTML** — branded (company name, logo, header
+  colour) reports with Standard / Client update / Detailed
+  templates, date-range and tag filters, and section toggles
+  (checklist, before/after, transcripts, forms, sign-off). PDF
+  embeds the photos; HTML references the capture files beside it.
+  Share either, or queue it for upload to your server.
+- **Estimates & invoices** — line items, tax/VAT, discount and
+  totals computed exactly in integer pence/cents by the core;
+  number, client, dates, status, bank details for payment
+  instructions; branded PDF/HTML to share or upload. No card
+  payments — the document is the equivalent, payment stays however
+  you already take it.
+- **Signature sign-off** — draw a signature, add the signer's name,
+  attach it to the project or an invoice/estimate; it appears in
+  reports and invoice documents.
 - **No middleman** — no sign-up, no subscription, no tracking, no
   default cloud. The `INTERNET` permission exists solely to reach the
   server you configure.
@@ -84,7 +102,8 @@ Use **Test connection** before saving. Prefer `https://` endpoints:
 unencrypted, and the app warns when you save one. Credentials are
 stored encrypted via AndroidKeyStore (AES-GCM) and are never logged.
 
-Known limits, honestly: uploads run while the app process is alive
+Known limits, honestly: HTML reports reference capture files by
+name (PDF embeds them), uploads run while the app process is alive
 (the queue persists across restarts and resumes on next open; there
 is no background service yet), video captures carry their stamp in
 metadata and reports rather than burned into frames, very large files
@@ -100,8 +119,9 @@ device; placeholder images would not be honest.
 ## How it's built
 
 - `core/` — Rust crate (`sitecam-core`): domain model, stamp
-  formatting, integrity hashing, SigV4 signing, upload paths, HTML
-  report generation, unit tests.
+  formatting, integrity hashing, SigV4 signing, upload paths,
+  report filtering/templates and HTML generation, form validation,
+  money/invoice totals, unit tests.
 - `app/` — thin Android shell (Java, programmatic UI)
   calling the Rust core over JNI.
 - No Gradle. `build.sh` runs cargo → aapt2 → javac → d8 → zipalign →
@@ -127,7 +147,7 @@ releases supply `KEYSTORE`, `KS_PASS` and `KS_ALIAS` via the environment.
 ## Versioning
 
 Semantic versioning with a codename per minor release, e.g.
-**0.3.0 "Markup"**. Android `versionCode` is derived from the
+**0.4.0 "Reports"**. Android `versionCode` is derived from the
 version: `major*10000 + minor*100 + patch` (0.1.0 → 100 going forward;
 the initial 0.1.0 build shipped with versionCode 1 before the scheme
 was written down, and codes only ever increase from there).
