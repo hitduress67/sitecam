@@ -258,8 +258,35 @@ public class InvoicesActivity extends Activity {
 
     @Override
     public void onBackPressed() {
-        if (openInvoiceId != null) showList();
-        else super.onBackPressed();
+        if (openInvoiceId == null) {
+            super.onBackPressed();
+            return;
+        }
+        if (!editorDirty || !CrewStore.canWrite(this)) {
+            showList();
+            return;
+        }
+        // Back used to drop unsaved edits silently (the draft is
+        // only written onPause, which a view swap never triggers).
+        new AlertDialog.Builder(this)
+                .setTitle("Unsaved changes")
+                .setMessage("Save this document, keep a draft to "
+                        + "resume later, or discard the changes?")
+                .setPositiveButton("Save", (d, w) -> {
+                    if (saveEditor(true)) showList();
+                })
+                .setNeutralButton("Keep draft", (d, w) -> {
+                    saveDraft();
+                    editorDirty = false;
+                    toast("Draft kept — reopen Estimates & "
+                            + "invoices to resume it.");
+                    showList();
+                })
+                .setNegativeButton("Discard", (d, w) -> {
+                    clearDraft();
+                    showList();
+                })
+                .show();
     }
 
     private JSONObject loadProject() {
@@ -363,9 +390,13 @@ public class InvoicesActivity extends Activity {
                 if (number.toUpperCase(java.util.Locale.US)
                         .startsWith(prefix)) {
                     try {
-                        count = Math.max(count, Integer.parseInt(
+                        long parsed = Long.parseLong(
                                 number.substring(prefix.length())
-                                        .trim()));
+                                        .trim());
+                        // Cap: INV-2147483647 made the next
+                        // number overflow to a negative.
+                        count = (int) Math.max(count,
+                                Math.min(parsed, 999_999_998L));
                     } catch (NumberFormatException ignored) {
                     }
                 }
@@ -474,6 +505,11 @@ public class InvoicesActivity extends Activity {
         if (lineFields.isEmpty()) addLineRow("", "1", "");
         if (CrewStore.canWrite(this)) {
             root.addView(Ui.button(this, "+ Add line item", v -> {
+                if (lineFields.size() >= 500) {
+                    toast("500 line items is the limit for one "
+                            + "document.");
+                    return;
+                }
                 addLineRow("", "1", "");
                 editorDirty = true;
             }));
@@ -681,7 +717,10 @@ public class InvoicesActivity extends Activity {
             invoice.put("due_date", dueField.getText().toString().trim());
             invoice.put("status",
                     statusSpinner.getSelectedItem().toString());
-            String currency = currencyField.getText().toString().trim();
+            // Whitespace/newlines in the symbol break the PDF
+            // table layout; core validation caps it at 8 chars.
+            String currency = currencyField.getText().toString()
+                    .replaceAll("\\s+", "");
             invoice.put("currency", currency.isEmpty() ? "£" : currency);
             long taxBps = Native.parsePercentBps(
                     taxField.getText().toString().trim().isEmpty()
@@ -759,6 +798,20 @@ public class InvoicesActivity extends Activity {
         }
         sb.append("\nTotal ")
                 .append(Native.formatMoney(t.optLong("total_minor"), currency));
+        // Surface core validation live (discount over subtotal,
+        // due before issue, zero qty…) instead of only on Save.
+        JSONArray errors = t.optJSONArray("errors");
+        if (errors != null && errors.length() > 0) {
+            sb.append("\n⚠ ");
+            for (int i = 0; i < errors.length() && i < 3; i++) {
+                if (i > 0) sb.append(" · ");
+                sb.append(errors.optString(i));
+            }
+            if (errors.length() > 3) {
+                sb.append(" · +").append(errors.length() - 3)
+                        .append(" more");
+            }
+        }
         totalsView.setText(sb.toString());
     }
 
@@ -948,15 +1001,19 @@ public class InvoicesActivity extends Activity {
     }
 
     private void shareFile(String fileName, String mime, String subject) {
-        Uri uri = ProofProvider.uriFor(projectId, fileName);
-        Intent send = new Intent(Intent.ACTION_SEND);
-        send.setType(mime);
-        send.putExtra(Intent.EXTRA_STREAM, uri);
-        send.putExtra(Intent.EXTRA_SUBJECT, subject);
-        send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-        AppLock.beginExternalActivity();
-
-        startActivity(Intent.createChooser(send, "Share " + subject));
+        try {
+            Uri uri = ProofProvider.uriFor(projectId, fileName);
+            Intent send = new Intent(Intent.ACTION_SEND);
+            send.setType(mime);
+            send.putExtra(Intent.EXTRA_STREAM, uri);
+            send.putExtra(Intent.EXTRA_SUBJECT, subject);
+            send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            AppLock.beginExternalActivity();
+            startActivity(Intent.createChooser(send, "Share " + subject));
+        } catch (Exception e) {
+            toast("No app found to share with. The document is "
+                    + "saved as " + fileName + " in the project.");
+        }
     }
 
     /** Generate the PDF, upload it to the user's server, share its URL. */
@@ -984,10 +1041,16 @@ public class InvoicesActivity extends Activity {
                     new AlertDialog.Builder(this)
                         .setTitle("Share link")
                         .setMessage(link + "\n\n" + ShareManager.HONESTY)
-                        .setPositiveButton("Share link", (d, w) ->
+                        .setPositiveButton("Share link", (d, w) -> {
+                            try {
+                                AppLock.beginExternalActivity();
                                 startActivity(ShareManager.shareIntent(
                                         invoice.optString("number")
-                                                + " — SiteCam", link)))
+                                                + " — SiteCam", link));
+                            } catch (Exception e) {
+                                toast("No app found to share with.");
+                            }
+                        })
                         .setNegativeButton("Close", null)
                         .show();
                 });

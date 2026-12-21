@@ -4879,12 +4879,18 @@ public class MainActivity extends Activity {
                 "Building your report",
                 "Making the " + (pdf ? "PDF" : "HTML")
                         + " report — large projects can take a "
-                        + "little while…"));
+                        + "little while. Press Back to cancel."));
+        java.util.concurrent.atomic.AtomicBoolean reportCancel =
+                new java.util.concurrent.atomic.AtomicBoolean(false);
+        progress.setCancelable(true);
+        progress.setCanceledOnTouchOutside(false);
+        progress.setOnCancelListener(d -> reportCancel.set(true));
         new Thread(() -> {
             try {
                 File file;
                 if (pdf) {
-                    file = PdfReports.writeProjectPdf(this, project, options);
+                    file = PdfReports.writeProjectPdf(this, project,
+                            options, null, reportCancel);
                 } else {
                     String html = Native.reportHtmlOptions(
                             project.toString(), options.toString());
@@ -4942,7 +4948,10 @@ public class MainActivity extends Activity {
                 runOnUiThread(() -> {
                     progress.dismiss();
                     if (!isFinishing() && !isDestroyed()) {
-                        toast("Could not build the report: "
+                        toast(reportCancel.get()
+                                ? "Report cancelled — nothing was "
+                                        + "changed."
+                                : "Could not build the report: "
                                 + e.getMessage()
                                 + " — try again, or pick fewer "
                                 + "captures with the date/tag options.");

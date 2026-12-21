@@ -82,6 +82,13 @@ public class MarkupActivity extends Activity {
     private Button saveButton;
     private boolean saving;
     private Shape pendingShape;
+    /** Debounced async draft writes (see saveDraft). */
+    private final java.util.concurrent.ScheduledExecutorService draftWriter =
+            java.util.concurrent.Executors.newSingleThreadScheduledExecutor();
+    private final Object draftLock = new Object();
+    private Runnable pendingDraftWrite;
+    private java.util.concurrent.ScheduledFuture<?> pendingDraftFuture;
+    private int draftGeneration;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -99,14 +106,11 @@ public class MarkupActivity extends Activity {
             finish();
             return;
         }
-        File baseFile = ProjectStore.markupBaseFile(this, projectId, capture);
-        base = PhotoFiles.decodeDownsampled(baseFile, 2560);
-        if (base == null) {
-            toast("Could not open this photo for markup. Go back and "
-                    + "try another capture.");
-            finish();
-            return;
-        }
+        // Decoded off the UI thread below, once the screen is up:
+        // a 2560px decode in onCreate froze the transition (and
+        // risked ANR on a slow/corrupt file) before anything drew.
+        final File baseFile =
+                ProjectStore.markupBaseFile(this, projectId, capture);
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
@@ -135,7 +139,7 @@ public class MarkupActivity extends Activity {
             b.setContentDescription(names[i] + " colour");
             b.setOnClickListener(v -> {
                 color = c;
-                updateStatus();
+                updateStatus(false);
             });
             colourButtons.add(b);
             colourValues.add(c);
@@ -145,7 +149,7 @@ public class MarkupActivity extends Activity {
         widthButton.setOnClickListener(v -> {
             widthFraction = widthFraction < 0.005f ? 0.006f
                     : widthFraction < 0.01f ? 0.012f : 0.003f;
-            updateStatus();
+            updateStatus(false);
         });
         colours.addView(widthButton);
         root.addView(colours);
@@ -168,7 +172,7 @@ public class MarkupActivity extends Activity {
             if (!shapes.isEmpty()) {
                 redoStack.add(shapes.remove(shapes.size() - 1));
                 drawView.invalidate();
-                updateStatus();
+                updateStatus(true);
             }
         });
         redoButton = smallButton("Redo");
@@ -176,7 +180,7 @@ public class MarkupActivity extends Activity {
             if (!redoStack.isEmpty()) {
                 shapes.add(redoStack.remove(redoStack.size() - 1));
                 drawView.invalidate();
-                updateStatus();
+                updateStatus(true);
             }
         });
         clearButton = smallButton("Clear");
@@ -193,7 +197,7 @@ public class MarkupActivity extends Activity {
                         redoStack.addAll(shapes);
                         shapes.clear();
                         drawView.invalidate();
-                        updateStatus();
+                        updateStatus(true);
                     })
                     .setNegativeButton("Cancel", null)
                     .show();
@@ -218,20 +222,58 @@ public class MarkupActivity extends Activity {
         root.addView(actions);
 
         setContentView(root);
-        if (restoreDraft()) {
-            toast("Restored unsaved markup draft — Save markup to "
-                    + "keep it, Cancel to discard it.");
-        }
-        updateStatus();
-        if (!capture.optString("markup_file").trim().isEmpty()) {
-            toast("Existing markup will be replaced; drawing starts from "
-                    + "the stamped/original photo so annotations don't stack.");
-        }
+        status.setText("Loading photo…");
+        refreshToolUi();
+        new Thread(() -> {
+            Bitmap decoded = PhotoFiles.decodeDownsampled(baseFile, 2560);
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) {
+                    if (decoded != null && !decoded.isRecycled()) {
+                        decoded.recycle();
+                    }
+                    return;
+                }
+                if (decoded == null) {
+                    toast("Could not open this photo for markup. Go back "
+                            + "and try another capture.");
+                    finish();
+                    return;
+                }
+                base = decoded;
+                drawView.invalidate();
+                if (restoreDraft()) {
+                    toast("Restored unsaved markup draft — Save markup "
+                            + "to keep it, Cancel to discard it.");
+                }
+                updateStatus(false);
+                if (!capture.optString("markup_file").trim().isEmpty()) {
+                    toast("Existing markup will be replaced; drawing "
+                            + "starts from the stamped/original photo so "
+                            + "annotations don't stack.");
+                }
+            });
+        }).start();
+    }
+
+    @Override
+    protected void onPause() {
+        // A debounced draft write must land before backgrounding.
+        flushDraft();
+        super.onPause();
     }
 
     @Override
     protected void onDestroy() {
-        if (base != null && !base.isRecycled()) base.recycle();
+        if (pendingDraftFuture != null) {
+            pendingDraftFuture.cancel(false);
+            pendingDraftFuture = null;
+            pendingDraftWrite = null;
+        }
+        draftWriter.shutdown();
+        // While saving, the write thread is copying from base;
+        // recycling here could crash it. It becomes garbage once
+        // that thread finishes.
+        if (!saving && base != null && !base.isRecycled()) base.recycle();
         super.onDestroy();
     }
 
@@ -240,7 +282,7 @@ public class MarkupActivity extends Activity {
         toolButtons.put(t, b);
         b.setOnClickListener(v -> {
             tool = t;
-            updateStatus();
+            updateStatus(false);
         });
         return b;
     }
@@ -282,7 +324,7 @@ public class MarkupActivity extends Activity {
             clearButton.setAlpha(clearButton.isEnabled() ? 1f : 0.45f);
         }
         if (saveButton != null) {
-            saveButton.setEnabled(!saving);
+            saveButton.setEnabled(!saving && base != null);
             saveButton.setText(saving ? "Saving…" : "Save markup");
         }
     }
@@ -306,8 +348,9 @@ public class MarkupActivity extends Activity {
     }
 
     // ---------- draft autosave (1.0.0) ----------
-    // Shapes are serialised to filesDir/drafts/ after every change
-    // (updateStatus runs after each mutation), so rotation (already
+    // Shapes are serialised to filesDir/drafts/ after every shape
+    // change (debounced, off the UI thread; flushed on pause), so
+    // rotation (already
     // configChanges-handled), backgrounding and process death do not
     // lose unsaved annotations. Save and explicit Cancel delete the
     // draft; leaving with Back keeps it for next time.
@@ -325,6 +368,7 @@ public class MarkupActivity extends Activity {
     }
 
     private void saveDraft() {
+        if (base == null) return;
         try {
             if (shapes.isEmpty()) {
                 deleteDraft();
@@ -353,9 +397,53 @@ public class MarkupActivity extends Activity {
             root.put("base_width", base.getWidth());
             root.put("base_height", base.getHeight());
             root.put("shapes", array);
-            ProjectStore.writeText(draftFile(), root.toString());
+            // Serialise here (cheap, snapshot-consistent), but the
+            // fsync + .bak copy in writeText runs debounced on a
+            // background thread instead of freezing the UI after
+            // every stroke. flushDraft() on pause keeps the
+            // process-death guarantee.
+            final String text = root.toString();
+            final File file = draftFile();
+            final int generation;
+            synchronized (draftLock) {
+                generation = draftGeneration;
+            }
+            if (pendingDraftFuture != null) {
+                pendingDraftFuture.cancel(false);
+            }
+            pendingDraftWrite = () -> {
+                synchronized (draftLock) {
+                    if (generation != draftGeneration) return;
+                    try {
+                        ProjectStore.writeText(file, text);
+                    } catch (Exception ignored) {
+                        // Best-effort; drawing is unaffected.
+                    }
+                }
+            };
+            pendingDraftFuture = draftWriter.schedule(
+                    pendingDraftWrite, 250,
+                    java.util.concurrent.TimeUnit.MILLISECONDS);
         } catch (Exception ignored) {
             // Draft is best-effort; drawing itself is unaffected.
+        }
+    }
+
+    private void flushDraft() {
+        java.util.concurrent.ScheduledFuture<?> future = pendingDraftFuture;
+        Runnable write = pendingDraftWrite;
+        pendingDraftFuture = null;
+        pendingDraftWrite = null;
+        if (future == null || write == null) return;
+        if (future.cancel(false)) {
+            // Not started: run it now, before backgrounding, so a
+            // process kill right after onPause cannot lose it.
+            write.run();
+        } else {
+            try {
+                future.get();
+            } catch (Exception ignored) {
+            }
         }
     }
 
@@ -407,17 +495,31 @@ public class MarkupActivity extends Activity {
     }
 
     private void deleteDraft() {
-        try {
-            draftFile().delete();
-            new File(draftFile().getParentFile(),
-                    draftFile().getName() + ".bak").delete();
-        } catch (Exception ignored) {
+        if (pendingDraftFuture != null) {
+            pendingDraftFuture.cancel(false);
+            pendingDraftFuture = null;
+            pendingDraftWrite = null;
+        }
+        // Generation bump under the same lock the writer holds, so
+        // a queued/in-flight write can never resurrect a draft the
+        // user just discarded (or one already saved).
+        synchronized (draftLock) {
+            draftGeneration++;
+            try {
+                draftFile().delete();
+                new File(draftFile().getParentFile(),
+                        draftFile().getName() + ".bak").delete();
+            } catch (Exception ignored) {
+            }
         }
     }
 
-    private void updateStatus() {
+    private void updateStatus(boolean shapesChanged) {
         refreshToolUi();
-        saveDraft();
+        // Only shape mutations touch the draft: tool/colour/width
+        // taps used to serialise every point and fsync the draft
+        // file (plus its .bak) on the UI thread.
+        if (shapesChanged) saveDraft();
         String widthName = widthFraction < 0.005f ? "thin"
                 : widthFraction < 0.01f ? "medium" : "thick";
         status.setText("Tool: " + tool.name().toLowerCase(java.util.Locale.US)
@@ -447,7 +549,7 @@ public class MarkupActivity extends Activity {
                     shapes.add(shape);
                     redoStack.clear();
                     drawView.invalidate();
-                    updateStatus();
+                    updateStatus(true);
                 })
                 .setNegativeButton("Cancel", null)
                 .show();
@@ -514,7 +616,7 @@ public class MarkupActivity extends Activity {
                     shapes.add(shape);
                     redoStack.clear();
                     drawView.invalidate();
-                    updateStatus();
+                    updateStatus(true);
                 })
                 .setNegativeButton("Discard", (d, w) -> {
                     pendingShape = null;
@@ -544,7 +646,7 @@ public class MarkupActivity extends Activity {
     }
 
     private void saveMarkup() {
-        if (saving) return;
+        if (saving || base == null) return;
         if (shapes.isEmpty()) {
             toast("Draw something first, or Cancel.");
             return;
@@ -562,8 +664,12 @@ public class MarkupActivity extends Activity {
                 Bitmap rendered = base.copy(Bitmap.Config.ARGB_8888, true);
                 if (rendered != null) {
                     Canvas canvas = new Canvas(rendered);
+                    Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+                    Path path = new Path();
+                    RectF rect = new RectF();
                     for (Shape shape : snapshot) {
-                        drawShape(canvas, shape, 1f, 0f, 0f);
+                        drawShape(canvas, shape, 1f, 0f, 0f,
+                                paint, path, rect);
                     }
                     ok = PhotoFiles.writeJpeg(rendered, out, 92);
                     rendered.recycle();
@@ -617,10 +723,14 @@ public class MarkupActivity extends Activity {
     }
 
     /** Draw one shape; scale/offset map bitmap coords to the canvas. */
+    // Paint/Path/RectF are caller-owned scratch (UI thread and the
+    // save thread draw concurrently; neither may share them).
+    // Allocating them per shape per frame was GC churn while
+    // drawing over a full-screen bitmap.
     private void drawShape(Canvas canvas, Shape shape, float scale,
-                           float offsetX, float offsetY) {
-        if (shape.points.isEmpty()) return;
-        Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+                           float offsetX, float offsetY,
+                           Paint paint, Path path, RectF rect) {
+        if (shape.points.isEmpty() || base == null) return;
         paint.setColor(shape.color);
         paint.setStyle(Paint.Style.STROKE);
         paint.setStrokeCap(Paint.Cap.ROUND);
@@ -631,11 +741,12 @@ public class MarkupActivity extends Activity {
         PointF a = map(shape.points.get(0), scale, offsetX, offsetY);
         switch (shape.tool) {
             case PEN: {
-                Path path = new Path();
+                path.reset();
                 path.moveTo(a.x, a.y);
                 for (int i = 1; i < shape.points.size(); i++) {
-                    PointF p = map(shape.points.get(i), scale, offsetX, offsetY);
-                    path.lineTo(p.x, p.y);
+                    PointF p = shape.points.get(i);
+                    path.lineTo(p.x * scale + offsetX,
+                            p.y * scale + offsetY);
                 }
                 if (shape.points.size() == 1) path.lineTo(a.x + 0.1f, a.y);
                 canvas.drawPath(path, paint);
@@ -674,15 +785,16 @@ public class MarkupActivity extends Activity {
             case RECT: {
                 if (shape.points.size() < 2) break;
                 PointF b = map(shape.points.get(1), scale, offsetX, offsetY);
-                canvas.drawRect(new RectF(Math.min(a.x, b.x), Math.min(a.y, b.y),
-                        Math.max(a.x, b.x), Math.max(a.y, b.y)), paint);
+                canvas.drawRect(Math.min(a.x, b.x), Math.min(a.y, b.y),
+                        Math.max(a.x, b.x), Math.max(a.y, b.y), paint);
                 break;
             }
             case CIRCLE: {
                 if (shape.points.size() < 2) break;
                 PointF b = map(shape.points.get(1), scale, offsetX, offsetY);
-                canvas.drawOval(new RectF(Math.min(a.x, b.x), Math.min(a.y, b.y),
-                        Math.max(a.x, b.x), Math.max(a.y, b.y)), paint);
+                rect.set(Math.min(a.x, b.x), Math.min(a.y, b.y),
+                        Math.max(a.x, b.x), Math.max(a.y, b.y));
+                canvas.drawOval(rect, paint);
                 break;
             }
             case TEXT:
@@ -716,6 +828,13 @@ public class MarkupActivity extends Activity {
 
     /** Canvas view: photo fitted, annotations drawn over it. */
     private final class DrawView extends View {
+        private final Paint bitmapPaint =
+                new Paint(Paint.FILTER_BITMAP_FLAG);
+        private final Paint shapePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Path shapePath = new Path();
+        private final RectF shapeRect = new RectF();
+        private final android.graphics.Rect dirty =
+                new android.graphics.Rect();
         private Shape current;
         private float scale = 1f;
         private float offsetX;
@@ -727,7 +846,7 @@ public class MarkupActivity extends Activity {
         }
 
         private void computeFit() {
-            if (getWidth() == 0 || getHeight() == 0) return;
+            if (base == null || getWidth() == 0 || getHeight() == 0) return;
             scale = Math.min((float) getWidth() / base.getWidth(),
                     (float) getHeight() / base.getHeight());
             offsetX = (getWidth() - base.getWidth() * scale) / 2f;
@@ -746,23 +865,30 @@ public class MarkupActivity extends Activity {
         @Override
         protected void onDraw(Canvas canvas) {
             super.onDraw(canvas);
+            if (base == null) return;
             computeFit();
-            Paint paint = new Paint(Paint.FILTER_BITMAP_FLAG);
             canvas.save();
             canvas.translate(offsetX, offsetY);
             canvas.scale(scale, scale);
-            canvas.drawBitmap(base, 0, 0, paint);
+            canvas.drawBitmap(base, 0, 0, bitmapPaint);
             canvas.restore();
-            for (Shape shape : shapes) drawShape(canvas, shape, scale, offsetX, offsetY);
-            if (pendingShape != null) {
-                drawShape(canvas, pendingShape, scale, offsetX, offsetY);
+            for (Shape shape : shapes) {
+                drawShape(canvas, shape, scale, offsetX, offsetY,
+                        shapePaint, shapePath, shapeRect);
             }
-            if (current != null) drawShape(canvas, current, scale, offsetX, offsetY);
+            if (pendingShape != null) {
+                drawShape(canvas, pendingShape, scale, offsetX, offsetY,
+                        shapePaint, shapePath, shapeRect);
+            }
+            if (current != null) {
+                drawShape(canvas, current, scale, offsetX, offsetY,
+                        shapePaint, shapePath, shapeRect);
+            }
         }
 
         @Override
         public boolean onTouchEvent(MotionEvent event) {
-            if (saving) return true;
+            if (saving || base == null) return true;
             PointF at = toBitmap(event.getX(), event.getY());
             switch (event.getActionMasked()) {
                 case MotionEvent.ACTION_POINTER_DOWN:
@@ -788,11 +914,28 @@ public class MarkupActivity extends Activity {
                         if (Math.hypot(at.x - last.x, at.y - last.y)
                                 > base.getWidth() * 0.002f) {
                             current.points.add(at);
+                            // Repaint only the new segment's bounds
+                            // (plus stroke width), not the whole
+                            // photo + every shape, per move event.
+                            // No new point = no repaint at all.
+                            computeFit();
+                            float pad = Math.max(24f, current.width
+                                    * base.getWidth() * scale);
+                            dirty.set(
+                                    (int) (Math.min(last.x, at.x) * scale
+                                            + offsetX - pad),
+                                    (int) (Math.min(last.y, at.y) * scale
+                                            + offsetY - pad),
+                                    (int) (Math.max(last.x, at.x) * scale
+                                            + offsetX + pad) + 1,
+                                    (int) (Math.max(last.y, at.y) * scale
+                                            + offsetY + pad) + 1);
+                            invalidate(dirty);
                         }
                     } else {
                         current.points.set(1, at);
+                        invalidate();
                     }
-                    invalidate();
                     return true;
                 case MotionEvent.ACTION_CANCEL:
                     // System cancelled the gesture: discard, don't
@@ -823,7 +966,7 @@ public class MarkupActivity extends Activity {
                         shapes.add(done);
                         redoStack.clear();
                         invalidate();
-                        updateStatus();
+                        updateStatus(true);
                     }
                     performClick();
                     return true;

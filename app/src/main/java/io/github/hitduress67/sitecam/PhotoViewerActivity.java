@@ -58,6 +58,12 @@ public class PhotoViewerActivity extends Activity {
      *  so swiping through captures does not pile up 2048px decodes
      *  (~13 MB each) waiting for GC. */
     private Bitmap shownBitmap;
+    /** One decode at a time, latest request wins. A thread per
+     *  swipe let rapid swiping run many 2048px decodes at once
+     *  (~13-28 MB each) for photos already swiped past. */
+    private final java.util.concurrent.ExecutorService decodePool =
+            java.util.concurrent.Executors.newSingleThreadExecutor();
+    private volatile int decodeGeneration;
     private TextView stampView;
     private TextView infoView;
     private Button playButton;
@@ -446,7 +452,11 @@ public class PhotoViewerActivity extends Activity {
         }
         shownBitmap = null;
         File file = ProjectStore.displayFile(this, projectId, capture);
-        new Thread(() -> {
+        final int generation = ++decodeGeneration;
+        decodePool.execute(() -> {
+            // Queued behind a decode the user has already swiped
+            // past this one too: skip without touching the file.
+            if (generation != decodeGeneration) return;
             Bitmap bitmap = isVideo ? PhotoFiles.videoFrame(file, 1280)
                     : PhotoFiles.decodeDownsampled(file, 2048);
             runOnUiThread(() -> {
@@ -466,7 +476,7 @@ public class PhotoViewerActivity extends Activity {
                     bitmap.recycle();
                 }
             });
-        }).start();
+        });
     }
 
     // ---------- 0.3.0 actions ----------
@@ -1060,6 +1070,8 @@ public class PhotoViewerActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        decodeGeneration++;
+        decodePool.shutdownNow();
         handler.removeCallbacks(recordingTick);
         if (recordingDialog != null) {
             recordingDialog.dismiss();

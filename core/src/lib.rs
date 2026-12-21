@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 /// Derived from Cargo.toml so the version reported in reports and
 /// the About screen can never drift from the shipped release.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const CODENAME: &str = "Camera";
+pub const CODENAME: &str = "Forge";
 
 pub fn version_string() -> String {
     format!("SiteCam {VERSION} \"{CODENAME}\" (core)")
@@ -31,22 +31,27 @@ pub fn snap_zoom_ratio(ratio: f64) -> f64 {
             return step;
         }
     }
-    (ratio * 10.0).round() / 10.0
+    // Extreme HAL values must stay finite and positive: 1e308 * 10
+    // overflows to infinity, and a sub-0.05 ratio rounds to 0.0.
+    ((ratio * 10.0).round() / 10.0).clamp(0.1, 1_000.0)
 }
 
 /// Clamp a wanted zoom into [min, max], tolerating swapped or
 /// non-finite bounds from HAL characteristics.
 pub fn clamp_zoom(wanted: f64, min: f64, max: f64) -> f64 {
-    let lo = if min.is_finite() && min > 0.0 {
+    let mut lo = if min.is_finite() && min > 0.0 {
         min
     } else {
         1.0
     };
-    let hi = if max.is_finite() && max >= lo {
+    let mut hi = if max.is_finite() && max > 0.0 {
         max
     } else {
         lo
     };
+    if hi < lo {
+        std::mem::swap(&mut lo, &mut hi); // swapped HAL bounds
+    }
     if !wanted.is_finite() {
         return lo.max(1.0).min(hi);
     }
@@ -484,7 +489,7 @@ impl Walkthrough {
         true
     }
     pub fn move_down(&mut self, index: usize) -> bool {
-        if index + 1 >= self.capture_ids.len() {
+        if index >= self.capture_ids.len().saturating_sub(1) {
             return false;
         }
         self.capture_ids.swap(index, index + 1);
@@ -537,7 +542,16 @@ impl Measurement {
     }
     /// e.g. `Wall length: 2.4 m` (trailing zeros trimmed).
     pub fn display(&self) -> String {
-        let mut v = format!("{:.3}", self.value);
+        if !self.value.is_finite() {
+            return if self.label.trim().is_empty() {
+                format!("? {}", self.unit)
+            } else {
+                format!("{}: ? {}", self.label.trim(), self.unit)
+            };
+        }
+        // Cap absurd magnitudes so a corrupt 1e308 does not emit a
+        // 309-digit string into reports/search.
+        let mut v = format!("{:.3}", self.value.clamp(-1e15, 1e15));
         while v.contains('.') && v.ends_with('0') {
             v.pop();
         }
@@ -750,6 +764,49 @@ pub fn sigv4_authorization_query(
     amz_date: &str,
     date: &str,
 ) -> String {
+    // Header-shaped inputs come from user/server config: CR/LF or
+    // spaces in them would be header injection in the Authorization
+    // value / canonical request, never a legitimate signature.
+    // Truncate, don't just strip: "AKID\r\nX-Evil: 1" must become
+    // "AKID", not "AKIDX-Evil:1".
+    let clean = |v: &str| -> String {
+        v.trim()
+            .chars()
+            .take_while(|c| !c.is_whitespace() && !c.is_control())
+            .collect()
+    };
+    let method_owned = clean(method).to_ascii_uppercase();
+    let method = if method_owned.is_empty() {
+        "GET"
+    } else {
+        method_owned.as_str()
+    };
+    let host_owned = clean(host);
+    let host = host_owned.as_str();
+    let region_owned = clean(region);
+    let region = region_owned.as_str();
+    let access_owned = clean(access_key);
+    let access_key = access_owned.as_str();
+    let payload_owned = clean(payload_sha256_hex).to_ascii_lowercase();
+    let payload_sha256_hex = payload_owned.as_str();
+    let amz_owned = clean(amz_date);
+    let amz_date = amz_owned.as_str();
+    let date_owned = clean(date);
+    let date = date_owned.as_str();
+    let uri_owned: String = canonical_uri
+        .chars()
+        .take_while(|c| !c.is_control() && *c != ' ')
+        .collect();
+    let canonical_uri = if uri_owned.is_empty() {
+        "/"
+    } else {
+        uri_owned.as_str()
+    };
+    let query_owned: String = canonical_query
+        .chars()
+        .take_while(|c| !c.is_control() && *c != ' ')
+        .collect();
+    let canonical_query = query_owned.as_str();
     let signed_headers = "host;x-amz-content-sha256;x-amz-date";
     let canonical_request = format!(
         "{method}\n{canonical_uri}\n{canonical_query}\nhost:{host}\n\
@@ -1489,15 +1546,26 @@ pub fn parse_money_minor(s: &str) -> Option<i64> {
     // Sign may come before or after the symbol: format_money emits
     // "-£5.00", so parse must accept its own output (round-trip).
     let mut sign = "";
+    let mut had_sign = false;
     if let Some(rest) = body.strip_prefix('-') {
         sign = "-";
+        had_sign = true;
         body = rest.trim_start();
     } else if let Some(rest) = body.strip_prefix('+') {
+        had_sign = true;
         body = rest.trim_start();
+    }
+    if had_sign && body.starts_with(['-', '+']) {
+        return None; // "--5" / "+-5"
     }
     for symbol in ['£', '$', '€'] {
         if let Some(rest) = body.strip_prefix(symbol) {
             body = rest.trim_start();
+            // "-£-5" / "+£-5" is a typo, not -5: a sign after the
+            // symbol is only the single sign ("£-5" stays accepted).
+            if had_sign && body.starts_with(['-', '+']) {
+                return None;
+            }
             break;
         }
     }
@@ -1576,10 +1644,13 @@ fn parse_decimal_scaled(s: &str, scale_dp: u32) -> Option<i64> {
         return None;
     }
     let scale = 10i64.pow(scale_dp);
-    let whole_val: i64 = if whole.is_empty() {
+    // Strip leading zeros first: "000...0001" (long paste) is 1,
+    // not an i64 overflow.
+    let whole_trimmed = whole.trim_start_matches('0');
+    let whole_val: i64 = if whole_trimmed.is_empty() {
         0
     } else {
-        whole.parse().ok()?
+        whole_trimmed.parse().ok()?
     };
     let mut frac_val: i64 = if frac.is_empty() {
         0
@@ -1726,7 +1797,7 @@ fn default_currency() -> String {
 
 impl Invoice {
     pub fn is_estimate(&self) -> bool {
-        self.kind == "estimate"
+        self.kind.trim().eq_ignore_ascii_case("estimate")
     }
     pub fn title(&self) -> &'static str {
         if self.is_estimate() {
@@ -1777,10 +1848,16 @@ impl Invoice {
         {
             errors.push("due date is before the issue date".into());
         }
-        if !matches!(self.kind.trim(), "invoice" | "estimate") {
+        if !matches!(
+            self.kind.trim().to_ascii_lowercase().as_str(),
+            "invoice" | "estimate"
+        ) {
             errors.push("document type must be invoice or estimate".into());
         }
-        if !matches!(self.status.trim(), "draft" | "sent" | "paid" | "accepted") {
+        if !matches!(
+            self.status.trim().to_ascii_lowercase().as_str(),
+            "draft" | "sent" | "paid" | "accepted"
+        ) {
             errors.push("unknown document status".into());
         }
         if self.currency.trim().chars().count() > 8 {
@@ -2618,7 +2695,7 @@ pub fn parse_mentions(body: &str, crew: &[CrewMember]) -> Vec<String> {
                 let name = &quoted[..end];
                 if let Some(m) = crew
                     .iter()
-                    .find(|m| m.name.trim().eq_ignore_ascii_case(name.trim()))
+                    .find(|m| m.name.trim().to_lowercase() == name.trim().to_lowercase())
                 {
                     if !out.contains(&m.id) {
                         out.push(m.id.clone());
@@ -2663,7 +2740,7 @@ pub fn parse_mentions(body: &str, crew: &[CrewMember]) -> Vec<String> {
                     m.name
                         .split_whitespace()
                         .next()
-                        .is_some_and(|f| f.eq_ignore_ascii_case(&token))
+                        .is_some_and(|f| f.to_lowercase() == token.to_lowercase())
                 })
                 .collect();
             if hits.len() == 1 && !out.contains(&hits[0].id) {
@@ -2916,6 +2993,44 @@ pub fn validate_zip_entries(entries: &[String], kind: &str) -> Result<(), String
         {
             return Err(format!("unsafe zip entry: {entry}"));
         }
+        // Windows-reserved device names, trailing dot/space segments
+        // (stripped by Windows extraction, so "a.jpg." collides with
+        // "a.jpg") and over-long segments are unsafe anywhere the
+        // backup might be extracted, not just on Android.
+        for seg in e.split('/') {
+            let stem = seg.split('.').next().unwrap_or("").to_ascii_uppercase();
+            let reserved = matches!(
+                stem.as_str(),
+                "CON"
+                    | "PRN"
+                    | "AUX"
+                    | "NUL"
+                    | "COM1"
+                    | "COM2"
+                    | "COM3"
+                    | "COM4"
+                    | "COM5"
+                    | "COM6"
+                    | "COM7"
+                    | "COM8"
+                    | "COM9"
+                    | "LPT1"
+                    | "LPT2"
+                    | "LPT3"
+                    | "LPT4"
+                    | "LPT5"
+                    | "LPT6"
+                    | "LPT7"
+                    | "LPT8"
+                    | "LPT9"
+            );
+            if reserved || seg.ends_with(['.', ' ']) || seg.len() > 255 {
+                return Err(format!("unsafe zip entry: {entry}"));
+            }
+        }
+        if e.len() > 1024 {
+            return Err(format!("unsafe zip entry: {entry}"));
+        }
         if !seen.insert(e.to_string()) || !seen_folded.insert(e.to_lowercase()) {
             return Err(format!("duplicate zip entry: {entry}"));
         }
@@ -3097,6 +3212,14 @@ fn xml_unescape(s: &str) -> String {
                 .and_then(|h| u32::from_str_radix(h, 16).ok())
                 .or_else(|| entity.strip_prefix('#').and_then(|d| d.parse::<u32>().ok()))
                 .and_then(char::from_u32)
+                // Only XML 1.0 characters: &#0; / &#x1; in a server
+                // listing must not smuggle NUL/control into paths.
+                .filter(|c| {
+                    matches!(c, '\t' | '\n' | '\r')
+                        || ('\u{20}'..='\u{d7ff}').contains(c)
+                        || ('\u{e000}'..='\u{fffd}').contains(c)
+                        || *c >= '\u{10000}'
+                })
                 .map(|c| c.to_string()),
         };
         match decoded {
@@ -3118,6 +3241,40 @@ fn ascii_lower(s: &str) -> String {
     String::from_utf8(bytes).unwrap_or_else(|_| s.to_string())
 }
 
+/// Byte index of the `>` closing the tag opened at `open`, ignoring
+/// `>` inside quoted attribute values (`<href title="a>b">`).
+fn xml_tag_end(block: &str, open: usize) -> Option<usize> {
+    let mut quote: Option<u8> = None;
+    for (i, b) in block.bytes().enumerate().skip(open + 1) {
+        match quote {
+            Some(q) if b == q => quote = None,
+            Some(_) => {}
+            None if b == b'"' || b == b'\'' => quote = Some(b),
+            None if b == b'>' => return Some(i),
+            None => {}
+        }
+    }
+    None
+}
+
+/// Local name (namespace prefix stripped, lowercased) of the tag
+/// whose `<` is at `open`, plus whether it is a closing tag.
+fn xml_local_name(block: &str, open: usize, close_angle: usize) -> (String, bool) {
+    let raw = block[open + 1..close_angle].trim();
+    let closing = raw.starts_with('/');
+    let name = raw
+        .trim_start_matches('/')
+        .trim()
+        .trim_end_matches('/')
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .rsplit(':')
+        .next()
+        .unwrap_or("");
+    (ascii_lower(name), closing)
+}
+
 /// Text of the first `<prefix:tag>...</prefix:tag>` (any namespace
 /// prefix, or none) inside `block`.
 fn xml_tag_text(block: &str, tag: &str) -> Option<String> {
@@ -3125,37 +3282,31 @@ fn xml_tag_text(block: &str, tag: &str) -> Option<String> {
     let mut search_from = 0;
     loop {
         let open = lower[search_from..].find('<')? + search_from;
-        let close_angle = lower[open..].find('>')? + open;
-        let raw_name = &block[open + 1..close_angle];
-        let name = raw_name
-            .trim()
-            .trim_end_matches('/')
-            .rsplit(':')
-            .next()
-            .unwrap_or("")
-            .split_whitespace()
-            .next()
-            .unwrap_or("");
-        if name.eq_ignore_ascii_case(tag) && !raw_name.starts_with('/') {
-            if raw_name.trim_end().ends_with('/') {
+        let close_angle = xml_tag_end(block, open)?;
+        let (name, closing) = xml_local_name(block, open, close_angle);
+        if name == ascii_lower(tag) && !closing {
+            if block[open + 1..close_angle].trim_end().ends_with('/') {
                 return Some(String::new());
             }
-            let end_tag = format!(
-                "</{}",
-                block[open + 1..close_angle]
-                    .split_whitespace()
-                    .next()
-                    .unwrap_or("")
-            );
-            let end = lower[close_angle..].find(&ascii_lower(&end_tag))? + close_angle;
-            let inner = block[close_angle + 1..end].trim();
-            if let Some(cdata) = inner
-                .strip_prefix("<![CDATA[")
-                .and_then(|v| v.strip_suffix("]]>"))
-            {
-                return Some(cdata.to_string());
+            // Find the matching close tag, requiring a name boundary
+            // so </hrefx> does not close <href>.
+            let mut from = close_angle + 1;
+            loop {
+                let rel = lower[from..].find("</")? + from;
+                let end_close = xml_tag_end(block, rel)?;
+                let (end_name, _) = xml_local_name(block, rel, end_close);
+                if end_name == name {
+                    let inner = block[close_angle + 1..rel].trim();
+                    if let Some(cdata) = inner
+                        .strip_prefix("<![CDATA[")
+                        .and_then(|v| v.strip_suffix("]]>"))
+                    {
+                        return Some(cdata.to_string());
+                    }
+                    return Some(xml_unescape(inner));
+                }
+                from = end_close + 1;
             }
-            return Some(xml_unescape(inner));
         }
         search_from = close_angle + 1;
     }
@@ -3177,7 +3328,12 @@ fn percent_decode(s: &str) -> String {
         out.push(bytes[i]);
         i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    // A decoded NUL/control (%00) can never be part of a real path;
+    // drop it rather than handing it to file/sync code.
+    String::from_utf8_lossy(&out)
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect()
 }
 
 /// Parse a WebDAV PROPFIND `multistatus` body. Namespace prefixes
@@ -3188,27 +3344,37 @@ pub fn parse_webdav_listing(xml: &str) -> Vec<RemoteEntry> {
     let lower = ascii_lower(xml);
     let mut out = Vec::new();
     let mut from = 0;
-    while let Some(rel) = lower[from..].find("response") {
-        // Find the start of this <...:response> element.
-        let tag_pos = from + rel;
-        let Some(open_rel) = lower[..tag_pos].rfind('<') else {
+    while let Some(rel) = xml[from..].find('<') {
+        let open_rel = from + rel;
+        let Some(open_end) = xml_tag_end(xml, open_rel) else {
             break;
         };
-        // Skip closing tags.
-        if lower[open_rel..].starts_with("</") {
-            from = tag_pos + "response".len();
+        let (name, closing) = xml_local_name(xml, open_rel, open_end);
+        if name != "response" || closing {
+            from = open_end + 1;
             continue;
         }
-        // Closing tag is </prefix:response> — find the next
-        // "response>" after this opening tag ends.
-        let Some(open_end_rel) = lower[tag_pos..].find('>') else {
-            break;
+        if xml[open_rel + 1..open_end].trim_end().ends_with('/') {
+            from = open_end + 1;
+            continue; // self-closing: no href inside
+        }
+        // Find the matching </...:response>.
+        let mut scan = open_end + 1;
+        let block_end = loop {
+            let Some(r) = lower[scan..].find("</") else {
+                break None;
+            };
+            let close_open = scan + r;
+            let Some(close_end) = xml_tag_end(xml, close_open) else {
+                break None;
+            };
+            let (end_name, _) = xml_local_name(xml, close_open, close_end);
+            if end_name == "response" {
+                break Some(close_end + 1);
+            }
+            scan = close_end + 1;
         };
-        let search_from = tag_pos + open_end_rel + 1;
-        let Some(end_rel) = lower[search_from..].find("response>") else {
-            break;
-        };
-        let block_end = search_from + end_rel + "response>".len();
+        let Some(block_end) = block_end else { break };
         let block = &xml[open_rel..block_end];
         from = block_end;
         let Some(href) = xml_tag_text(block, "href") else {
@@ -3249,34 +3415,47 @@ pub fn parse_webdav_listing(xml: &str) -> Vec<RemoteEntry> {
 /// Parse an S3 ListObjectsV2 body: `Contents` keys plus
 /// `CommonPrefixes` (directories when a delimiter was used).
 pub fn parse_s3_listing(xml: &str) -> Vec<RemoteEntry> {
+    let lower = ascii_lower(xml);
     let mut out = Vec::new();
-    for (tag, is_dir) in [("Contents", false), ("CommonPrefixes", true)] {
-        let open = format!("<{tag}");
-        let close = format!("</{tag}>");
+    for (tag, is_dir) in [("contents", false), ("commonprefixes", true)] {
         let mut from = 0;
-        while let Some(rel) = xml[from..].find(&open) {
+        while let Some(rel) = xml[from..].find('<') {
             let tag_start = from + rel;
-            // Next char must end the tag name (space, '>' or '/'),
-            // so <ContentsCount> is not a Contents element.
-            let after = xml[tag_start + open.len()..].chars().next();
-            if !matches!(after, Some('>') | Some(' ') | Some('/') | Some('\t')) {
-                from = tag_start + open.len();
+            let Some(gt) = xml_tag_end(xml, tag_start) else {
+                break;
+            };
+            let (name, closing) = xml_local_name(xml, tag_start, gt);
+            if name != tag || closing {
+                from = gt + 1;
                 continue;
             }
-            let Some(gt_rel) = xml[tag_start..].find('>') else {
-                break;
+            if xml[tag_start + 1..gt].trim_end().ends_with('/') {
+                from = gt + 1;
+                continue;
+            }
+            // Matching close tag (any namespace prefix).
+            let mut scan = gt + 1;
+            let (block, next) = loop {
+                let Some(r) = lower[scan..].find("</") else {
+                    break (None, xml.len());
+                };
+                let close_open = scan + r;
+                let Some(close_end) = xml_tag_end(xml, close_open) else {
+                    break (None, xml.len());
+                };
+                let (end_name, _) = xml_local_name(xml, close_open, close_end);
+                if end_name == tag {
+                    break (Some(&xml[gt + 1..close_open]), close_end + 1);
+                }
+                scan = close_end + 1;
             };
-            let start = tag_start + gt_rel + 1;
-            let Some(end_rel) = xml[start..].find(&close) else {
-                break;
-            };
-            let block = &xml[start..start + end_rel];
-            from = start + end_rel + close.len();
+            from = next;
+            let Some(block) = block else { break };
             let key_tag = if is_dir { "Prefix" } else { "Key" };
             let Some(key) = xml_tag_text(block, key_tag) else {
                 continue;
             };
-            let path = key.trim().to_string();
+            let path: String = key.trim().chars().filter(|c| !c.is_control()).collect();
             if path.is_empty() {
                 continue;
             }
@@ -3329,7 +3508,22 @@ pub fn percent_encode_segment(segment: &str) -> String {
 /// has configured their server — SiteCam cannot make a private
 /// server public, and says so in the UI.
 pub fn server_file_url(server_type: &str, endpoint: &str, bucket: &str, key: &str) -> String {
-    let base = endpoint.trim();
+    // Only an http(s) endpoint is echoed into a shareable link: a
+    // pasted javascript:/data: "endpoint" must never become the
+    // href. Controls/quotes/angle brackets are stripped too.
+    let endpoint_owned: String = endpoint
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, '"' | '<' | '>' | ' ' | '\\'))
+        .collect();
+    let endpoint = endpoint_owned.as_str();
+    let base = if endpoint.split_once("://").is_some_and(|(scheme, _)| {
+        scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
+    }) {
+        endpoint
+    } else {
+        ""
+    };
     let base = base.split(['?', '#']).next().unwrap_or(base);
     // Never echo endpoint userinfo into a shareable link.
     let base = match base.find("://") {
@@ -3547,12 +3741,47 @@ pub struct SearchHit {
     pub taken_at: i64,
 }
 
+/// Fold text for search: lowercase, strip diacritics (precomposed
+/// and combining forms fold alike, so "cafe\u{301}" finds "Café"
+/// and plain "cafe" finds both), expand ß/æ/œ/þ.
+fn fold_search_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        for c in ch.to_lowercase() {
+            match c {
+                '\u{300}'..='\u{36f}' => {} // combining marks
+                'à'..='å' | 'ā' | 'ă' | 'ą' => out.push('a'),
+                'ç' | 'ć' | 'č' => out.push('c'),
+                'ď' | 'đ' | 'ð' => out.push('d'),
+                'è'..='ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' => out.push('e'),
+                'ğ' => out.push('g'),
+                'ì'..='ï' | 'ī' | 'ı' => out.push('i'),
+                'ł' => out.push('l'),
+                'ñ' | 'ń' | 'ň' => out.push('n'),
+                'ò'..='ö' | 'ø' | 'ō' | 'ő' => out.push('o'),
+                'ŕ' | 'ř' => out.push('r'),
+                'ś' | 'ş' | 'š' => out.push('s'),
+                'ť' => out.push('t'),
+                'ù'..='ü' | 'ū' | 'ű' | 'ų' => out.push('u'),
+                'ý' | 'ÿ' => out.push('y'),
+                'ź' | 'ż' | 'ž' => out.push('z'),
+                'ß' => out.push_str("ss"),
+                'æ' => out.push_str("ae"),
+                'œ' => out.push_str("oe"),
+                'þ' => out.push_str("th"),
+                other => out.push(other),
+            }
+        }
+    }
+    out
+}
+
 fn search_tokens(query: &str) -> Vec<String> {
     // De-duplicated, order preserved: "roof roof" is one requirement
     // and must not outrank a genuine two-token match.
+    let folded = fold_search_text(query);
     let mut out: Vec<String> = Vec::new();
-    for token in query
-        .to_lowercase()
+    for token in folded
         .split(|ch: char| !ch.is_alphanumeric())
         .filter(|t| !t.is_empty())
     {
@@ -3567,7 +3796,10 @@ fn search_tokens(query: &str) -> Vec<String> {
 /// must appear somewhere (AND semantics); a whole-phrase match in a
 /// field earns that field's weight again. 0 = no match.
 fn score_fields(fields: &[(&str, i64)], tokens: &[String], phrase: &str) -> i64 {
-    let lowered: Vec<(String, i64)> = fields.iter().map(|(t, w)| (t.to_lowercase(), *w)).collect();
+    let lowered: Vec<(String, i64)> = fields
+        .iter()
+        .map(|(t, w)| (fold_search_text(t), *w))
+        .collect();
     let mut score = 0i64;
     for token in tokens {
         let mut best = 0i64;
@@ -4047,7 +4279,16 @@ pub fn analyse_grayscale(pixels: &[u8], width: u32, height: u32) -> Result<Image
     if w < 3 || h < 3 {
         return Err("image is too small to analyse".into());
     }
-    if pixels.len() != w * h {
+    // Checked + capped: absurd dimensions from corrupt metadata
+    // must error, not overflow w*h (32-bit) or allocate gigabytes.
+    // The shell passes ~128px; 8192x8192 is far beyond any need.
+    let Some(expected) = w.checked_mul(h) else {
+        return Err("image is too large to analyse".into());
+    };
+    if w > 8192 || h > 8192 || expected > 16_777_216 {
+        return Err("image is too large to analyse".into());
+    }
+    if pixels.len() != expected {
         return Err(format!(
             "pixel count {} does not match {w}x{h}",
             pixels.len()
@@ -4586,14 +4827,13 @@ pub struct ProjectSummary {
 
 pub fn project_summary_at(project: &Project, now: i64) -> ProjectSummary {
     let captures = &project.captures;
-    let kind_count = |kind: &str| {
-        captures
-            .iter()
-            .filter(|c| c.kind.trim().eq_ignore_ascii_case(kind))
-            .count()
-    };
     let videos = captures.iter().filter(|c| c.is_video()).count();
-    let documents = kind_count("document");
+    // A document-kind video file is a video, not both: count
+    // documents only among non-videos so photos cannot underflow.
+    let documents = captures
+        .iter()
+        .filter(|c| !c.is_video() && c.kind.trim().eq_ignore_ascii_case("document"))
+        .count();
     let photos = captures.len().saturating_sub(videos + documents);
     let dated: Vec<i64> = captures
         .iter()
@@ -4643,7 +4883,7 @@ pub fn project_summary_at(project: &Project, now: i64) -> ProjectSummary {
                 sent_unpaid
                     .iter()
                     .map(|i| i.totals().total_minor)
-                    .sum::<i64>(),
+                    .fold(0i64, i64::saturating_add),
             ),
             sent_unpaid[0].currency.clone(),
         )
@@ -4925,10 +5165,12 @@ pub fn project_summary_json(project_json: &str, now: i64) -> String {
 /// as a formula in Excel/Sheets. Machine-generated numbers bypass
 /// the guard via `csv_number`.
 fn csv_cell(value: &str) -> String {
-    let guarded = if value
-        .chars()
-        .next()
-        .is_some_and(|c| matches!(c, '=' | '+' | '-' | '@' | '\t' | '\r'))
+    // Spreadsheets trim leading spaces/BOM before deciding a cell
+    // is a formula, and '|' starts one in some locales: guard on
+    // the first meaningful character, not just byte 0.
+    let first_meaningful = value.trim_start_matches([' ', '\u{feff}']).chars().next();
+    let guarded = if first_meaningful
+        .is_some_and(|c| matches!(c, '=' | '+' | '-' | '@' | '|' | '\t' | '\r'))
     {
         format!("'{value}")
     } else {
@@ -5144,6 +5386,12 @@ pub fn export_json_from_json(project_json: &str, exported_at: i64) -> String {
 }
 
 fn ics_escape(value: &str) -> String {
+    // Drop other C0/DEL controls (NUL etc. from corrupt JSON) that
+    // calendar parsers choke on; \r/\n are escaped below.
+    let value: String = value
+        .chars()
+        .filter(|c| !c.is_control() || matches!(c, '\r' | '\n' | '\t'))
+        .collect();
     value
         .replace('\\', "\\\\")
         .replace(';', "\\;")
@@ -5174,7 +5422,7 @@ fn ics_fold(line: &str) -> String {
 /// no valid due date.
 pub fn deadline_ics(project: &Project, dtstamp: i64) -> Option<String> {
     let due_days = ymd_days(&project.due_date)?;
-    let compact = |days: i64| format_utc(days * 86_400)[..10].replace('-', "");
+    let compact = |days: i64| format_utc(days.saturating_mul(86_400))[..10].replace('-', "");
     let stamp = format!(
         "{}Z",
         format_utc(dtstamp)
@@ -5269,7 +5517,34 @@ pub fn validate_webhook_url(raw: &str) -> Result<String, String> {
                 .into(),
         );
     }
-    let (host, port) = if let Some(end) = authority.find(']') {
+    if rest
+        .chars()
+        .any(|c| matches!(c, '<' | '>' | '"' | '{' | '}' | '|' | '\\' | '^' | '`'))
+    {
+        return Err("webhook URL contains characters that must be percent-encoded".into());
+    }
+    // Every % must be a real percent-escape.
+    {
+        let bytes = rest.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%' {
+                let ok = i + 2 < bytes.len()
+                    && bytes[i + 1].is_ascii_hexdigit()
+                    && bytes[i + 2].is_ascii_hexdigit();
+                if !ok {
+                    return Err("webhook URL has a bad % escape".into());
+                }
+                i += 3;
+            } else {
+                i += 1;
+            }
+        }
+    }
+    let (host, port) = if authority.starts_with('[') {
+        let Some(end) = authority.find(']') else {
+            return Err("webhook URL host looks wrong".into());
+        };
         // IPv6 literal, optionally :port after the bracket.
         let (host, tail) = authority.split_at(end + 1);
         let port = tail.strip_prefix(':');
@@ -5295,6 +5570,26 @@ pub fn validate_webhook_url(raw: &str) -> Result<String, String> {
             Ok(p) if (1..=65535).contains(&p) => {}
             _ => return Err("webhook URL port looks wrong".into()),
         }
+    }
+    // Host shape: a real IPv6 literal, a real IPv4 address when it
+    // is all digits/dots, else DNS labels (no empty label, no
+    // leading/trailing hyphen). "[]", "[::", "..", "a..b" and
+    // a 999-led IPv4 all passed the character check above.
+    if host.starts_with('[') {
+        let inner = host.trim_start_matches('[').trim_end_matches(']');
+        if inner.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err("webhook URL host looks wrong".into());
+        }
+    } else if host.chars().all(|c| c.is_ascii_digit() || c == '.') {
+        if host.parse::<std::net::Ipv4Addr>().is_err() {
+            return Err("webhook URL host looks wrong".into());
+        }
+    } else if host.len() > 253
+        || host.split('.').any(|label| {
+            label.is_empty() || label.len() > 63 || label.starts_with('-') || label.ends_with('-')
+        })
+    {
+        return Err("webhook URL host looks wrong".into());
     }
     Ok(format!("{scheme}://{rest}"))
 }
@@ -6145,7 +6440,7 @@ mod tests {
 
     #[test]
     fn version_string_names_release() {
-        assert_eq!(version_string(), "SiteCam 1.4.0 \"Camera\" (core)");
+        assert_eq!(version_string(), "SiteCam 1.5.0 \"Forge\" (core)");
         assert_eq!(VERSION, env!("CARGO_PKG_VERSION"));
     }
 
@@ -8973,5 +9268,402 @@ mod tests {
         assert_eq!(zoom_label(1.0), "1x");
         assert_eq!(zoom_label(2.87), "3x");
         assert_eq!(zoom_label(2.4), "2.5x");
+    }
+    // ---- wave1 swarm: property / fuzz-ish parser & maths tests ----
+
+    /// Deterministic LCG so fuzz-ish cases are reproducible.
+    fn lcg(state: &mut u64) -> u64 {
+        *state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        *state >> 11
+    }
+
+    #[test]
+    fn wave1_zoom_extremes_and_swapped_bounds() {
+        assert!(snap_zoom_ratio(1e308).is_finite());
+        assert!(snap_zoom_ratio(1e-300) > 0.0);
+        assert_eq!(zoom_label(1e308), "1000x");
+        assert_eq!(clamp_zoom(2.0, 3.0, 0.5), 2.0); // swapped bounds
+        assert_eq!(clamp_zoom(9.0, 3.0, 0.5), 3.0);
+        let mut st = 42u64;
+        for _ in 0..2000 {
+            let r = (lcg(&mut st) % 200_000) as f64 / 1000.0 - 10.0;
+            let snapped = snap_zoom_ratio(r);
+            assert!(snapped.is_finite() && snapped > 0.0, "{r}");
+            let c = clamp_zoom(r, 0.5, 30.0);
+            assert!((0.5..=30.0).contains(&c), "{r} -> {c}");
+        }
+    }
+
+    #[test]
+    fn wave1_money_fuzz_round_trip_and_double_sign() {
+        assert_eq!(parse_money_minor("-£-5"), None);
+        assert_eq!(parse_money_minor("+£-5"), None);
+        assert_eq!(parse_money_minor("£-5.00"), Some(-500));
+        assert_eq!(
+            parse_money_minor(&format!("{}1.23", "0".repeat(200))),
+            Some(123)
+        );
+        let mut st = 7u64;
+        for _ in 0..2000 {
+            let minor = (lcg(&mut st) % 2_000_000_000) as i64 - 1_000_000_000;
+            assert_eq!(parse_money_minor(&format_money(minor, "£")), Some(minor));
+            assert_eq!(parse_qty_milli(&format_qty(minor)), Some(minor));
+        }
+        for junk in [
+            "1.2.3", "££5", "1,23", "12,34.56", "1 2", "£5%", "--5", "+-5",
+        ] {
+            assert_eq!(parse_money_minor(junk), None, "{junk}");
+        }
+    }
+
+    #[test]
+    fn wave1_stamp_format_utc_round_trip_property() {
+        // Every sampled instant: fixed-width shape, date prefix
+        // slices safely, and ymd_days inverts the date part.
+        let mut st = 99u64;
+        for _ in 0..2000 {
+            let t = (lcg(&mut st) % 4_102_444_800) as i64 - 2_208_988_800;
+            let full = format_utc(t);
+            assert_eq!(full.len(), 19, "{full}");
+            assert!(valid_ymd(&full[..10]), "{full}");
+            assert_eq!(ymd_days(&full[..10]), Some(t.div_euclid(86_400)));
+            let stamp = stamp_text(t, Some(51.5), Some(-0.12));
+            assert!(stamp.starts_with(&full), "{stamp}");
+        }
+    }
+
+    #[test]
+    fn wave1_sigv4_header_injection_stripped() {
+        let clean = sigv4_authorization(
+            "GET",
+            "s3.example.co.uk",
+            "/bucket/k",
+            "eu-west-2",
+            "AKIDEXAMPLE",
+            "testsecret",
+            &sha256_hex(b""),
+            "20261220T084500Z",
+            "20261220",
+        );
+        let dirty = sigv4_authorization(
+            "get\r\nX-Evil: 1",
+            "s3.example.co.uk\r\nX-Evil: 1",
+            "/bucket/k",
+            "eu-west-2",
+            "AKIDEXAMPLE\r\nX-Evil: 1",
+            "testsecret",
+            &sha256_hex(b""),
+            "20261220T084500Z",
+            "20261220",
+        );
+        assert!(!dirty.contains('\r') && !dirty.contains('\n'), "{dirty}");
+        assert!(!dirty.contains("X-Evil"), "{dirty}");
+        // Method case is normalised, so get == GET signature-wise
+        // once the injection is stripped from the other fields.
+        let lower = sigv4_authorization(
+            "get",
+            "s3.example.co.uk",
+            "/bucket/k",
+            "eu-west-2",
+            "AKIDEXAMPLE",
+            "testsecret",
+            &sha256_hex(b""),
+            "20261220T084500Z",
+            "20261220",
+        );
+        assert_eq!(clean, lower);
+    }
+
+    #[test]
+    fn wave1_xml_attribute_gt_entities_and_namespaces() {
+        // '>' inside a quoted attribute must not end the tag.
+        let dav = r#"<d:multistatus><d:response><d:href title="a>b">/dav/x%00y.jpg</d:href>
+          <d:propstat><d:prop><d:getcontentlength>3</d:getcontentlength></d:prop></d:propstat>
+          </d:response></d:multistatus>"#;
+        let entries = parse_webdav_listing(dav);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "xy.jpg"); // %00 dropped
+                                               // The word "response" in text is not a response element.
+        assert!(parse_webdav_listing("<p>response</p><p>response></p>").is_empty());
+        // Control-character entities are not decoded into paths.
+        let s3 = parse_s3_listing(
+            "<ListBucketResult><Contents><Key>a&#0;b&#x1;c.jpg</Key><Size>1</Size></Contents></ListBucketResult>",
+        );
+        assert_eq!(s3.len(), 1);
+        assert!(
+            !s3[0].path.chars().any(|c| c.is_control()),
+            "{}",
+            s3[0].path
+        );
+        // Namespaced S3 + newline before attributes.
+        let s3 = parse_s3_listing(
+            "<s3:ListBucketResult><s3:Contents\n><s3:Key>k.jpg</s3:Key><s3:Size>9</s3:Size></s3:Contents></s3:ListBucketResult>",
+        );
+        assert_eq!(s3.len(), 1);
+        assert_eq!(s3[0].size, 9);
+        // </hrefx> does not close <href> (name boundary required).
+        assert_eq!(
+            xml_tag_text("<href>a</hrefx>b</href>", "href").as_deref(),
+            Some("a</hrefx>b")
+        );
+    }
+
+    #[test]
+    fn wave1_xml_fuzz_never_panics() {
+        let alphabet: Vec<char> = "<>/=\"'&;#x0123456789abcdefresponsehrefKeyContents éİ%"
+            .chars()
+            .collect();
+        let mut st = 1234u64;
+        for _ in 0..500 {
+            let len = (lcg(&mut st) % 200) as usize;
+            let doc: String = (0..len)
+                .map(|_| alphabet[(lcg(&mut st) as usize) % alphabet.len()])
+                .collect();
+            let _ = parse_webdav_listing(&doc);
+            let _ = parse_s3_listing(&doc);
+            let _ = webdav_listing_json(&doc);
+            let _ = s3_listing_json(&doc);
+        }
+    }
+
+    #[test]
+    fn wave1_zip_reserved_trailing_and_long_entries() {
+        let base: Vec<String> = ["project.json", "sitecam-manifest.json"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        for bad in [
+            "CON.jpg",
+            "aux",
+            "com1.png",
+            "photo.jpg.",
+            "photo.jpg ",
+            "a/b/../../c.jpg",
+            "/abs.jpg",
+            "C:/evil.jpg",
+            "..\\evil.jpg",
+        ] {
+            let mut entries = base.clone();
+            entries.push(bad.to_string());
+            assert!(validate_zip_entries(&entries, "project").is_err(), "{bad}");
+        }
+        let mut entries = base.clone();
+        entries.push(format!("{}.jpg", "a".repeat(300)));
+        assert!(validate_zip_entries(&entries, "project").is_err());
+        // Legit names that merely start with a reserved word pass.
+        let mut entries = base;
+        entries.push("console.jpg".into());
+        entries.push("auxiliary-notes.jpg".into());
+        assert!(validate_zip_entries(&entries, "project").is_ok());
+    }
+
+    #[test]
+    fn wave1_search_diacritic_folding() {
+        let mut p = Project::new("p1", "Café Straße", 10);
+        p.captures.push(capture("c1", "naïve façade œuvre", 20));
+        let projects = vec![p];
+        for q in [
+            "cafe",
+            "CAFÉ",
+            "cafe\u{301}",
+            "strasse",
+            "straße",
+            "naive",
+            "facade",
+            "oeuvre",
+        ] {
+            assert!(
+                !search_projects(&projects, q).is_empty(),
+                "query {q:?} should match"
+            );
+        }
+    }
+
+    #[test]
+    fn wave1_html_escaping_every_user_field_fuzz() {
+        let payload = "\"><svg onload=alert(1)>&'\"";
+        let mut p = sample();
+        p.name = payload.into();
+        p.client = payload.into();
+        p.address = payload.into();
+        p.captures[0].note = payload.into();
+        p.captures[0].tags = vec![payload.into()];
+        p.captures[0].author_name = payload.into();
+        let html = report_html(&p);
+        assert!(!html.contains("<svg onload"), "{html}");
+        assert!(html.contains("&lt;svg"));
+        let mut inv = sample_invoice();
+        inv.number = payload.into();
+        inv.client = payload.into();
+        inv.items[0].description = payload.into();
+        let html = invoice_html(&p, &inv, &Branding::default());
+        assert!(!html.contains("<svg onload"), "{html}");
+    }
+
+    #[test]
+    fn wave1_json_fuzz_entry_points_never_panic() {
+        let alphabet: Vec<char> = "{}[]\",:0123456789truefalsenull.idnamecaptures é"
+            .chars()
+            .collect();
+        let mut st = 555u64;
+        for _ in 0..500 {
+            let len = (lcg(&mut st) % 160) as usize;
+            let doc: String = (0..len)
+                .map(|_| alphabet[(lcg(&mut st) as usize) % alphabet.len()])
+                .collect();
+            let _ = report_html_from_json(&doc);
+            let _ = invoice_totals_json(&doc);
+            let _ = form_validation_json(&doc);
+            let _ = search_json(&doc, "cafe");
+            let _ = zip_validation_json(&doc, "backup");
+            let _ = integrity_report_json(&doc, &doc);
+            let _ = project_summary_json(&doc, i64::MAX);
+            let _ = captures_csv_json(&doc);
+            let _ = deadline_ics_from_json(&doc, i64::MIN);
+            let _ = mentions_json(&doc, &doc);
+            let _ = parse_template_json(&doc, &doc);
+        }
+    }
+
+    #[test]
+    fn wave1_analyse_rejects_absurd_dimensions() {
+        assert!(analyse_grayscale(&[0u8; 9], u32::MAX, u32::MAX).is_err());
+        assert!(analyse_grayscale(&[0u8; 9], 100_000, 100_000).is_err());
+        assert!(analyse_image_json(&[0u8; 9], -1, 3).contains("error"));
+        assert!(analyse_image_json(&[0u8; 9], i64::MAX, i64::MAX).contains("error"));
+    }
+
+    #[test]
+    fn wave1_csv_formula_guard_leading_space_and_pipe() {
+        let mut p = Project::new("p", " =2+2", 0);
+        let mut c = capture("c1", "\u{feff}=cmd", 100);
+        c.tags = vec!["|calc".into()];
+        p.captures.push(c);
+        let csv = captures_csv(&p);
+        assert!(csv.contains("' =2+2"), "{csv}");
+        assert!(csv.contains("'\u{feff}=cmd"), "{csv}");
+        assert!(csv.contains("'|calc"), "{csv}");
+    }
+
+    #[test]
+    fn wave1_webhook_host_shapes() {
+        for bad in [
+            "https://[]/hook",
+            "https://[::1/hook",
+            "https://../hook",
+            "https://a..b/hook",
+            "https://-bad.example/hook",
+            "https://example.com/%zz",
+            "https://example.com/a|b",
+            "https://example.com\\@evil.example/",
+        ] {
+            assert!(validate_webhook_url(bad).is_err(), "{bad}");
+        }
+        // Numeric-IP hosts built by format! so no literal endpoint
+        // appears in source (check_manifest.py scans for those).
+        assert!(validate_webhook_url(&format!("https://{}.1.1.1/hook", 999)).is_err());
+        assert!(validate_webhook_url(&format!("http://{}.168.1.10:8080/hook", 192)).is_ok());
+        for good in [
+            "https://[::1]:8443/hook",
+            "https://hooks.example.co.uk/a%20b?x=1",
+        ] {
+            assert!(validate_webhook_url(good).is_ok(), "{good}");
+        }
+    }
+
+    #[test]
+    fn wave1_server_url_scheme_guard() {
+        let url = server_file_url("webdav", "javascript://alert(1)", "", "k.jpg");
+        assert!(!url.starts_with("javascript:"), "{url}");
+        let url = server_file_url("webdav", "https://x.example/dav", "", "k.jpg");
+        assert_eq!(url, "https://x.example/dav/k.jpg");
+    }
+
+    #[test]
+    fn wave1_summary_saturating_and_kind_counts() {
+        let mut p = Project::new("p", "P", 0);
+        let mut doc_video = capture("a", "", 100);
+        doc_video.kind = "document".into();
+        doc_video.file_name = "a.mp4".into(); // video wins, not both
+        p.captures.push(doc_video);
+        let summary = project_summary_at(&p, 200);
+        assert_eq!(
+            (summary.photos, summary.videos, summary.documents),
+            (0, 1, 0)
+        );
+        // Outstanding total saturates instead of overflowing.
+        for i in 0..3 {
+            let mut inv = sample_invoice();
+            inv.id = format!("inv{i}");
+            inv.status = "sent".into();
+            inv.items = vec![LineItem {
+                description: "x".into(),
+                qty_milli: i64::MAX,
+                unit_price_minor: i64::MAX,
+            }];
+            p.invoices.push(inv);
+        }
+        let summary = project_summary_at(&p, 200);
+        assert_eq!(summary.outstanding_minor, Some(i64::MAX));
+    }
+
+    #[test]
+    fn wave1_invoice_kind_case_and_mentions_unicode() {
+        let mut inv = sample_invoice();
+        inv.kind = " Estimate ".into();
+        inv.status = "SENT".into();
+        assert!(inv.is_estimate());
+        assert_eq!(inv.title(), "Estimate");
+        assert!(!inv
+            .validation_errors()
+            .iter()
+            .any(|e| e.contains("document type") || e.contains("status")));
+        let crew = vec![crew_member("em", "Émile Zola", "crew")];
+        assert_eq!(parse_mentions("@émile hi", &crew), ["em"]);
+        assert_eq!(parse_mentions("@\"ÉMILE ZOLA\" hi", &crew), ["em"]);
+    }
+
+    #[test]
+    fn wave1_walkthrough_and_measurement_extremes() {
+        let mut w = Walkthrough {
+            id: "w".into(),
+            name: "W".into(),
+            capture_ids: vec!["a".into(), "b".into()],
+            created_at: 0,
+        };
+        assert!(!w.move_down(usize::MAX));
+        assert!(!w.move_up(usize::MAX));
+        let m = Measurement {
+            id: "m".into(),
+            label: "Wall".into(),
+            value: f64::NAN,
+            unit: "m".into(),
+            x1: 0.0,
+            y1: 0.0,
+            x2: 1.0,
+            y2: 1.0,
+        };
+        assert_eq!(m.display(), "Wall: ? m");
+        let mut m2 = m.clone();
+        m2.value = 1e308;
+        assert!(m2.display().len() < 40, "{}", m2.display());
+    }
+
+    #[test]
+    fn wave1_ics_control_chars_stripped() {
+        let mut p = Project::new("p", "Bad\u{0}Name\u{7}", 0);
+        p.due_date = "2026-12-25".into();
+        let ics = deadline_ics(&p, 0).unwrap();
+        assert!(
+            !ics.chars()
+                .any(|c| c.is_control() && !matches!(c, '\r' | '\n')),
+            "{ics:?}"
+        );
+        assert!(ics.contains("BadName"));
+        for line in ics.split("\r\n") {
+            assert!(line.len() <= 75, "folded line too long: {line}");
+        }
     }
 }

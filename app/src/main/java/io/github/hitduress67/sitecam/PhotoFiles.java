@@ -65,8 +65,13 @@ final class PhotoFiles {
      */
     static Bitmap enhanceDocument(Bitmap source) {
         if (source == null || source.isRecycled()) return null;
-        Bitmap out = Bitmap.createBitmap(source.getWidth(), source.getHeight(),
-                Bitmap.Config.ARGB_8888);
+        Bitmap out;
+        try {
+            out = Bitmap.createBitmap(source.getWidth(), source.getHeight(),
+                    Bitmap.Config.ARGB_8888);
+        } catch (OutOfMemoryError e) {
+            return null;
+        }
         Canvas canvas = new Canvas(out);
         Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
         android.graphics.ColorMatrix matrix = new android.graphics.ColorMatrix();
@@ -128,6 +133,17 @@ final class PhotoFiles {
      * may produce an immutable bitmap); check isMutable().
      */
     static Bitmap decodeDownsampled(File file, int maxDim, boolean mutable) {
+        return decodeDownsampled(file, maxDim, mutable, null);
+    }
+
+    /**
+     * As above with a preferred config. RGB_565 halves thumbnail
+     * memory (and doubles how many fit in ThumbCache) for opaque
+     * photos; callers that draw into or save the bitmap must not
+     * use it.
+     */
+    static Bitmap decodeDownsampled(File file, int maxDim, boolean mutable,
+                                    Bitmap.Config config) {
         if (file == null || maxDim <= 0 || !file.exists()) return null;
         BitmapFactory.Options bounds = new BitmapFactory.Options();
         bounds.inJustDecodeBounds = true;
@@ -143,6 +159,19 @@ final class PhotoFiles {
                 && longest / (sample * 2) >= maxDim * 3 / 4) {
             sample *= 2;
         }
+        // Bound total pixels, not just the long side: a near-square
+        // photo could otherwise decode to ~1.5*maxDim on BOTH sides
+        // (3840x3840 = 59 MB at the 2560 markup/document cap, before
+        // the copy those screens make). Halving until the area fits
+        // maxDim^2 keeps a 4:3/16:9 photo at full target size and
+        // only trims square-ish images, which are the OOM risk.
+        long pixelBudget = (long) maxDim * maxDim;
+        while (sample < 1024
+                && (long) (bounds.outWidth / sample)
+                        * (bounds.outHeight / sample) > pixelBudget
+                && longest / (sample * 2) >= maxDim / 2) {
+            sample *= 2;
+        }
         // Under memory pressure a smaller decode beats a crash:
         // retry at half size, then quarter, before giving up.
         for (int attempt = 0; attempt < 3; attempt++) {
@@ -150,10 +179,35 @@ final class PhotoFiles {
                 BitmapFactory.Options opts = new BitmapFactory.Options();
                 opts.inSampleSize = sample << attempt;
                 opts.inMutable = mutable;
+                if (config != null) opts.inPreferredConfig = config;
                 Bitmap bitmap = BitmapFactory.decodeFile(
                         file.getAbsolutePath(), opts);
                 if (bitmap == null) return null;
-                return applyExifOrientation(file, bitmap);
+                bitmap = applyExifOrientation(file, bitmap);
+                // Small targets (thumbnails/PDF cells) can land up to
+                // ~1.5x maxDim from power-of-two sampling: a 500px
+                // thumb in a 360px cell wastes ~1.9x the cache bytes
+                // and draw bandwidth. Scale those exactly; the
+                // transient second bitmap is tiny at this size.
+                // Large targets keep the sampled size (a second
+                // 2048px+ copy is exactly the peak we avoid).
+                int decodedLongest = Math.max(bitmap.getWidth(),
+                        bitmap.getHeight());
+                if (maxDim <= 720 && decodedLongest > maxDim) {
+                    try {
+                        float ratio = (float) maxDim / decodedLongest;
+                        Bitmap scaled = Bitmap.createScaledBitmap(bitmap,
+                                Math.max(1, Math.round(
+                                        bitmap.getWidth() * ratio)),
+                                Math.max(1, Math.round(
+                                        bitmap.getHeight() * ratio)), true);
+                        if (scaled != bitmap) bitmap.recycle();
+                        bitmap = scaled;
+                    } catch (OutOfMemoryError e) {
+                        // Keep the sampled bitmap; it is usable.
+                    }
+                }
+                return bitmap;
             } catch (OutOfMemoryError e) {
                 if (attempt == 2) return null;
             }

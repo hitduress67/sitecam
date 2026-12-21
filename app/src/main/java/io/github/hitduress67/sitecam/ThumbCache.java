@@ -9,7 +9,9 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 
 /**
  * In-memory thumbnail cache (0.6.0) so scrolling/rebuilding the grid
@@ -40,8 +42,16 @@ final class ThumbCache {
                     return Math.max(1, bitmap.getByteCount() / 1024);
                 }
             };
-    private static final ExecutorService POOL =
-            Executors.newFixedThreadPool(3);
+    // Idle threads time out: a fixed pool would keep 3 stacks
+    // resident for the whole process after one grid scroll.
+    private static final ExecutorService POOL = makePool();
+
+    private static ExecutorService makePool() {
+        ThreadPoolExecutor pool = new ThreadPoolExecutor(3, 3,
+                30, TimeUnit.SECONDS, new LinkedBlockingQueue<>());
+        pool.allowCoreThreadTimeOut(true);
+        return pool;
+    }
     private static final Set<String> IN_FLIGHT =
             ConcurrentHashMap.newKeySet();
     /** key -> when its decode last failed (negative cache). */
@@ -103,8 +113,15 @@ final class ThumbCache {
         }
         POOL.execute(() -> {
             try {
+                // Scrolled past while queued: the cell now shows a
+                // different capture, so decoding this one would burn
+                // CPU/battery and evict visible thumbs from the
+                // cache. Skip it; a second cell waiting on the same
+                // key re-requests via poll() once IN_FLIGHT clears.
+                if (!key.equals(view.getTag())) return;
                 Bitmap bitmap = video ? PhotoFiles.videoFrame(file, maxDim)
-                        : PhotoFiles.decodeDownsampled(file, maxDim);
+                        : PhotoFiles.decodeDownsampled(file, maxDim, false,
+                                Bitmap.Config.RGB_565);
                 if (bitmap == null || bitmap.isRecycled()) {
                     rememberFailure(key);
                     return;
@@ -129,7 +146,12 @@ final class ThumbCache {
     }
 
     private static void rememberFailure(String key) {
-        if (FAILED.size() >= MAX_FAILURES) FAILED.clear();
+        if (FAILED.size() >= MAX_FAILURES) {
+            long now = System.currentTimeMillis();
+            FAILED.entrySet().removeIf(
+                    e -> now - e.getValue() > FAILURE_TTL_MS);
+            if (FAILED.size() >= MAX_FAILURES) FAILED.clear();
+        }
         FAILED.put(key, System.currentTimeMillis());
     }
 
@@ -145,9 +167,9 @@ final class ThumbCache {
                 // caption still identifies the capture).
             } else if (!IN_FLIGHT.contains(key)) {
                 loadInto(view, file, maxDim, video);
-            } else if (attempt < 20) {
+            } else if (attempt < 12) {
                 poll(view, file, maxDim, video, key, attempt + 1);
             }
-        }, 150);
+        }, 250);
     }
 }

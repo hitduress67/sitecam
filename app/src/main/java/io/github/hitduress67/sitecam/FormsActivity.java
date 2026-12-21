@@ -195,6 +195,20 @@ public class FormsActivity extends Activity {
             }
             root.addView(Ui.button(this, "+ New custom template",
                     v -> customTemplateDialog()));
+            // Custom templates could be created but never
+            // removed; they piled up in the picker forever.
+            java.util.List<JSONObject> customTemplates =
+                    new ArrayList<>();
+            for (JSONObject t : FormTemplates.all(this)) {
+                if (FormTemplates.isCustom(this, t.optString("id"))) {
+                    customTemplates.add(t);
+                }
+            }
+            if (!customTemplates.isEmpty()) {
+                root.addView(Ui.button(this,
+                        "Delete a custom template…",
+                        v -> deleteTemplateDialog(customTemplates)));
+            }
         }
         JSONArray checklist = project.optJSONArray("checklist");
         if (CrewStore.canWrite(this) && checklist != null
@@ -221,6 +235,41 @@ public class FormsActivity extends Activity {
         new AlertDialog.Builder(this)
                 .setTitle("Choose a template")
                 .setItems(labels, (d, which) -> createForm(templates.get(which)))
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void deleteTemplateDialog(
+            java.util.List<JSONObject> customTemplates) {
+        if (!CrewStore.canWrite(this)) {
+            toast("Client viewer is read-only.");
+            return;
+        }
+        String[] labels = new String[customTemplates.size()];
+        for (int i = 0; i < customTemplates.size(); i++) {
+            labels[i] = customTemplates.get(i).optString("name");
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("Delete which template?")
+                .setItems(labels, (d, which) -> {
+                    JSONObject template = customTemplates.get(which);
+                    new AlertDialog.Builder(this)
+                            .setTitle("Delete template?")
+                            .setMessage("\u201c"
+                                    + template.optString("name")
+                                    + "\u201d will be removed. Forms "
+                                    + "already started from it are "
+                                    + "not affected.")
+                            .setPositiveButton("Delete", (d2, w) -> {
+                                toast(FormTemplates.deleteCustom(
+                                        this, template.optString("id"))
+                                        ? "Template deleted."
+                                        : "Could not delete template.");
+                                showList();
+                            })
+                            .setNegativeButton("Cancel", null)
+                            .show();
+                })
                 .setNegativeButton("Cancel", null)
                 .show();
     }
@@ -323,11 +372,16 @@ public class FormsActivity extends Activity {
                         JSONArray items = new JSONArray();
                         for (int i = 0; i < checklist.length(); i++) {
                             JSONObject item = checklist.optJSONObject(i);
-                            if (item == null) continue;
+                            if (item == null
+                                    || item.optString("label")
+                                            .trim().isEmpty()) {
+                                continue;
+                            }
                             JSONObject def = new JSONObject();
                             def.put("id", item.optString("id",
                                     UUID.randomUUID().toString()));
-                            def.put("label", item.optString("label"));
+                            def.put("label",
+                                    item.optString("label").trim());
                             def.put("kind", "check");
                             def.put("required", false);
                             def.put("required_photo", false);
@@ -480,6 +534,7 @@ public class FormsActivity extends Activity {
                 spinner.setSelection("Yes".equalsIgnoreCase(value) ? 1
                         : "No".equalsIgnoreCase(value) ? 2 : 0);
                 spinner.setEnabled(CrewStore.canWrite(this));
+                final boolean[] firstSelection = {true};
                 spinner.setOnItemSelectedListener(
                         new android.widget.AdapterView
                                 .OnItemSelectedListener() {
@@ -487,6 +542,16 @@ public class FormsActivity extends Activity {
                             public void onItemSelected(
                                     android.widget.AdapterView<?> parent,
                                     View view, int position, long id) {
+                                // The initial callback is Android
+                                // reporting the current value, not
+                                // an edit — planting it as a draft
+                                // made an untouched field look
+                                // changed (and could clear an
+                                // unrecognised stored value).
+                                if (firstSelection[0]) {
+                                    firstSelection[0] = false;
+                                    return;
+                                }
                                 drafts.put(formId + "\u0001" + itemId, options[position]);
                             }
 
@@ -542,6 +607,28 @@ public class FormsActivity extends Activity {
                 if (CrewStore.canWrite(this)) root.addView(
                         Ui.button(this, "Save value", view -> {
                     String value = input.getText().toString().trim();
+                    // Refuse a malformed number/date here and keep
+                    // the draft for fixing, instead of saving it
+                    // and leaving the form permanently invalid.
+                    if (!value.isEmpty() && "number".equals(kind)) {
+                        try {
+                            double parsed = Double.parseDouble(value);
+                            if (!Double.isFinite(parsed)) {
+                                throw new NumberFormatException();
+                            }
+                        } catch (NumberFormatException e) {
+                            toast("\u201c" + item.optString("label")
+                                    + "\u201d must be a number.");
+                            return;
+                        }
+                    }
+                    if (!value.isEmpty() && "date".equals(kind)
+                            && !Integrations.validDueDate(value)) {
+                        toast("\u201c" + item.optString("label")
+                                + "\u201d must be a date "
+                                + "(YYYY-MM-DD).");
+                        return;
+                    }
                     drafts.remove(formId + "\u0001" + itemId);
                     mutateItem(formId, itemId,
                             fresh -> fresh.put("value", value));
@@ -553,9 +640,13 @@ public class FormsActivity extends Activity {
                         JSONArray errs = result.optJSONArray("errors");
                         if (errs != null) {
                             for (int i = 0; i < errs.length(); i++) {
-                                if (errs.optString(i).startsWith(
-                                        item.optString("label")
-                                                + ":")) {
+                                // Core errors read "\"Label\" must
+                                // be a number" — the old
+                                // label+":" prefix never matched,
+                                // so this toast never fired.
+                                if (errs.optString(i).contains(
+                                        "\"" + item.optString("label")
+                                                + "\"")) {
                                     toast(errs.optString(i));
                                     break;
                                 }
@@ -679,7 +770,11 @@ public class FormsActivity extends Activity {
             return;
         }
         List<JSONObject> list = new ArrayList<>();
-        for (int i = captures.length() - 1; i >= 0; i--) {
+        // Cap the picker at the 100 most recent photos: an
+        // unbounded dialog list is unusable (and slow to build)
+        // on a thousand-capture project.
+        for (int i = captures.length() - 1; i >= 0
+                && list.size() < 100; i--) {
             JSONObject c = captures.optJSONObject(i);
             if (c != null && !"video".equals(c.optString("kind"))
                     && ProjectStore.displayFile(this, projectId, c)
@@ -699,7 +794,9 @@ public class FormsActivity extends Activity {
                             : " · " + c.optString("note"));
         }
         new AlertDialog.Builder(this)
-                .setTitle("Pick a capture")
+                .setTitle(captures.length() > list.size()
+                        ? "Pick a capture (100 most recent photos)"
+                        : "Pick a capture")
                 .setItems(labels, (d, which) -> {
                     String captureId = list.get(which).optString("id");
                     mutateItem(formId, itemId, fresh -> {

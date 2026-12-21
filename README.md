@@ -47,14 +47,14 @@ under [Signing](#signing) first (backup, uninstall, install,
 restore), or Android will refuse the update. Common install and
 update problems are covered in [docs/FAQ.md](docs/FAQ.md).
 
-Honest status: 1.4.0 is verified by 95 Rust core tests, Java compile
+Honest status: 1.5.0 is verified by 113 Rust core tests, Java compile
 checks, a clean APK build and CI, plus a full code audit — it has
 **not yet had a full real-device pass** (in-app camera, GPS, sync
 against real servers, background uploads, notifications, biometric
 unlock). Screenshots will be added once that pass is done;
 placeholder images would not be honest.
 
-## What it does (1.4.0)
+## What it does (1.5.0)
 
 - **Stay-in-camera capture** (1.4.0): shoot photo after photo
   without leaving the camera; full-FOV letterboxed preview;

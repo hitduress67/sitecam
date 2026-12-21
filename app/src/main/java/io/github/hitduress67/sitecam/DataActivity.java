@@ -28,11 +28,14 @@ public class DataActivity extends Activity {
     private static final int REQ_BACKUP = 3;
     private static final int REQ_RESTORE = 4;
     private static final int REQ_EXPORT_ALL_CSV = 5;
+    private static final int REQ_EXPORT_ALL_CAPTURES_CSV = 6;
+    private static final int REQ_EXPORT_ALL_JSON = 7;
 
     private String projectId;
     private LinearLayout root;
     private boolean busy;
     private int showGeneration;
+    private Thread workThread;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -75,9 +78,8 @@ public class DataActivity extends Activity {
                 if (canWrite) root.addView(Ui.button(this,
                         "Export this project (.zip)",
                         v -> createDocument(REQ_EXPORT_PROJECT,
-                                "sitecam-" + project.optString("name")
-                                        .replaceAll("[^A-Za-z0-9._-]", "-")
-                                        + ".zip")));
+                                exportFileName(project
+                                        .optString("name")))));
                 if (canWrite) root.addView(Ui.button(this,
                         "🧮 Share captures CSV (spreadsheet)",
                         v -> Integrations.shareCapturesCsv(
@@ -147,6 +149,15 @@ public class DataActivity extends Activity {
                     "🧮 Export all projects CSV (spreadsheet)",
                     v -> createDocument(REQ_EXPORT_ALL_CSV,
                             "sitecam-projects.csv", "text/csv")));
+            root.addView(Ui.button(this,
+                    "🧮 Export all captures CSV (every project)",
+                    v -> createDocument(REQ_EXPORT_ALL_CAPTURES_CSV,
+                            "sitecam-all-captures.csv", "text/csv")));
+            root.addView(Ui.button(this,
+                    "🗂 Export all projects JSON (other tools)",
+                    v -> createDocument(REQ_EXPORT_ALL_JSON,
+                            "sitecam-all-projects.json",
+                            "application/json")));
         } else if (canWrite) {
             root.addView(Ui.text(this,
                     "Import, full backup and restore need an admin "
@@ -247,6 +258,20 @@ public class DataActivity extends Activity {
                 .show();
     }
 
+    /** SAF title for a project zip: sanitised and length-capped
+     *  (a very long project name made some file pickers reject
+     *  the suggested name outright). */
+    private static String exportFileName(String projectName) {
+        String stem = projectName == null ? ""
+                : projectName.replaceAll("[^A-Za-z0-9._-]", "-")
+                        .replaceAll("^-+|-+$", "");
+        if (stem.isEmpty() || stem.replace(".", "").isEmpty()) {
+            stem = "project";
+        }
+        if (stem.length() > 60) stem = stem.substring(0, 60);
+        return "sitecam-" + stem + ".zip";
+    }
+
     private interface Work {
         String run() throws Exception;
     }
@@ -259,10 +284,23 @@ public class DataActivity extends Activity {
         }
         busy = true;
         // A spinner that stays until the result dialog, not a
-        // toast that vanishes mid-backup.
+        // toast that vanishes mid-backup. Back cancels: the
+        // worker thread is interrupted and BackupManager /
+        // Integrations check that at every chunk boundary
+        // (restore's commit phase deliberately ignores it, so a
+        // cancel can never half-apply a restore).
         android.app.AlertDialog progress = Ui.progressDialog(this,
-                busyText, "Working… please keep SiteCam open.");
-        new Thread(() -> {
+                busyText, "Working… please keep SiteCam open. "
+                        + "Press Back to cancel.");
+        progress.setCancelable(true);
+        progress.setCanceledOnTouchOutside(false);
+        progress.setOnCancelListener(d -> {
+            Thread t = workThread;
+            if (t != null) t.interrupt();
+            Toast.makeText(this, "Cancelling…",
+                    Toast.LENGTH_SHORT).show();
+        });
+        workThread = new Thread(() -> {
             String message;
             try {
                 message = work.run();
@@ -274,6 +312,8 @@ public class DataActivity extends Activity {
             String result = message;
             runOnUiThread(() -> {
                 busy = false;
+                workThread = null;
+                progress.setOnCancelListener(null);
                 progress.dismiss();
                 if (isFinishing() || isDestroyed()) return;
                 new AlertDialog.Builder(this)
@@ -282,7 +322,8 @@ public class DataActivity extends Activity {
                         .show();
                 show();
             });
-        }).start();
+        });
+        workThread.start();
     }
 
     private void createDocument(int request, String fileName) {
@@ -337,7 +378,9 @@ public class DataActivity extends Activity {
         if ((requestCode == REQ_IMPORT_PROJECT
                 || requestCode == REQ_BACKUP
                 || requestCode == REQ_RESTORE
-                || requestCode == REQ_EXPORT_ALL_CSV) && !admin) {
+                || requestCode == REQ_EXPORT_ALL_CSV
+                || requestCode == REQ_EXPORT_ALL_CAPTURES_CSV
+                || requestCode == REQ_EXPORT_ALL_JSON) && !admin) {
             Toast.makeText(this, "That needs an admin profile.",
                     Toast.LENGTH_LONG).show();
             show();
@@ -382,6 +425,37 @@ public class DataActivity extends Activity {
                                 java.nio.charset.StandardCharsets.UTF_8));
                     }
                     return "All-projects CSV exported.";
+                });
+                break;
+            case REQ_EXPORT_ALL_CAPTURES_CSV:
+                runAsync("Exporting…", () -> {
+                    try (java.io.OutputStream out = getContentResolver()
+                            .openOutputStream(uri, "wt")) {
+                        if (out == null) {
+                            throw new Exception(
+                                    "Could not open that file.");
+                        }
+                        int rows = Integrations
+                                .writeAllCapturesCsv(this, out);
+                        return "All-captures CSV exported (" + rows
+                                + " capture row(s) across every "
+                                + "project).";
+                    }
+                });
+                break;
+            case REQ_EXPORT_ALL_JSON:
+                runAsync("Exporting…", () -> {
+                    try (java.io.OutputStream out = getContentResolver()
+                            .openOutputStream(uri, "wt")) {
+                        if (out == null) {
+                            throw new Exception(
+                                    "Could not open that file.");
+                        }
+                        int count = Integrations
+                                .writeAllProjectsJson(this, out);
+                        return "All-projects JSON exported ("
+                                + count + " project(s)).";
+                    }
                 });
                 break;
             default:

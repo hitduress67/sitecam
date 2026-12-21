@@ -44,7 +44,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             core/target
-          key: cargo-host-${{ hashFiles('core/Cargo.lock') }}
+          key: cargo-host-${{ hashFiles('core/Cargo.lock', 'core/Cargo.toml') }}
           restore-keys: cargo-host-
       - name: Format check
         run: cargo fmt --manifest-path core/Cargo.toml -- --check
@@ -52,6 +52,12 @@ jobs:
         run: cargo clippy --manifest-path core/Cargo.toml --all-targets -- -D warnings
       - name: Core unit tests
         run: cargo test --manifest-path core/Cargo.toml
+      # Release profile on main only: overflow/saturating behaviour
+      # differs from debug, and main may be the release build. PRs
+      # skip it to stay fast.
+      - name: Core unit tests (release profile)
+        if: github.event_name == 'push'
+        run: cargo test --release --manifest-path core/Cargo.toml
 
   apk:
     runs-on: ubuntu-latest
@@ -72,7 +78,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             core/target
-          key: cargo-android-${{ hashFiles('core/Cargo.lock') }}
+          key: cargo-android-${{ hashFiles('core/Cargo.lock', 'core/Cargo.toml') }}
           restore-keys: cargo-android-
       - name: Build APK (permanent release signing when secrets present)
         env:

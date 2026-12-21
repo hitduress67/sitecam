@@ -145,21 +145,41 @@ final class Integrations {
         }
     }
 
-    /** Send a test webhook now; returns null or an error message. */
+    /** Send a test webhook now; returns null or an error message.
+     *  Single attempt: the user is waiting for the verdict. */
     static String sendTestWebhook(Context context) {
         if (!webhookConfigured(context)) {
             return "No webhook URL is saved yet.";
         }
         return deliver(context, EVENT_TEST, "", "",
                 "SiteCam test webhook — if you can read this, "
-                        + "your endpoint works.", "");
+                        + "your endpoint works.", "", 1);
     }
 
-    /** POST the core-built request. Null on 2xx, else the problem. */
     private static String deliver(Context context, String event,
                                   String projectId, String projectName,
                                   String detail, String fileName) {
-        HttpURLConnection conn = null;
+        return deliver(context, event, projectId, projectName,
+                detail, fileName, 3);
+    }
+
+    /**
+     * POST the core-built request, retrying transient failures
+     * (network errors, HTTP 429/5xx) with backoff. The request —
+     * body, timestamp, delivery id and signature — is built ONCE
+     * and reused verbatim, so a receiver de-duplicating on
+     * X-SiteCam-Delivery sees one delivery, not three. 4xx other
+     * than 429 is a configuration error and is not retried.
+     * Null on 2xx, else the problem.
+     */
+    private static String deliver(Context context, String event,
+                                  String projectId, String projectName,
+                                  String detail, String fileName,
+                                  int maxAttempts) {
+        final String url;
+        final byte[] body;
+        final java.util.Map<String, String> headers =
+                new java.util.LinkedHashMap<>();
         try {
             String requestJson = Native.webhookRequestJson(
                     webhookUrl(context), event,
@@ -173,38 +193,93 @@ final class Integrations {
             if (!request.optBoolean("ok")) {
                 return request.optString("error", "bad webhook request");
             }
-            conn = (HttpURLConnection) new URL(
-                    request.optString("url")).openConnection();
-            conn.setRequestMethod("POST");
-            conn.setConnectTimeout(5_000);
-            conn.setReadTimeout(5_000);
-            // A redirect would re-POST the body (and signature) to
-            // a different host than the user configured.
-            conn.setInstanceFollowRedirects(false);
-            JSONObject headers = request.optJSONObject("headers");
-            if (headers != null) {
-                Iterator<String> names = headers.keys();
+            url = request.optString("url");
+            body = request.optString("body")
+                    .getBytes(StandardCharsets.UTF_8);
+            JSONObject headerJson = request.optJSONObject("headers");
+            if (headerJson != null) {
+                Iterator<String> names = headerJson.keys();
                 while (names.hasNext()) {
                     String name = names.next();
-                    conn.setRequestProperty(name, headers.optString(name));
+                    headers.put(name, headerJson.optString(name));
                 }
             }
-            byte[] body = request.optString("body")
-                    .getBytes(StandardCharsets.UTF_8);
-            conn.setFixedLengthStreamingMode(body.length);
-            conn.setDoOutput(true);
-            try (OutputStream out = conn.getOutputStream()) {
-                out.write(body);
-            }
-            int code = conn.getResponseCode();
-            if (code >= 200 && code < 300) return null;
-            return "your server answered HTTP " + code;
         } catch (Exception e) {
-            // Message only: exception text can embed the URL.
             return e.getClass().getSimpleName()
                     + " (check the URL and that your server is reachable)";
-        } finally {
-            if (conn != null) conn.disconnect();
+        }
+        String lastProblem = "no attempt made";
+        for (int attempt = 1; attempt <= maxAttempts; attempt++) {
+            if (attempt > 1) {
+                long backoffMs = attempt == 2 ? 1000 : 3000;
+                try {
+                    Thread.sleep(backoffMs);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return lastProblem;
+                }
+            }
+            HttpURLConnection conn = null;
+            try {
+                conn = (HttpURLConnection) new URL(url)
+                        .openConnection();
+                conn.setRequestMethod("POST");
+                conn.setConnectTimeout(5_000);
+                conn.setReadTimeout(5_000);
+                // A redirect would re-POST the body (and
+                // signature) to a different host than the user
+                // configured.
+                conn.setInstanceFollowRedirects(false);
+                for (java.util.Map.Entry<String, String> header
+                        : headers.entrySet()) {
+                    conn.setRequestProperty(header.getKey(),
+                            header.getValue());
+                }
+                conn.setFixedLengthStreamingMode(body.length);
+                conn.setDoOutput(true);
+                try (OutputStream out = conn.getOutputStream()) {
+                    out.write(body);
+                }
+                int code = conn.getResponseCode();
+                if (code >= 200 && code < 300) return null;
+                lastProblem = "your server answered HTTP " + code;
+                boolean retryable = code == 429 || code >= 500;
+                if (!retryable) return lastProblem;
+                if (code == 429) {
+                    long retryAfterMs = retryAfterMs(conn);
+                    if (retryAfterMs > 0 && attempt < maxAttempts) {
+                        try {
+                            Thread.sleep(retryAfterMs);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            return lastProblem;
+                        }
+                    }
+                }
+            } catch (Exception e) {
+                // Message only: exception text can embed the URL.
+                lastProblem = e.getClass().getSimpleName()
+                        + " (check the URL and that your server "
+                        + "is reachable)";
+            } finally {
+                if (conn != null) conn.disconnect();
+            }
+        }
+        return lastProblem + " (after " + maxAttempts
+                + " attempt(s))";
+    }
+
+    /** Retry-After in seconds, capped so a hostile/buggy server
+     *  cannot park the upload service. -1 when absent/invalid. */
+    private static long retryAfterMs(HttpURLConnection conn) {
+        try {
+            String value = conn.getHeaderField("Retry-After");
+            if (value == null) return -1;
+            long seconds = Long.parseLong(value.trim());
+            if (seconds < 0) return -1;
+            return Math.min(seconds, 10) * 1000;
+        } catch (Exception e) {
+            return -1;
         }
     }
 
@@ -216,46 +291,115 @@ final class Integrations {
      * the message body so mail/chat recipients see the digest
      * even without opening the file.
      */
+    private interface ExportContent {
+        String build() throws Exception;
+    }
+
+    /**
+     * Generate an export off the UI thread (a large project's
+     * CSV/JSON + summary used to be built synchronously in the
+     * button handler — an ANR on big projects), write it into
+     * the project folder, then share it as a file attachment.
+     * The summary text rides along as the message body so
+     * mail/chat recipients see the digest even without opening
+     * the file. onShared runs only after the chooser actually
+     * opened, so the activity log never claims a share that
+     * failed.
+     */
     private static void shareExportFile(Activity activity, String projectId,
                                         String fileName, String mimeType,
-                                        String content, String subject,
-                                        String message) {
-        if (content == null || content.isEmpty()) {
-            Toast.makeText(activity,
-                    "Could not generate that export.",
-                    Toast.LENGTH_LONG).show();
-            return;
-        }
-        try {
-            File file = ProjectStore.childFile(
-                    ProjectStore.projectDir(activity, projectId), fileName);
-            ProjectStore.writeText(file, content);
-            Uri uri = ProofProvider.uriFor(projectId, file.getName());
-            Intent send = new Intent(Intent.ACTION_SEND);
-            send.setType(mimeType);
-            send.putExtra(Intent.EXTRA_STREAM, uri);
-            send.putExtra(Intent.EXTRA_SUBJECT, subject);
-            if (message != null && !message.isEmpty()) {
-                send.putExtra(Intent.EXTRA_TEXT, message);
+                                        ExportContent content,
+                                        String subject,
+                                        ExportContent message,
+                                        Runnable onShared) {
+        Toast.makeText(activity, "Preparing export…",
+                Toast.LENGTH_SHORT).show();
+        Context app = activity.getApplicationContext();
+        new Thread(() -> {
+            String built;
+            String builtMessage = "";
+            try {
+                built = content.build();
+                if (message != null) {
+                    try {
+                        builtMessage = message.build();
+                    } catch (Exception ignored) {
+                        builtMessage = "";
+                    }
+                }
+                if (built == null || built.isEmpty()) {
+                    throw new Exception("empty export");
+                }
+                File file = ProjectStore.childFile(
+                        ProjectStore.projectDir(app, projectId),
+                        fileName);
+                ProjectStore.writeText(file, built);
+            } catch (Exception e) {
+                activity.runOnUiThread(() -> {
+                    if (!activity.isFinishing()
+                            && !activity.isDestroyed()) {
+                        Toast.makeText(activity,
+                                "Could not generate that export: "
+                                        + e.getMessage(),
+                                Toast.LENGTH_LONG).show();
+                    }
+                });
+                return;
             }
-            // ClipData + grant flag together: some share targets
-            // only honour the grant when the URI is in ClipData.
-            send.setClipData(ClipData.newRawUri(subject, uri));
-            send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-            AppLock.beginExternalActivity();
-            activity.startActivity(Intent.createChooser(send, subject));
-        } catch (Exception e) {
-            Toast.makeText(activity,
-                    "No app found to share with, or the export "
-                            + "could not be written: " + e.getMessage(),
-                    Toast.LENGTH_LONG).show();
-        }
+            String finalMessage = builtMessage;
+            activity.runOnUiThread(() -> {
+                if (activity.isFinishing() || activity.isDestroyed()) {
+                    return;
+                }
+                try {
+                    Uri uri = ProofProvider.uriFor(projectId, fileName);
+                    Intent send = new Intent(Intent.ACTION_SEND);
+                    send.setType(mimeType);
+                    send.putExtra(Intent.EXTRA_STREAM, uri);
+                    send.putExtra(Intent.EXTRA_SUBJECT, subject);
+                    if (!finalMessage.isEmpty()) {
+                        send.putExtra(Intent.EXTRA_TEXT, finalMessage);
+                    }
+                    // ClipData + grant flag together: some share
+                    // targets only honour the grant when the URI
+                    // is in ClipData.
+                    send.setClipData(ClipData.newRawUri(subject, uri));
+                    send.addFlags(
+                            Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                    AppLock.beginExternalActivity();
+                    activity.startActivity(
+                            Intent.createChooser(send, subject));
+                    if (onShared != null) {
+                        // Activity log is file IO; keep it off
+                        // the UI thread.
+                        new Thread(onShared).start();
+                    }
+                } catch (Exception e) {
+                    Toast.makeText(activity,
+                            "No app found to share with: "
+                                    + e.getMessage(),
+                            Toast.LENGTH_LONG).show();
+                }
+            });
+        }).start();
     }
 
     private static String safeStem(String name) {
         String stem = name == null ? "project"
-                : name.replaceAll("[^A-Za-z0-9._-]", "-");
-        return stem.isEmpty() ? "project" : stem;
+                : name.replaceAll("[^A-Za-z0-9._-]", "-")
+                        .replaceAll("^-+|-+$", "");
+        if (stem.isEmpty() || stem.replace(".", "").isEmpty()) {
+            stem = "project";
+        }
+        if (stem.length() > 60) {
+            // Cap the file name (a 300-char project name made the
+            // export write fail outright) but keep a hash suffix
+            // so two long names sharing a prefix stay distinct.
+            String hash = Native.sha256Hex(stem.getBytes(
+                    StandardCharsets.UTF_8)).substring(0, 8);
+            stem = stem.substring(0, 51) + "-" + hash;
+        }
+        return stem;
     }
 
     /** Share the project's captures as CSV (spreadsheet import). */
@@ -269,11 +413,11 @@ final class Integrations {
         String name = project.optString("name");
         shareExportFile(activity, projectId,
                 safeStem(name) + "-captures.csv", "text/csv",
-                Native.capturesCsv(project.toString()),
+                () -> Native.capturesCsv(project.toString()),
                 name + " — captures (CSV)",
-                summaryText(activity, project));
-        ActivityLog.log(activity, projectId, "share",
-                "Shared captures CSV export", "");
+                () -> summaryText(activity, project),
+                () -> ActivityLog.log(activity, projectId, "share",
+                        "Shared captures CSV export", ""));
     }
 
     /** Share the structured JSON export of the whole project. */
@@ -287,12 +431,12 @@ final class Integrations {
         String name = project.optString("name");
         shareExportFile(activity, projectId,
                 safeStem(name) + "-export.json", "application/json",
-                Native.exportJson(project.toString(),
+                () -> Native.exportJson(project.toString(),
                         System.currentTimeMillis() / 1000),
                 name + " — SiteCam JSON export",
-                summaryText(activity, project));
-        ActivityLog.log(activity, projectId, "share",
-                "Shared project JSON export", "");
+                () -> summaryText(activity, project),
+                () -> ActivityLog.log(activity, projectId, "share",
+                        "Shared project JSON export", ""));
     }
 
     /** Share the deadline as an .ics calendar file. */
@@ -314,9 +458,105 @@ final class Integrations {
         String name = project.optString("name");
         shareExportFile(activity, projectId,
                 safeStem(name) + "-deadline.ics", "text/calendar",
-                ics, name + " — deadline",
-                "SiteCam deadline for " + name + ": "
-                        + project.optString("due_date"));
+                () -> ics, name + " — deadline",
+                () -> "SiteCam deadline for " + name + ": "
+                        + project.optString("due_date"),
+                null);
+    }
+
+    // ---------- bulk export (all projects, streamed) ----------
+
+    private static java.util.List<JSONObject> allProjects(
+            Context context) {
+        java.util.List<JSONObject> out = new java.util.ArrayList<>();
+        File[] dirs = ProjectStore.projectsDir(context).listFiles();
+        if (dirs == null) return out;
+        java.util.Arrays.sort(dirs,
+                java.util.Comparator.comparing(File::getName));
+        for (File d : dirs) {
+            if (!d.isDirectory() || d.getName().startsWith(".")) {
+                continue;
+            }
+            JSONObject project = ProjectStore.load(context,
+                    d.getName());
+            if (project != null) out.add(project);
+        }
+        out.sort(java.util.Comparator.comparing(
+                (JSONObject p) -> p.optString("name")
+                        .toLowerCase(java.util.Locale.US)));
+        return out;
+    }
+
+    private static void checkExportCancelled() throws Exception {
+        if (Thread.currentThread().isInterrupted()) {
+            throw new Exception("Export cancelled — the file you "
+                    + "chose may be incomplete.");
+        }
+    }
+
+    /**
+     * Every project's captures in one CSV, written project by
+     * project so a phone with many large projects never holds
+     * the whole export (or every project) as one string. The
+     * core CSV already carries project columns; only the first
+     * project's BOM + header row is kept. Returns capture rows.
+     */
+    static int writeAllCapturesCsv(Context context, OutputStream out)
+            throws Exception {
+        java.util.List<JSONObject> projects = allProjects(context);
+        if (projects.isEmpty()) {
+            throw new Exception("No projects to export yet.");
+        }
+        int rows = 0;
+        boolean first = true;
+        for (JSONObject project : projects) {
+            checkExportCancelled();
+            String csv = Native.capturesCsv(project.toString());
+            if (!first) {
+                int headerEnd = csv.indexOf("\r\n");
+                csv = headerEnd >= 0 ? csv.substring(headerEnd + 2)
+                        : "";
+            }
+            first = false;
+            if (!csv.isEmpty()) {
+                out.write(csv.getBytes(StandardCharsets.UTF_8));
+                org.json.JSONArray captures =
+                        project.optJSONArray("captures");
+                rows += captures == null ? 0 : captures.length();
+            }
+        }
+        out.flush();
+        return rows;
+    }
+
+    /**
+     * Every project as one JSON document
+     * ({format, exported_at, projects:[core export per project]}),
+     * streamed per project. Returns the project count.
+     */
+    static int writeAllProjectsJson(Context context, OutputStream out)
+            throws Exception {
+        java.util.List<JSONObject> projects = allProjects(context);
+        if (projects.isEmpty()) {
+            throw new Exception("No projects to export yet.");
+        }
+        long now = System.currentTimeMillis() / 1000;
+        out.write(("{" + "\"format\":\"sitecam-projects\","
+                + "\"version\":1,\"exported_at\":" + now
+                + ",\"projects\":[")
+                .getBytes(StandardCharsets.UTF_8));
+        boolean first = true;
+        for (JSONObject project : projects) {
+            checkExportCancelled();
+            String json = Native.exportJson(project.toString(), now);
+            if (json == null || json.trim().isEmpty()) continue;
+            if (!first) out.write(',');
+            first = false;
+            out.write(json.getBytes(StandardCharsets.UTF_8));
+        }
+        out.write("]}".getBytes(StandardCharsets.UTF_8));
+        out.flush();
+        return projects.size();
     }
 
     /** Generated summary text for a project ("" if unavailable). */

@@ -1,12 +1,20 @@
 package io.github.hitduress67.sitecam;
 
 import android.app.Activity;
+import android.content.Context;
 import android.content.Intent;
+import android.graphics.Typeface;
 import android.os.Bundle;
+import android.text.Editable;
+import android.text.TextWatcher;
+import android.view.View;
 import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputMethodManager;
+import android.widget.Button;
 import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
+import android.widget.TextView;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -26,6 +34,8 @@ import java.util.Map;
 public class SearchActivity extends Activity {
     private LinearLayout root;
     private EditText queryField;
+    private Button searchButton;
+    private Button clearButton;
     private LinearLayout results;
     /** Only the newest search may paint results. */
     private int searchGeneration;
@@ -45,12 +55,12 @@ public class SearchActivity extends Activity {
 
         Ui.screenHeader(this, root, "Search", v -> finish());
         root.addView(Ui.text(this,
-                "Projects, clients, addresses, notes, tags, codes, "
-                        + "transcripts, comments and invoices — on this "
-                        + "phone, nothing leaves it.",
+                "Find projects, photos, notes, comments and invoices "
+                        + "saved on this phone. Nothing leaves it.",
                 14, Ui.MUTED));
-        queryField = Ui.field(this, root,
-                "Search (e.g. boiler, before, INV-7, a client name)", "");
+        queryField = Ui.field(this, root, "Search", "");
+        queryField.setHint("e.g. boiler, before, INV-7, a client name");
+        queryField.setContentDescription("Search");
         queryField.setSingleLine(true);
         queryField.setImeOptions(EditorInfo.IME_ACTION_SEARCH);
         queryField.setOnEditorActionListener((view, actionId, event) -> {
@@ -60,25 +70,27 @@ public class SearchActivity extends Activity {
             }
             return false;
         });
-        root.addView(Ui.primaryButton(this, "🔍 Search", v -> runSearch()));
-        root.addView(Ui.button(this, "✕ Clear search", v -> {
-            searchGeneration++;
-            searched = false;
-            queryField.setText("");
-            results.removeAllViews();
-            results.addView(Ui.text(this,
-                    "Type a word or two. Every word must match; the "
-                            + "best matches come first.",
-                    15, Ui.MUTED));
-            queryField.requestFocus();
-        }));
+        searchButton = Ui.primaryButton(this, "Search", v -> runSearch());
+        root.addView(searchButton);
+        clearButton = Ui.button(this, "Clear search", v -> clearSearch());
+        // Nothing to clear yet: a Clear button that clears an
+        // empty box is a dead control. It appears with the text.
+        clearButton.setVisibility(View.GONE);
+        root.addView(clearButton);
+        queryField.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence t,
+                    int start, int count, int after) {}
+            @Override public void onTextChanged(CharSequence t,
+                    int start, int before, int count) {
+                clearButton.setVisibility(t.toString().trim().isEmpty()
+                        && !searched ? View.GONE : View.VISIBLE);
+            }
+            @Override public void afterTextChanged(Editable t) {}
+        });
         results = new LinearLayout(this);
         results.setOrientation(LinearLayout.VERTICAL);
         root.addView(results);
-        results.addView(Ui.text(this,
-                "Type a word or two. Every word must match; the best "
-                        + "matches come first.",
-                15, Ui.MUTED));
+        showHint();
         root.addView(Ui.button(this, "← Back", v -> finish()));
         if (savedInstanceState != null) {
             String restored = savedInstanceState.getString("query", "");
@@ -110,18 +122,64 @@ public class SearchActivity extends Activity {
         }
     }
 
+    /** Starting point; the field and Search button above are the
+     *  one clear action, so the card needs no button of its own. */
+    private void showHint() {
+        results.removeAllViews();
+        results.addView(Ui.emptyState(this, "🔍",
+                "Search this phone",
+                "Type a word or two, then tap Search. Every word "
+                        + "must match; the best matches come first.",
+                null, null));
+    }
+
+    private void clearSearch() {
+        searchGeneration++;
+        searched = false;
+        queryField.setText("");
+        clearButton.setVisibility(View.GONE);
+        Ui.setButtonEnabled(this, searchButton, true, true);
+        showHint();
+        focusQuery(false);
+    }
+
+    private void focusQuery(boolean selectAll) {
+        queryField.requestFocus();
+        if (selectAll) queryField.selectAll();
+        InputMethodManager keyboard = (InputMethodManager)
+                getSystemService(Context.INPUT_METHOD_SERVICE);
+        if (keyboard != null) {
+            keyboard.showSoftInput(queryField,
+                    InputMethodManager.SHOW_IMPLICIT);
+        }
+    }
+
     private void runSearch() {
         String query = queryField.getText().toString().trim();
         int generation = ++searchGeneration;
         results.removeAllViews();
         if (query.isEmpty()) {
             searched = false;
-            results.addView(Ui.text(this,
-                    "Type something to search for first.", 15, Ui.MUTED));
+            results.addView(Ui.emptyState(this, "🔍",
+                    "Type something first",
+                    "For example a client name, a word from a note, "
+                            + "or an invoice number.",
+                    "Start typing", v -> focusQuery(false)));
             return;
         }
         searched = true;
-        results.addView(Ui.text(this, "Searching…", 15, Ui.MUTED));
+        clearButton.setVisibility(View.VISIBLE);
+        // One search at a time, and get the keyboard out of the
+        // way so the results are actually visible.
+        Ui.setButtonEnabled(this, searchButton, false, true);
+        InputMethodManager keyboard = (InputMethodManager)
+                getSystemService(Context.INPUT_METHOD_SERVICE);
+        if (keyboard != null) {
+            keyboard.hideSoftInputFromWindow(
+                    queryField.getWindowToken(), 0);
+        }
+        results.addView(Ui.loadingState(this,
+                "Searching for “" + query + "”…"));
         new Thread(() -> {
             String json;
             String failure = null;
@@ -141,13 +199,20 @@ public class SearchActivity extends Activity {
                         || isFinishing() || isDestroyed()) {
                     return;
                 }
+                Ui.setButtonEnabled(this, searchButton, true, true);
                 if (resultJson == null) {
                     results.removeAllViews();
-                    results.addView(Ui.text(this,
-                            "Search failed"
-                                    + (resultFailure == null ? "."
-                                            : ": " + resultFailure),
-                            15, Ui.DESTRUCTIVE));
+                    results.addView(Ui.emptyState(this, "⚠",
+                            "Search didn't work",
+                            "Something went wrong searching this "
+                                    + "phone. Your projects are "
+                                    + "unchanged."
+                                    + (resultFailure == null ? ""
+                                            : "\n\nDetail: "
+                                                    + resultFailure),
+                            "Try again", v -> runSearch()));
+                    results.announceForAccessibility(
+                            "Search didn't work. Try again.");
                     return;
                 }
                 showResults(query, resultJson);
@@ -164,10 +229,13 @@ public class SearchActivity extends Activity {
             hits = new JSONArray();
         }
         if (hits.length() == 0) {
-            results.addView(Ui.text(this,
-                    "No matches for “" + query + "”. Try fewer words, "
-                            + "or check the spelling.",
-                    15, Ui.MUTED));
+            results.addView(Ui.emptyState(this, "🔍",
+                    "No matches for “" + query + "”",
+                    "Try fewer words, or check the spelling. Every "
+                            + "word you type must match.",
+                    "Edit search", v -> focusQuery(true)));
+            results.announceForAccessibility(
+                    "No matches for " + query);
             return;
         }
         Map<String, List<JSONObject>> grouped = new LinkedHashMap<>();
@@ -187,26 +255,39 @@ public class SearchActivity extends Activity {
             bucket.add(hit);
             shown++;
         }
-        results.addView(Ui.text(this,
+        TextView count = Ui.text(this,
                 shown + (shown == 1 ? " match" : " matches")
                             + " for “" + query + "”",
-                15, Ui.ACCENT));
-        addGroup("Projects", grouped.get("project"));
-        addGroup("Captures", grouped.get("capture"));
-        addGroup("Comments", grouped.get("comment"));
-        addGroup("Estimates & invoices", grouped.get("invoice"));
-        addGroup("Other", other);
+                15, Ui.NAVY);
+        count.setTypeface(
+                Typeface.create("sans-serif-medium", Typeface.BOLD));
+        results.addView(count);
+        results.announceForAccessibility(count.getText());
+        addGroup("Projects", "🗂", grouped.get("project"));
+        addGroup("Photos & videos", "📷", grouped.get("capture"));
+        addGroup("Comments", "💬", grouped.get("comment"));
+        addGroup("Estimates & invoices", "🧾", grouped.get("invoice"));
+        addGroup("Other", "•", other);
     }
 
-    private void addGroup(String heading, List<JSONObject> hits) {
+    private void addGroup(String heading, String icon,
+                          List<JSONObject> hits) {
         if (hits == null || hits.isEmpty()) return;
         results.addView(Ui.sectionTitle(this, heading));
         for (JSONObject hit : hits) {
-            String label = hit.optString("title")
-                    + "\n" + hit.optString("project_name")
-                    + (hit.optString("snippet").isEmpty() ? ""
-                            : " · " + hit.optString("snippet"));
-            results.addView(Ui.button(this, label, v -> open(hit)));
+            // Same row language as the rest of the app: bold
+            // title, muted project/snippet, chevron. Centred
+            // multi-line button text was hard to scan.
+            String title = hit.optString("title").trim();
+            if (title.isEmpty()) title = "Untitled";
+            String project = hit.optString("project_name").trim();
+            String snippet = hit.optString("snippet").trim();
+            String subtitle = project.isEmpty() ? snippet
+                    : snippet.isEmpty() || snippet.equals(project)
+                            ? project : project + " · " + snippet;
+            results.addView(Ui.listRow(this, icon, title,
+                    subtitle.isEmpty() ? null : subtitle,
+                    v -> open(hit)));
         }
     }
 

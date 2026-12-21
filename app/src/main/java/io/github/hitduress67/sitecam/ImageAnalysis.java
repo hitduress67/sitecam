@@ -37,27 +37,68 @@ final class ImageAnalysis {
         Bitmap bitmap = decodeDownscaled(file);
         if (bitmap == null) return null;
         try {
+            return analyseBitmap(bitmap);
+        } finally {
+            bitmap.recycle();
+        }
+    }
+
+    /**
+     * Analyse a bitmap the caller already holds (e.g. the document
+     * scan copy before it is recycled), avoiding a re-decode of the
+     * JPEG that was just written. Does not recycle the input.
+     * Returns null on failure, including OOM: analysis is advisory
+     * and must never take down the capture flow.
+     */
+    static JSONObject analyseBitmap(Bitmap source) {
+        if (source == null || source.isRecycled()) return null;
+        Bitmap bitmap = null;
+        try {
+            // Halve stepwise: one bilinear 2560->128 scale aliases
+            // badly and would inflate the sharpness score versus
+            // the decoder-downsampled path analyseFile uses.
+            bitmap = source;
+            while (Math.max(bitmap.getWidth(), bitmap.getHeight())
+                    > ANALYSIS_EDGE) {
+                int longest = Math.max(bitmap.getWidth(),
+                        bitmap.getHeight());
+                float scale = Math.max(0.5f,
+                        (float) ANALYSIS_EDGE / longest);
+                Bitmap next = Bitmap.createScaledBitmap(bitmap,
+                        Math.max(3, Math.round(bitmap.getWidth() * scale)),
+                        Math.max(3, Math.round(bitmap.getHeight() * scale)),
+                        true);
+                if (bitmap != source && bitmap != next) bitmap.recycle();
+                bitmap = next;
+            }
             int width = bitmap.getWidth();
             int height = bitmap.getHeight();
             if (width < 3 || height < 3) return null;
-            int[] argb = new int[width * height];
-            bitmap.getPixels(argb, 0, width, 0, 0, width, height);
+            // Row at a time: no width*height int[] alongside the
+            // gray raster (matters when backfilling many captures).
+            int[] row = new int[width];
             byte[] gray = new byte[width * height];
-            for (int i = 0; i < argb.length; i++) {
-                int pixel = argb[i];
-                // Rec. 601 luma, integer arithmetic.
-                int luma = (299 * Color.red(pixel)
-                        + 587 * Color.green(pixel)
-                        + 114 * Color.blue(pixel)) / 1000;
-                gray[i] = (byte) luma;
+            for (int y = 0; y < height; y++) {
+                bitmap.getPixels(row, 0, width, 0, y, width, 1);
+                for (int x = 0; x < width; x++) {
+                    int pixel = row[x];
+                    // Rec. 601 luma, integer arithmetic.
+                    int luma = (299 * Color.red(pixel)
+                            + 587 * Color.green(pixel)
+                            + 114 * Color.blue(pixel)) / 1000;
+                    gray[y * width + x] = (byte) luma;
+                }
             }
             JSONObject analysis = new JSONObject(
                     Native.analyseImageJson(gray, width, height));
             return analysis.has("error") ? null : analysis;
-        } catch (Exception e) {
+        } catch (Exception | OutOfMemoryError e) {
             return null;
         } finally {
-            bitmap.recycle();
+            if (bitmap != null && bitmap != source
+                    && !bitmap.isRecycled()) {
+                bitmap.recycle();
+            }
         }
     }
 
@@ -76,10 +117,15 @@ final class ImageAnalysis {
         float scale = (float) ANALYSIS_EDGE / longest;
         int width = Math.max(3, Math.round(decoded.getWidth() * scale));
         int height = Math.max(3, Math.round(decoded.getHeight() * scale));
-        Bitmap scaled = Bitmap.createScaledBitmap(
-                decoded, width, height, true);
-        if (scaled != decoded) decoded.recycle();
-        return scaled;
+        try {
+            Bitmap scaled = Bitmap.createScaledBitmap(
+                    decoded, width, height, true);
+            if (scaled != decoded) decoded.recycle();
+            return scaled;
+        } catch (OutOfMemoryError e) {
+            // Analyse the 256px decode instead of crashing.
+            return decoded;
+        }
     }
 
     /** Copy analysis fields onto a capture JSON object. */
@@ -154,15 +200,63 @@ final class ImageAnalysis {
             String projectId = project.optString("id");
             JSONArray captures = project.optJSONArray("captures");
             if (captures == null) continue;
+            // Analyse first, outside the store lock and without
+            // touching project.json: the old per-capture path
+            // reloaded, rewrote and fsynced the whole project file
+            // (plus a sidecar) for every capture, so backfilling a
+            // 500-capture project was 500 full-file rewrites.
+            java.util.Map<String, JSONObject> results =
+                    new java.util.HashMap<>();
             for (int i = 0; i < captures.length(); i++) {
                 JSONObject capture = captures.optJSONObject(i);
-                if (capture == null
+                if (capture == null || !isAnalysable(capture)
                         || !capture.optString("phash").trim().isEmpty()) {
                     continue;
                 }
-                if (analyseAndStore(context, projectId, capture) != null) {
+                File dir = ProjectStore.projectDir(context, projectId);
+                File original = ProjectStore.childFile(
+                        dir, capture.optString("file_name"));
+                File target = original.isFile() ? original
+                        : ProjectStore.displayFile(
+                                context, projectId, capture);
+                JSONObject analysis = analyseFile(target);
+                if (analysis != null) {
+                    results.put(capture.optString("id"), analysis);
                     analysed++;
                 }
+            }
+            if (results.isEmpty()) continue;
+            try {
+                // One reload + save per project. saveRaw keeps
+                // updated_at untouched (see analyseAndStore).
+                synchronized (ProjectStore.LOCK) {
+                    JSONObject fresh = ProjectStore.load(context, projectId);
+                    if (fresh == null) continue;
+                    boolean changed = false;
+                    java.util.List<JSONObject> stored =
+                            new java.util.ArrayList<>();
+                    for (java.util.Map.Entry<String, JSONObject> e
+                            : results.entrySet()) {
+                        JSONObject capture = ProjectStore.findCapture(
+                                fresh, e.getKey());
+                        if (capture != null && capture.optString("phash")
+                                .trim().isEmpty()) {
+                            putAnalysis(capture, e.getValue());
+                            stored.add(capture);
+                            changed = true;
+                        }
+                    }
+                    if (changed) {
+                        ProjectStore.saveRaw(context, fresh);
+                        for (JSONObject capture : stored) {
+                            ProjectStore.writeSidecar(
+                                    context, projectId, capture);
+                        }
+                    }
+                }
+            } catch (Exception ignored) {
+                // Advisory metadata; a failed batch save is retried
+                // on the next duplicates check.
             }
         }
         return analysed;

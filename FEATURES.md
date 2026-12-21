@@ -166,3 +166,8 @@ targeted) · **Equivalent** (different mechanism, same job) ·
   preview, 0.5x/1x/3x lens pills via logical multi-camera /
   physical cameras, gallery thumbnail clipping fix. Reported by
   John from Galaxy S23 FE device testing of 1.3.0.
+- **1.5.0 "Forge"** (shipped 2026-12-21): swarm loop — camera
+  deep QA, UX polish, sync/upload fault hunt, reports/data
+  hardening, performance/memory, 113 Rust tests (incl.
+  property/fuzz-style parser, money, stamp, search, XML, zip
+  and SigV4 cases).

@@ -35,6 +35,35 @@ final class PdfReports {
     private static final int CONTENT_W = PAGE_W - 2 * MARGIN;
     private static final int HEADER_H = 64;
     private static final int FOOTER_H = 28;
+    /** Hard safety cap: PdfDocument holds every page until
+     *  writeTo, so an unbounded report can OOM the app and lose
+     *  the previous report.pdf with it. Content past the capture
+     *  cap is omitted with an explicit notice in the PDF (never
+     *  silently); past the page cap generation fails with
+     *  guidance and the previous file is untouched. */
+    static final int MAX_PAGES = 600;
+    static final int MAX_CAPTURES_RENDERED = 400;
+    private static final int MAX_TEXT_CHARS = 12000;
+
+    /** Progress for large reports; called on the worker thread. */
+    interface Progress {
+        void onProgress(int done, int total, String stage);
+    }
+
+    /** Thrown when the caller's cancel flag / thread interrupt
+     *  fires; no output file is written or replaced. */
+    static final class Cancelled extends Exception {
+        Cancelled() { super("Report generation cancelled."); }
+    }
+
+    private static void checkCancelled(
+            java.util.concurrent.atomic.AtomicBoolean cancel)
+            throws Cancelled {
+        if ((cancel != null && cancel.get())
+                || Thread.currentThread().isInterrupted()) {
+            throw new Cancelled();
+        }
+    }
 
     private PdfReports() {}
 
@@ -49,10 +78,17 @@ final class PdfReports {
         Canvas canvas;
         float y;
         int pageNo;
+        final java.util.concurrent.atomic.AtomicBoolean cancel;
 
         Pager(Context context, BrandingSettings branding, String title) {
+            this(context, branding, title, null);
+        }
+
+        Pager(Context context, BrandingSettings branding, String title,
+              java.util.concurrent.atomic.AtomicBoolean cancel) {
             this.branding = branding;
             this.title = title;
+            this.cancel = cancel;
             this.logo = BrandingSettings.hasLogo(context)
                     ? PhotoFiles.decodeDownsampled(
                             BrandingSettings.logoFile(context), 256)
@@ -61,6 +97,25 @@ final class PdfReports {
         }
 
         void startPage() {
+            // startPage is called from ensure()/text loops deep in
+            // rendering; cancellation and the page cap are checked
+            // here so every section honours them without each call
+            // site threading checks through. The unchecked wrapper
+            // is unwrapped by the write* entry points.
+            try {
+                checkCancelled(cancel);
+            } catch (Cancelled e) {
+                throw new IllegalStateException(e);
+            }
+            if (pageNo >= MAX_PAGES) {
+                throw new IllegalStateException(new Exception(
+                        "This report would exceed " + MAX_PAGES
+                                + " pages. Narrow it with the date "
+                                + "or tag options, or turn off "
+                                + "sections (forms, pairs, comments), "
+                                + "then try again. The previous "
+                                + "report file was not changed."));
+            }
             pageNo++;
             page = doc.startPage(new PdfDocument.PageInfo.Builder(
                     PAGE_W, PAGE_H, pageNo).create());
@@ -147,6 +202,13 @@ final class PdfReports {
 
         void text(String s, float size, boolean bold, int color) {
             if (s == null || s.isEmpty()) return;
+            if (s.length() > MAX_TEXT_CHARS) {
+                // One transcript/document-text field must not be
+                // able to add hundreds of pages by itself.
+                s = s.substring(0, MAX_TEXT_CHARS)
+                        + "\n… [truncated in this PDF; full text "
+                        + "is in the project]";
+            }
             Paint p = paint(size, bold, color);
             float lineH = size * 1.35f;
             for (String paragraph : s.split("\n", -1)) {
@@ -199,6 +261,13 @@ final class PdfReports {
         }
 
         void writeTo(File file) throws Exception {
+            checkCancelled(cancel);
+            File parent = file.getParentFile();
+            if (parent != null && parent.getUsableSpace() > 0
+                    && parent.getUsableSpace() < 1024 * 1024) {
+                throw new Exception("Not enough free space on this "
+                        + "phone to write the PDF.");
+            }
             if (page != null) finishPage();
             // Temp + rename: a failed write must not truncate the
             // previous report.pdf / invoice PDF.
@@ -286,16 +355,49 @@ final class PdfReports {
 
     // ---------- project report ----------
 
+    private static Exception unwrap(Exception e) {
+        if (e instanceof IllegalStateException
+                && e.getCause() instanceof Exception) {
+            return (Exception) e.getCause();
+        }
+        return e;
+    }
+
     static File writeProjectPdf(Context context, JSONObject project,
                                 JSONObject options) throws Exception {
+        return writeProjectPdf(context, project, options, null, null);
+    }
+
+    static File writeProjectPdf(Context context, JSONObject project,
+                                JSONObject options, Progress progress,
+                                java.util.concurrent.atomic.AtomicBoolean
+                                        cancel) throws Exception {
+        try {
+            return writeProjectPdfInner(context, project, options,
+                    progress, cancel);
+        } catch (Exception e) {
+            throw unwrap(e);
+        }
+    }
+
+    private static File writeProjectPdfInner(Context context,
+            JSONObject project, JSONObject options, Progress progress,
+            java.util.concurrent.atomic.AtomicBoolean cancel)
+            throws Exception {
         String projectId = project.optString("id");
-        String template = options.optString("template", "standard");
+        String template = options.optString("template", "standard")
+                .trim().toLowerCase(java.util.Locale.US);
+        if (!"client".equals(template)
+                && !"detailed".equals(template)) {
+            template = "standard";
+        }
         BrandingSettings branding = BrandingSettings.load(context);
         String title = "client".equals(template)
                 ? project.optString("name") + " — client update"
                 : project.optString("name") + " — report";
-        Pager pager = new Pager(context, branding, title);
+        Pager pager = new Pager(context, branding, title, cancel);
         try {
+        checkCancelled(cancel);
         // Filtering decided by the Rust core, identical to HTML.
         Set<String> included = new HashSet<>();
         JSONArray ids = new JSONArray(Native.reportCaptureIds(
@@ -344,16 +446,98 @@ final class PdfReports {
                 + " · " + captures.size() + " of "
                 + (all == null ? 0 : all.length()) + " capture(s) · "
                 + template + " template");
+        int omittedCaptures = Math.max(0,
+                captures.size() - MAX_CAPTURES_RENDERED);
+        // Summary first: a client/standard reader gets the state
+        // of the job without paging through every capture.
+        pager.heading("client".equals(template)
+                ? "Progress summary" : "Summary");
+        long earliest = Long.MAX_VALUE;
+        long latest = Long.MIN_VALUE;
+        for (JSONObject c : captures) {
+            long taken = c.optLong("taken_at");
+            if (taken > 0) {
+                earliest = Math.min(earliest, taken);
+                latest = Math.max(latest, taken);
+            }
+        }
+        StringBuilder summary = new StringBuilder();
+        summary.append(captures.size()).append(" capture(s) in this "
+                + "report");
+        if (earliest != Long.MAX_VALUE) {
+            summary.append(", ").append(dateOf(earliest));
+            if (latest != earliest) {
+                summary.append(" to ").append(dateOf(latest));
+            }
+        }
+        summary.append('.');
+        JSONArray summaryChecklist =
+                project.optJSONArray("checklist");
+        if (options.optBoolean("include_checklist", true)
+                && summaryChecklist != null
+                && summaryChecklist.length() > 0) {
+            int done = 0;
+            for (int i = 0; i < summaryChecklist.length(); i++) {
+                JSONObject item = summaryChecklist.optJSONObject(i);
+                if (item != null && item.optBoolean("done")) done++;
+            }
+            summary.append(" Checklist ").append(done).append('/')
+                    .append(summaryChecklist.length())
+                    .append(" done.");
+        }
+        JSONArray summaryForms = project.optJSONArray("forms");
+        if (options.optBoolean("include_forms", true)
+                && summaryForms != null && summaryForms.length() > 0) {
+            int complete = 0;
+            int counted = 0;
+            for (int i = 0; i < summaryForms.length(); i++) {
+                JSONObject form = summaryForms.optJSONObject(i);
+                if (form == null) continue;
+                counted++;
+                JSONObject v = new JSONObject(
+                        Native.formValidationJson(form.toString()));
+                if (v.optBoolean("complete")) complete++;
+            }
+            if (counted > 0) {
+                summary.append(" Forms ").append(complete)
+                        .append('/').append(counted)
+                        .append(" complete.");
+            }
+        }
+        if (!project.optString("due_date").trim().isEmpty()) {
+            summary.append(" Due ")
+                    .append(project.optString("due_date").trim())
+                    .append('.');
+        }
+        pager.para(summary.toString());
+        if (omittedCaptures > 0) {
+            pager.para("This is a large project: the first "
+                    + MAX_CAPTURES_RENDERED + " matching captures "
+                    + "are shown and " + omittedCaptures
+                    + " more are omitted from this PDF so it stays "
+                    + "a usable size. Use the date or tag report "
+                    + "options to produce a PDF of the rest.");
+        }
+        if (progress != null) {
+            progress.onProgress(0, captures.size(), "Preparing");
+        }
 
         if (options.optBoolean("include_checklist", true)) {
             JSONArray checklist = project.optJSONArray("checklist");
             if (checklist != null && checklist.length() > 0) {
                 pager.heading("Checklist");
-                for (int i = 0; i < checklist.length(); i++) {
+                int checklistShown = Math.min(checklist.length(), 500);
+                for (int i = 0; i < checklistShown; i++) {
                     JSONObject item = checklist.optJSONObject(i);
                     if (item == null) continue;
                     pager.para((item.optBoolean("done") ? "[x] " : "[ ] ")
                             + item.optString("label"));
+                }
+                if (checklist.length() > checklistShown) {
+                    pager.small("… and "
+                            + (checklist.length() - checklistShown)
+                            + " more checklist item(s) omitted from "
+                            + "this PDF.");
                 }
             }
         }
@@ -362,6 +546,7 @@ final class PdfReports {
             JSONArray forms = project.optJSONArray("forms");
             if (forms != null) {
                 for (int i = 0; i < forms.length(); i++) {
+                    checkCancelled(cancel);
                     JSONObject form = forms.optJSONObject(i);
                     if (form == null) continue;
                     JSONObject validation = new JSONObject(
@@ -407,6 +592,7 @@ final class PdfReports {
             boolean headingDone = false;
             if (pairs != null) {
                 for (int i = 0; i < pairs.length(); i++) {
+                    checkCancelled(cancel);
                     JSONObject pair = pairs.optJSONObject(i);
                     if (pair == null
                             || !included.contains(pair.optString("before_id"))
@@ -475,10 +661,32 @@ final class PdfReports {
             pager.para(all == null || all.length() == 0
                     ? "No captures yet." : "No captures match this report.");
         }
+        int captureIndex = 0;
+        // Smaller embeds on large reports: file size and the
+        // in-memory page store grow with every capture.
+        int embedDim = captures.size() > 150 ? 640
+                : captures.size() > 50 ? 800 : 900;
+        float embedH = captures.size() > 150 ? 240
+                : captures.size() > 50 ? 280 : 320;
         for (JSONObject c : captures) {
-            Bitmap bitmap = captureBitmap(context, projectId, c, 900);
+            captureIndex++;
+            if (captureIndex > MAX_CAPTURES_RENDERED) break;
+            checkCancelled(cancel);
+            if (progress != null
+                    && (captureIndex % 10 == 1
+                            || captureIndex == captures.size())) {
+                progress.onProgress(captureIndex, captures.size(),
+                        "Captures");
+            }
+            pager.small("Capture " + captureIndex + " of "
+                    + Math.min(captures.size(),
+                            MAX_CAPTURES_RENDERED)
+                    + (c.optString("file_name").isEmpty() ? ""
+                            : " · " + c.optString("file_name")));
+            Bitmap bitmap = captureBitmap(context, projectId, c,
+                    embedDim);
             if (bitmap != null) {
-                pager.imageBlock(bitmap, 320);
+                pager.imageBlock(bitmap, embedH);
                 bitmap.recycle();
             } else {
                 pager.small("[image unavailable: "
@@ -542,6 +750,16 @@ final class PdfReports {
                 pager.small("Original SHA-256 " + c.optString("sha256"));
             }
             pager.y += 10;
+        }
+        if (omittedCaptures > 0) {
+            pager.para(omittedCaptures + " further matching "
+                    + "capture(s) omitted from this PDF (large-"
+                    + "project cap). Narrow the report by date or "
+                    + "tag to include them.");
+        }
+        if (progress != null) {
+            progress.onProgress(captures.size(), captures.size(),
+                    "Finishing");
         }
 
         if (options.optBoolean("include_activity", true)
@@ -632,6 +850,25 @@ final class PdfReports {
 
     static File writeInvoicePdf(Context context, JSONObject project,
                                 JSONObject invoice) throws Exception {
+        return writeInvoicePdf(context, project, invoice, null);
+    }
+
+    static File writeInvoicePdf(Context context, JSONObject project,
+                                JSONObject invoice,
+                                java.util.concurrent.atomic.AtomicBoolean
+                                        cancel) throws Exception {
+        try {
+            return writeInvoicePdfInner(context, project, invoice,
+                    cancel);
+        } catch (Exception e) {
+            throw unwrap(e);
+        }
+    }
+
+    private static File writeInvoicePdfInner(Context context,
+            JSONObject project, JSONObject invoice,
+            java.util.concurrent.atomic.AtomicBoolean cancel)
+            throws Exception {
         String projectId = project.optString("id");
         BrandingSettings branding = BrandingSettings.load(context);
         String title = ("estimate".equals(invoice.optString("kind"))
@@ -647,8 +884,9 @@ final class PdfReports {
             }
             throw new Exception(message.toString());
         }
-        Pager pager = new Pager(context, branding, title);
+        Pager pager = new Pager(context, branding, title, cancel);
         try {
+        checkCancelled(cancel);
         String currency = invoice.optString("currency", "£").trim();
         if (currency.isEmpty()) currency = "£";
 
@@ -686,6 +924,7 @@ final class PdfReports {
             for (int i = 0; i < items.length(); i++) {
                 JSONObject item = items.optJSONObject(i);
                 if (item == null) continue;
+                checkCancelled(cancel);
                 long qty = item.optLong("qty_milli");
                 long unit = item.optLong("unit_price_minor");
                 // BigInteger: qty*unit overflows long on absurd
@@ -699,9 +938,19 @@ final class PdfReports {
                                 .valueOf(500))
                         : product.subtract(java.math.BigInteger
                                 .valueOf(500));
-                long lineTotal = rounded.divide(
-                        java.math.BigInteger.valueOf(1000))
-                        .longValue();
+                java.math.BigInteger lineTotalBig = rounded.divide(
+                        java.math.BigInteger.valueOf(1000));
+                // Clamp, never truncate: longValue() on an
+                // out-of-range value silently wraps to a small
+                // or negative amount. (Core validation rejects
+                // absurd lines before this, so this is a belt
+                // to that braces for imported documents.)
+                long lineTotal = lineTotalBig.compareTo(
+                        java.math.BigInteger.valueOf(Long.MAX_VALUE)) > 0
+                        ? Long.MAX_VALUE
+                        : lineTotalBig.compareTo(java.math.BigInteger
+                                .valueOf(Long.MIN_VALUE)) < 0
+                        ? Long.MIN_VALUE : lineTotalBig.longValue();
                 Paint p = Pager.paint(12, false, Color.rgb(0x22, 0x22, 0x22));
                 String desc = item.optString("description");
                 List<String> lines = wrap(p, desc, 290);

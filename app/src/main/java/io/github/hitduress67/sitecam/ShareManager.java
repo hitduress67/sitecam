@@ -38,6 +38,16 @@ final class ShareManager {
     }
 
     private static String url(ServerSettings settings, String key) {
+        // Virtual-host S3 endpoints already name the bucket in
+        // the host; Native.serverFileUrl is path-style and would
+        // add it again, producing a dead link.
+        if (settings.s3VirtualHost()) {
+            String base = settings.endpoint;
+            while (base.endsWith("/")) {
+                base = base.substring(0, base.length() - 1);
+            }
+            return base + "/" + encodePath(key);
+        }
         return Native.serverFileUrl(settings.type, settings.endpoint,
                 settings.bucket, key);
     }
@@ -71,6 +81,13 @@ final class ShareManager {
         // unreferenced private files in a folder the user may
         // have made public for the client.
         File dir = ProjectStore.projectDir(context, projectId);
+        // Collect and check every referenced file BEFORE uploading
+        // any of them: the old flow uploaded as it went and then
+        // reported "not uploaded" when a later file was missing,
+        // having already put the earlier ones in a folder the
+        // user may have made public for the client.
+        java.util.List<String[]> toUpload =
+                new java.util.ArrayList<>(); // {key, localName}
         int missingFiles = 0;
         java.util.Map<String, String> uploaded =
                 new java.util.HashMap<>();
@@ -105,7 +122,7 @@ final class ShareManager {
                 if (!local.isFile()) {
                     missingFiles++;
                 } else if (!verifiedDone.contains(displayName)) {
-                    Uploader.putKey(settings, key, local);
+                    toUpload.add(new String[]{key, displayName});
                 }
             }
         }
@@ -129,7 +146,7 @@ final class ShareManager {
                 if (!local.isFile()) {
                     missingFiles++;
                 } else {
-                    Uploader.putKey(settings, key, local);
+                    toUpload.add(new String[]{key, name});
                 }
             }
         }
@@ -138,6 +155,10 @@ final class ShareManager {
                     + "references are not on this phone, so the "
                     + "client update was not uploaded. Sync or "
                     + "restore the project first.");
+        }
+        for (String[] upload : toUpload) {
+            Uploader.putKey(settings, upload[0],
+                    ProjectStore.childFile(dir, upload[1]));
         }
         html = rewriteSrcs(html, rewrites);
         File page = new File(dir, "client-update.html");
@@ -240,8 +261,15 @@ final class ShareManager {
         }
         String key = Native.uploadKey(project.optString("name"),
                 capture.optLong("taken_at"), display.getName());
+        // Queue history alone does not prove the file is still
+        // on the server (deleted there, bucket wiped): HEAD it
+        // when the queue says done, re-upload on a definite 404.
+        // An inconclusive HEAD (server refuses HEAD) keeps the
+        // old behaviour rather than blocking the share.
         if (!UploadQueue.isDoneCurrent(context, projectId,
-                display.getName(), display)) {
+                        display.getName(), display)
+                || Boolean.FALSE.equals(
+                        Uploader.existsKey(settings, key))) {
             Uploader.putKey(settings, key, display);
         }
         ActivityLog.log(context, projectId, "share",
@@ -258,6 +286,15 @@ final class ShareManager {
         if (project == null) throw new Exception("Project not found.");
         File file = ProjectStore.childFile(
                 ProjectStore.projectDir(context, projectId), fileName);
+        // Reports/invoices only: this path must never become a
+        // way to publish project.json or a capture sidecar into
+        // a client-facing folder.
+        String lower = file.getName().toLowerCase(
+                java.util.Locale.US);
+        if (!lower.endsWith(".html") && !lower.endsWith(".pdf")) {
+            throw new Exception("Only report/invoice documents "
+                    + "can be shared this way.");
+        }
         if (!file.isFile()) {
             throw new Exception("Generate the report first.");
         }

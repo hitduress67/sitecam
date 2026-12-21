@@ -8,8 +8,10 @@ import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
+import android.os.Build;
 import android.view.Gravity;
 import android.view.View;
+import android.view.accessibility.AccessibilityNodeInfo;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.LinearLayout;
@@ -41,7 +43,9 @@ final class Ui {
     static final int AMBER_SOFT = Color.rgb(0xFE, 0xF3, 0xC7);
     static final int DESTRUCTIVE = Color.rgb(0xB3, 0x26, 0x1E);
     static final int DESTRUCTIVE_SOFT = Color.rgb(0xFD, 0xEC, 0xEA);
-    static final int DISABLED_TEXT = Color.rgb(0x9A, 0xA3, 0xAD);
+    /** Readable on the disabled grey (~4:1); the old #9AA3AD was
+     *  ~2.2:1, illegible in sunlight even for a disabled label. */
+    static final int DISABLED_TEXT = Color.rgb(0x6B, 0x76, 0x83);
 
     private Ui() {}
 
@@ -83,7 +87,9 @@ final class Ui {
         GradientDrawable mask = rounded(a, Color.WHITE, radiusDp);
         int rippleColour = fill == ACCENT
                 ? Color.argb(70, 0xFF, 0xFF, 0xFF)
-                : Color.argb(45, 0x09, 0x67, 0xD2);
+                : fill == DESTRUCTIVE_SOFT
+                        ? Color.argb(45, 0xB3, 0x26, 0x1E)
+                        : Color.argb(45, 0x09, 0x67, 0xD2);
         return new RippleDrawable(ColorStateList.valueOf(rippleColour),
                 content, mask);
     }
@@ -105,7 +111,47 @@ final class Ui {
         TextView t = text(a, s, 18, NAVY);
         t.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
         t.setPadding(0, dp(a, 16), 0, dp(a, 8));
+        asHeading(t);
         return t;
+    }
+
+    /** TalkBack heading navigation (swipe by headings) needs the
+     *  heading flag; a big bold TextView alone is not a heading. */
+    static void asHeading(View v) {
+        if (Build.VERSION.SDK_INT < 28) return;
+        v.setAccessibilityDelegate(new View.AccessibilityDelegate() {
+            @Override
+            public void onInitializeAccessibilityNodeInfo(View host,
+                    AccessibilityNodeInfo info) {
+                super.onInitializeAccessibilityNodeInfo(host, info);
+                info.setHeading(true);
+            }
+        });
+    }
+
+    /** A clickable TextView/LinearLayout must announce as a button,
+     *  not as plain text that happens to react to taps. */
+    static void asButton(View v) {
+        v.setAccessibilityDelegate(new View.AccessibilityDelegate() {
+            @Override
+            public void onInitializeAccessibilityNodeInfo(View host,
+                    AccessibilityNodeInfo info) {
+                super.onInitializeAccessibilityNodeInfo(host, info);
+                info.setClassName("android.widget.Button");
+            }
+        });
+    }
+
+    /** Bold navy label above a field/spinner. Hidden from TalkBack:
+     *  the control itself carries the same name. */
+    static TextView formLabel(Activity a, String s) {
+        TextView label = text(a, s, 14, NAVY);
+        label.setTypeface(
+                Typeface.create("sans-serif-medium", Typeface.BOLD));
+        label.setPadding(0, dp(a, 8), 0, 0);
+        label.setImportantForAccessibility(
+                View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        return label;
     }
 
     // ---------- buttons ----------
@@ -133,7 +179,9 @@ final class Ui {
     static void setButtonEnabled(Activity a, Button b, boolean enabled,
                                  boolean primary) {
         b.setEnabled(enabled);
-        b.setAlpha(enabled ? 1f : 0.55f);
+        // No alpha fade on top of the grey style: it washed the
+        // label out to ~2:1. Grey fill + muted text says disabled.
+        b.setAlpha(1f);
         if (!enabled) {
             b.setTextColor(DISABLED_TEXT);
             b.setBackground(rounded(a, Color.rgb(0xEE, 0xF0, 0xF2), 12,
@@ -173,8 +221,9 @@ final class Ui {
         if (onClick == null) {
             // A button with no action must look and behave disabled.
             b.setEnabled(false);
-            b.setAlpha(0.55f);
             b.setTextColor(DISABLED_TEXT);
+            b.setBackground(rounded(a, Color.rgb(0xEE, 0xF0, 0xF2), 12,
+                    DIVIDER, 1));
         }
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
@@ -228,6 +277,7 @@ final class Ui {
         if (onClick != null) {
             t.setClickable(true);
             t.setFocusable(true);
+            asButton(t);
             t.setOnClickListener(onClick);
         }
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
@@ -261,6 +311,7 @@ final class Ui {
         if (onClick != null) {
             row.setClickable(true);
             row.setFocusable(true);
+            asButton(row);
             row.setOnClickListener(onClick);
         }
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
@@ -285,6 +336,10 @@ final class Ui {
 
         LinearLayout texts = new LinearLayout(a);
         texts.setOrientation(LinearLayout.VERTICAL);
+        // The row's content description already says label +
+        // subtitle; without this TalkBack reads them twice.
+        texts.setImportantForAccessibility(
+                View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
         TextView labelView = text(a, label, 16, TEXT);
         labelView.setTypeface(
                 Typeface.create("sans-serif-medium", Typeface.BOLD));
@@ -331,16 +386,13 @@ final class Ui {
         // A visible label above the field: a hint alone disappears
         // as soon as the user types, leaving the field unlabelled.
         if (hint != null && !hint.isEmpty()) {
-            TextView label = text(a, hint, 14, NAVY);
-            label.setTypeface(
-                    Typeface.create("sans-serif-medium", Typeface.BOLD));
-            label.setPadding(0, dp(a, 8), 0, 0);
-            label.setImportantForAccessibility(
-                    View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-            form.addView(label);
+            form.addView(formLabel(a, hint));
         }
         EditText input = new EditText(a);
-        input.setHint(hint);
+        // No hint inside the box: it duplicated the label above
+        // word for word. Callers that want an example inside the
+        // empty field set their own hint after this returns.
+        input.setHint(null);
         input.setText(value == null ? "" : value);
         input.setTextSize(16);
         input.setTextColor(TEXT);
@@ -385,6 +437,7 @@ final class Ui {
         back.setContentDescription("Back");
         back.setClickable(true);
         back.setFocusable(true);
+        asButton(back);
         back.setBackground(ripple(a, ACCENT_SOFT, 24,
                 Color.TRANSPARENT, 0));
         back.setOnClickListener(onBack);
@@ -395,9 +448,14 @@ final class Ui {
         TextView heading = text(a, title, 26, NAVY);
         heading.setTypeface(
                 Typeface.create("sans-serif-medium", Typeface.BOLD));
+        asHeading(heading);
         row.addView(heading, new LinearLayout.LayoutParams(
                 0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-        root.addView(row);
+        LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        rowLp.setMargins(0, 0, 0, dp(a, 8));
+        root.addView(row, rowLp);
     }
 
     /** Muted explainer line under a heading or control. */
@@ -428,14 +486,46 @@ final class Ui {
         TextView h = text(a, heading, 18, TEXT);
         h.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
         h.setGravity(Gravity.CENTER);
+        asHeading(h);
         empty.addView(h);
         TextView b = text(a, body, 14, MUTED);
         b.setGravity(Gravity.CENTER);
         empty.addView(b);
         if (actionLabel != null && onAction != null) {
-            empty.addView(primaryButton(a, actionLabel, onAction));
+            Button action = primaryButton(a, actionLabel, onAction);
+            LinearLayout.LayoutParams lp =
+                    (LinearLayout.LayoutParams) action.getLayoutParams();
+            lp.setMargins(0, dp(a, 12), 0, 0);
+            empty.addView(action);
         }
         return empty;
+    }
+
+    /**
+     * Loading state in the same card language as emptyState: a
+     * spinner plus what is being loaded, announced politely.
+     * Plain "Loading…" text gave no sign anything was happening.
+     */
+    static LinearLayout loadingState(Activity a, String message) {
+        LinearLayout card = card(a);
+        card.setOrientation(LinearLayout.HORIZONTAL);
+        card.setGravity(Gravity.CENTER_VERTICAL);
+        card.setPadding(dp(a, 16), dp(a, 16), dp(a, 16), dp(a, 16));
+        card.setAccessibilityLiveRegion(
+                View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        ProgressBar spinner = new ProgressBar(a);
+        spinner.setIndeterminate(true);
+        spinner.setIndeterminateTintList(ColorStateList.valueOf(ACCENT));
+        spinner.setImportantForAccessibility(
+                View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        LinearLayout.LayoutParams spinLp = new LinearLayout.LayoutParams(
+                dp(a, 32), dp(a, 32));
+        spinLp.setMargins(0, 0, dp(a, 12), 0);
+        card.addView(spinner, spinLp);
+        card.addView(text(a, message, 15, MUTED),
+                new LinearLayout.LayoutParams(
+                        0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        return card;
     }
 
     /**
@@ -454,7 +544,10 @@ final class Ui {
         form.setPadding(dp(a, 24), dp(a, 20), dp(a, 24), dp(a, 20));
         ProgressBar spinner = new ProgressBar(a);
         spinner.setIndeterminate(true);
-        spinner.setContentDescription(title);
+        spinner.setIndeterminateTintList(ColorStateList.valueOf(ACCENT));
+        // Title + message already say what is happening.
+        spinner.setImportantForAccessibility(
+                View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         LinearLayout.LayoutParams spinLp = new LinearLayout.LayoutParams(
                 dp(a, 40), dp(a, 40));
         spinLp.setMargins(0, 0, dp(a, 16), 0);

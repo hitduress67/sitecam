@@ -8,6 +8,9 @@
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
+# Syntax-gate the checkers themselves first (a broken checker
+# that exits 0 would silently pass everything below).
+python3 -c 'import glob,sys; [compile(open(f).read(), f, "exec") for f in sorted(glob.glob("scripts/*.py"))]' 
 python3 scripts/check_manifest.py
 python3 scripts/check_features.py
 python3 scripts/check_versions.py

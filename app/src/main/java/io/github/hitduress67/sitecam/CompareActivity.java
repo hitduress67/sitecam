@@ -28,6 +28,11 @@ public class CompareActivity extends Activity {
     private static final int MUTED = Color.rgb(0x9A, 0xA3, 0xAF);
     private static final int ACCENT = Color.rgb(0xE0, 0x8A, 0x3C);
 
+    private ZoomImageView beforeView;
+    private ZoomImageView afterView;
+    private Bitmap beforeBitmap;
+    private Bitmap afterBitmap;
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
@@ -63,16 +68,16 @@ public class CompareActivity extends Activity {
 
         LinearLayout panes = new LinearLayout(this);
         panes.setOrientation(LinearLayout.HORIZONTAL);
-        ZoomImageView beforeView = pane(panes, "BEFORE", before);
-        ZoomImageView afterView = pane(panes, "AFTER", after);
+        beforeView = pane(panes, "BEFORE", before);
+        afterView = pane(panes, "AFTER", after);
         beforeView.setSyncPeer(afterView);
         afterView.setSyncPeer(beforeView);
         root.addView(panes, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
         setContentView(root);
 
-        loadInto(projectId, before, beforeView);
-        loadInto(projectId, after, afterView);
+        loadInto(projectId, before, beforeView, true);
+        loadInto(projectId, after, afterView, false);
     }
 
     private ZoomImageView pane(LinearLayout parent, String label,
@@ -110,7 +115,7 @@ public class CompareActivity extends Activity {
     }
 
     private void loadInto(String projectId, JSONObject capture,
-                          ZoomImageView view) {
+                          ZoomImageView view, boolean isBefore) {
         File file = ProjectStore.displayFile(this, projectId, capture);
         boolean isVideo = "video".equals(capture.optString("kind"))
                 || capture.optString("file_name")
@@ -119,8 +124,19 @@ public class CompareActivity extends Activity {
             Bitmap bitmap = isVideo ? PhotoFiles.videoFrame(file, 1280)
                     : PhotoFiles.decodeDownsampled(file, 1600);
             runOnUiThread(() -> {
-                if (isFinishing() || isDestroyed()) return;
-                if (bitmap != null) view.setImageBitmap(bitmap);
+                if (isFinishing() || isDestroyed()) {
+                    // Free now instead of leaving a 1600px decode
+                    // for GC after the screen is gone.
+                    if (bitmap != null && !bitmap.isRecycled()) {
+                        bitmap.recycle();
+                    }
+                    return;
+                }
+                if (bitmap != null) {
+                    if (isBefore) beforeBitmap = bitmap;
+                    else afterBitmap = bitmap;
+                    view.setImageBitmap(bitmap);
+                }
                 else Toast.makeText(this, "Could not open "
                         + capture.optString("file_name")
                         + " — that side stays blank. The other "
@@ -128,5 +144,20 @@ public class CompareActivity extends Activity {
                         Toast.LENGTH_LONG).show();
             });
         }).start();
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (beforeView != null) beforeView.setImageBitmap(null);
+        if (afterView != null) afterView.setImageBitmap(null);
+        if (beforeBitmap != null && !beforeBitmap.isRecycled()) {
+            beforeBitmap.recycle();
+        }
+        if (afterBitmap != null && !afterBitmap.isRecycled()) {
+            afterBitmap.recycle();
+        }
+        beforeBitmap = null;
+        afterBitmap = null;
+        super.onDestroy();
     }
 }

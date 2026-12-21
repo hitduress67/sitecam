@@ -8,6 +8,46 @@ going forward (the initial 0.1.0 build used versionCode 1).
 
 ## [Unreleased]
 
+## [1.5.0 "Forge"] - 2026-12-21
+
+Swarm loop release: six parallel workstreams (camera QA, UX,
+sync/upload fault hunt, reports/data, performance, tests/core)
+integrated. Roughly 150 further faults found and fixed.
+
+### Fixed
+- **Camera**: dead digital-zoom pills, lens-switch thrash at
+  boundaries, tap-to-focus that never locked, front torch dead
+  control (now screen light), recording failures ejecting to the
+  system camera, double-tap Record races, rapid-fire shutter
+  blocking on JPEG write, busy/disconnect recovery in place,
+  depth/IR aux cameras offered as lenses, preview framing jumps.
+- **Sync/upload/share**: cross-origin redirect leaked the photo
+  body (now refused), sync listing keyed by basename picked the
+  wrong photo, hash-mismatch download destroyed the local copy,
+  deleted captures now propagate to the server, client updates
+  no longer partially upload, S3 multipart above 4.5GB,
+  virtual-host bucket duplication, Wi-Fi-only retry loop,
+  stalled-upload watchdog, permanent errors parked not retried
+  forever, queue pruning, credential/URL scrubbing in errors.
+- **Reports/data**: PDF large-project caps with explicit
+  omission notices, progress + Back-to-cancel, backup/restore
+  atomicity with rollback, export manifest verification,
+  invoice/form edge cases, custom template deletion.
+- **Performance/memory**: pixel-area decode budget (square-photo
+  OOM), thumbnail stale-skip + RGB_565, markup/document async
+  load (was UI-thread decode), draft autosave off UI thread,
+  analysis no longer rewrites project.json per capture.
+- **Core**: SigV4 header injection, XML parser quote/entity
+  faults, zip reserved names, money parsing, search diacritic
+  folding, CSV formula guard, webhook URL validation, zoom
+  maths extremes. 113 Rust tests (was 95).
+
+### Added
+- Bulk all-captures CSV and all-projects JSON export; webhook
+  bounded retry; UX polish across search/timeline/map/settings/
+  onboarding (empty/loading/error states, accessibility,
+  plain-English labels).
+
 ## [1.4.0 "Camera"] - 2026-12-21
 
 ### Fixed

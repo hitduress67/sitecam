@@ -20,6 +20,7 @@ import android.hardware.camera2.CameraCharacteristics;
 import android.hardware.camera2.CameraDevice;
 import android.hardware.camera2.CameraManager;
 import android.hardware.camera2.CaptureRequest;
+import android.hardware.camera2.CaptureResult;
 import android.hardware.camera2.TotalCaptureResult;
 import android.hardware.camera2.params.MeteringRectangle;
 import android.hardware.camera2.params.StreamConfigurationMap;
@@ -58,6 +59,8 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.HashSet;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -97,7 +100,7 @@ public class CameraActivity extends Activity {
     private static final int REQ_PERMISSIONS = 41;
 
     private String projectId;
-    private String fileName;
+    private volatile String fileName;
     private boolean videoMode;
     private boolean allowModeSwitch;
 
@@ -133,6 +136,10 @@ public class CameraActivity extends Activity {
             new ConcurrentHashMap<>();
     private static final ExecutorService FINALISE_POOL =
             Executors.newSingleThreadExecutor();
+    // JPEG writes separate from finalisation: a slow stamp/hash/
+    // upload of shot 1 must not delay writing shot 2 to disk.
+    private static final ExecutorService WRITE_POOL =
+            Executors.newSingleThreadExecutor();
     private Location lastLocation;
     private LocationManager locationManager;
     private final LocationListener locationListener =
@@ -155,10 +162,22 @@ public class CameraActivity extends Activity {
         final float ratio;       // relative to main lens (0.5, 1, 3)
         final String openId;     // camera id to open for this lens
         final boolean viaZoomRatio; // logical cam + CONTROL_ZOOM_RATIO
+        // Physical ratio of the camera that opens for this option:
+        // == ratio for a real lens, 1 for a logical camera and for
+        // digital-zoom steps on the main lens. Crop maths must use
+        // base, or a 2x digital pill sets base=2 and crops by 1x
+        // (dead zoom — the 1.4.0 single-lens fallback bug).
+        final float base;
         LensOption(float ratio, String openId, boolean viaZoomRatio) {
+            this(ratio, openId, viaZoomRatio,
+                    viaZoomRatio ? 1f : ratio);
+        }
+        LensOption(float ratio, String openId, boolean viaZoomRatio,
+                   float base) {
             this.ratio = ratio;
             this.openId = openId;
             this.viaZoomRatio = viaZoomRatio;
+            this.base = base;
         }
     }
     private final List<LensOption> lensOptions = new ArrayList<>();
@@ -171,6 +190,46 @@ public class CameraActivity extends Activity {
     private String forcedCameraId;
     private int captureSequence;
     private int retryAttempts;
+    private boolean cameraKnown;
+    private boolean pendingOpenWanted;
+    private int sessionCreatingGeneration = -1;
+    private boolean startingRecording;
+    private volatile int pendingWrites;
+    private boolean screenLight;
+    private float savedRearZoom = 1f;
+    private float digitalMaxOpen = 1f;
+    private int[] availableAfModes;
+    private int maxAfRegions;
+    private int maxAeRegions;
+    private boolean oisAvailable;
+    private boolean eisAvailable;
+    private int[] availableNrModes;
+    private int[] availableEdgeModes;
+    private android.util.Range<Integer>[] aeFpsRanges;
+    private MeteringRectangle focusRegion;
+    private long focusRegionAt;
+    private boolean focusPending;
+    private boolean scaledDuringTouch;
+    private float touchDownX;
+    private float touchDownY;
+    private View focusRingView;
+    private View flashView;
+    private final Set<String> usedCaptureNames = new HashSet<>();
+    private boolean usedNamesLoaded;
+    private int sizeFallbackLevel;
+    private final Set<String> failedLensIds = new HashSet<>();
+    private float discoveredZoomRatioMax = 1f;
+    private Size[] jpegSizes;
+    private Size[] previewSizes;
+    private Size[] recorderSizes;
+    private final Runnable focusTimeout = () -> {
+        if (focusPending) {
+            focusPending = false;
+            hideFocusRing();
+            updateStatusText();
+            refreshPreview();
+        }
+    };
     private LinearLayout topBarView;
 
     private HandlerThread thread;
@@ -181,9 +240,10 @@ public class CameraActivity extends Activity {
     private ImageReader imageReader;
     private MediaRecorder recorder;
     private boolean recording;
-    private boolean capturing;
-    private int capturingGeneration = -1;
-    private String capturingFileName;
+    private volatile boolean capturing;
+    private volatile int capturingGeneration = -1;
+    private volatile String capturingFileName;
+    private Location capturingLocation;
     private boolean opening;
     private int openingGeneration = -1;
     private int generation;
@@ -315,6 +375,7 @@ public class CameraActivity extends Activity {
     protected void onResume() {
         super.onResume();
         resumed = true;
+        if (screenLight) applyScreenLight(true);
         startLocationUpdates();
         thread = new HandlerThread("sitecam-camera");
         thread.start();
@@ -329,9 +390,19 @@ public class CameraActivity extends Activity {
     @Override
     protected void onPause() {
         resumed = false;
+        pendingOpenWanted = false;
+        applyScreenLight(false);
         stopLocationUpdates();
         boolean wasRecording = recording;
+        boolean wasStarting = startingRecording;
         closeCamera();
+        if (wasStarting && !wasRecording) {
+            File partial = outputFile();
+            if (partial.exists()
+                    && PhotoFiles.videoDurationMs(partial) <= 0) {
+                partial.delete();
+            }
+        }
         if (thread != null) {
             thread.quitSafely();
             try {
@@ -362,8 +433,8 @@ public class CameraActivity extends Activity {
         if (recording) {
             // Back = stop, save, and leave (explicit exit).
             stopRecordingAndFinish(true);
-        } else if (capturing) {
-            Toast.makeText(this, "Capturing…", Toast.LENGTH_SHORT).show();
+        } else if (capturing || startingRecording || pendingWrites > 0) {
+            Toast.makeText(this, "Saving…", Toast.LENGTH_SHORT).show();
         } else {
             cancelFinish();
         }
@@ -436,8 +507,8 @@ public class CameraActivity extends Activity {
     private void exitToGallery() {
         if (recording) {
             stopRecordingAndFinish(true);
-        } else if (capturing) {
-            Toast.makeText(this, "Capturing…", Toast.LENGTH_SHORT).show();
+        } else if (capturing || startingRecording || pendingWrites > 0) {
+            Toast.makeText(this, "Saving…", Toast.LENGTH_SHORT).show();
         } else {
             cancelFinish();
         }
@@ -490,6 +561,13 @@ public class CameraActivity extends Activity {
 
             @Override
             public boolean onSurfaceTextureDestroyed(SurfaceTexture surface) {
+                // The session surface is about to die; keeping the
+                // camera open left a frozen preview that
+                // openWhenReady would never repair (camera != null,
+                // session != null). Close so the next surface
+                // reopens cleanly. onPause already handled a
+                // recording in progress.
+                if (!finished) closeCamera();
                 return true;
             }
 
@@ -506,20 +584,64 @@ public class CameraActivity extends Activity {
         gridLp.gravity = Gravity.CENTER;
         frame.addView(gridView, gridLp);
 
+        // Tap-focus ring and capture flash: immediate feedback
+        // that the tap/shot registered (latency is otherwise
+        // invisible until the thumbnail updates).
+        focusRingView = new View(this);
+        focusRingView.setBackground(Ui.oval(Color.TRANSPARENT,
+                Color.WHITE, Ui.dp(this, 2)));
+        focusRingView.setVisibility(View.GONE);
+        focusRingView.setImportantForAccessibility(
+                View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        FrameLayout.LayoutParams ringLp = new FrameLayout.LayoutParams(
+                Ui.dp(this, 72), Ui.dp(this, 72));
+        ringLp.gravity = Gravity.TOP | Gravity.START;
+        frame.addView(focusRingView, ringLp);
+        flashView = new View(this);
+        flashView.setBackgroundColor(Color.WHITE);
+        flashView.setAlpha(0f);
+        flashView.setVisibility(View.GONE);
+        flashView.setImportantForAccessibility(
+                View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        frame.addView(flashView, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT));
+
         scaleDetector = new ScaleGestureDetector(this,
                 new ScaleGestureDetector.SimpleOnScaleGestureListener() {
                     @Override
                     public boolean onScale(ScaleGestureDetector detector) {
+                        scaledDuringTouch = true;
                         setZoom(zoom * detector.getScaleFactor());
                         return true;
                     }
                 });
         previewView.setOnTouchListener((view, event) -> {
             scaleDetector.onTouchEvent(event);
-            if (event.getAction() == MotionEvent.ACTION_UP
-                    && !scaleDetector.isInProgress()) {
-                tapToFocus(event.getX(), event.getY(),
-                        view.getWidth(), view.getHeight());
+            switch (event.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    scaledDuringTouch = false;
+                    touchDownX = event.getX();
+                    touchDownY = event.getY();
+                    break;
+                case MotionEvent.ACTION_POINTER_DOWN:
+                    scaledDuringTouch = true;
+                    break;
+                case MotionEvent.ACTION_UP:
+                    // A pinch ends with ACTION_UP too: without the
+                    // scaled/movement checks every pinch finished by
+                    // refocusing wherever the last finger lifted.
+                    if (!scaledDuringTouch
+                            && !scaleDetector.isInProgress()
+                            && Math.hypot(event.getX() - touchDownX,
+                                    event.getY() - touchDownY)
+                                    < Ui.dp(this, 24)) {
+                        tapToFocus(event.getX(), event.getY(),
+                                view.getWidth(), view.getHeight());
+                    }
+                    break;
+                default:
+                    break;
             }
             return true;
         });
@@ -594,6 +716,7 @@ public class CameraActivity extends Activity {
         statusView.setGravity(Gravity.CENTER);
         // Two lines: "no sound (mic off)" must never be cut off.
         statusView.setMaxLines(2);
+        statusView.setMinLines(2);
         statusView.setEllipsize(android.text.TextUtils.TruncateAt.END);
         controls.addView(statusView);
 
@@ -636,7 +759,7 @@ public class CameraActivity extends Activity {
         noteChip.setMinHeight(Ui.dp(this, 48));
         noteChip.setPadding(Ui.dp(this, 18), Ui.dp(this, 8),
                 Ui.dp(this, 18), Ui.dp(this, 8));
-        noteChip.setVisibility(View.GONE);
+        noteChip.setVisibility(View.INVISIBLE);
         noteChip.setOnClickListener(v -> promptSessionNote());
         LinearLayout.LayoutParams noteLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
@@ -669,6 +792,8 @@ public class CameraActivity extends Activity {
         shutterButton.setPadding(0, 0, 0, 0);
         shutterButton.setAlpha(0.45f); // dim until preview live; tap explains
         shutterButton.setOnClickListener(v -> {
+            v.performHapticFeedback(
+                    android.view.HapticFeedbackConstants.KEYBOARD_TAP);
             if (videoMode) {
                 if (recording) stopRecordingAndFinish(false);
                 else startRecording();
@@ -910,7 +1035,10 @@ public class CameraActivity extends Activity {
         lp.gravity = Gravity.CENTER_HORIZONTAL;
         lp.setMargins(0, Ui.dp(this, 4), 0, Ui.dp(this, 4));
         pill.setLayoutParams(lp);
-        pill.setVisibility(View.GONE);
+        // INVISIBLE, not GONE: reserving the row keeps the
+        // letterboxed preview the same size before/after lens
+        // discovery and front/back flips (no framing jump).
+        pill.setVisibility(View.INVISIBLE);
         lensPillView = pill;
         return pill;
     }
@@ -920,7 +1048,7 @@ public class CameraActivity extends Activity {
         lensPillView.removeAllViews();
         lensSegments.clear();
         boolean show = !frontFacing && lensOptions.size() > 1;
-        lensPillView.setVisibility(show ? View.VISIBLE : View.GONE);
+        lensPillView.setVisibility(show ? View.VISIBLE : View.INVISIBLE);
         if (!show) return;
         for (LensOption option : lensOptions) {
             TextView segment = new TextView(this);
@@ -939,7 +1067,7 @@ public class CameraActivity extends Activity {
                     + (option.ratio < 0.9f ? ", ultra-wide"
                             : option.ratio > 1.4f ? ", telephoto" : ", main"));
             segment.setOnClickListener(v -> {
-                if (recording) {
+                if (recording || startingRecording) {
                     Toast.makeText(this,
                             "Stop recording to switch lens.",
                             Toast.LENGTH_SHORT).show();
@@ -1044,7 +1172,7 @@ public class CameraActivity extends Activity {
                 Toast.makeText(this,
                         "Documents are captured as photos.",
                         Toast.LENGTH_SHORT).show();
-            } else if (recording) {
+            } else if (recording || startingRecording) {
                 Toast.makeText(this, "Stop recording to switch mode.",
                         Toast.LENGTH_SHORT).show();
             } else if (capturing) {
@@ -1078,11 +1206,14 @@ public class CameraActivity extends Activity {
      * entry to video; a permanent denial records silent video.
      */
     private void switchMode(boolean toVideo) {
-        if (finished || recording || capturing || toVideo == videoMode
+        if (finished || recording || startingRecording || capturing
+                || pendingWrites > 0 || toVideo == videoMode
                 || !allowModeSwitch) {
             return;
         }
         closeCamera();
+        sizeFallbackLevel = 0;
+        focusRegion = null;
         videoMode = toVideo;
         fileName = uniqueCaptureName(toVideo ? "VID_" : "IMG_",
                 toVideo ? ".mp4" : ".jpg");
@@ -1111,17 +1242,25 @@ public class CameraActivity extends Activity {
     }
 
     /** Timestamp name that cannot overwrite an existing capture. */
-    private String uniqueCaptureName(String prefix, String ext) {
-        java.util.Set<String> used = new java.util.HashSet<>();
-        JSONObject project = ProjectStore.load(this, projectId);
-        org.json.JSONArray captures = project == null ? null
-                : project.optJSONArray("captures");
-        if (captures != null) {
-            for (int i = 0; i < captures.length(); i++) {
-                JSONObject c = captures.optJSONObject(i);
-                if (c != null) used.add(c.optString("file_name"));
+    private synchronized String uniqueCaptureName(String prefix, String ext) {
+        // Cache the project's capture names once: re-parsing the
+        // whole project JSON on the UI thread for every rapid-fire
+        // shot stalled the shutter in large projects.
+        if (!usedNamesLoaded) {
+            usedNamesLoaded = true;
+            JSONObject project = ProjectStore.load(this, projectId);
+            org.json.JSONArray captures = project == null ? null
+                    : project.optJSONArray("captures");
+            if (captures != null) {
+                for (int i = 0; i < captures.length(); i++) {
+                    JSONObject c = captures.optJSONObject(i);
+                    if (c != null) {
+                        usedCaptureNames.add(c.optString("file_name"));
+                    }
+                }
             }
         }
+        java.util.Set<String> used = usedCaptureNames;
         File dir = ProjectStore.projectDir(this, projectId);
         // Sequence + random suffix: rapid captures in the same
         // millisecond must never mint the same name.
@@ -1134,6 +1273,7 @@ public class CameraActivity extends Activity {
                 || new File(dir, name).exists(); n++) {
             name = stem + "_" + n + ext;
         }
+        used.add(name);
         return name;
     }
 
@@ -1220,7 +1360,8 @@ public class CameraActivity extends Activity {
             // The SurfaceTextureListener calls back when ready.
             return;
         }
-        if (camera != null && session == null && !recording) {
+        if (camera != null && session == null && !recording
+                && !startingRecording) {
             // Camera opened before the surface existed: create the
             // session now instead of leaving a dead preview.
             createSession(generation);
@@ -1240,6 +1381,22 @@ public class CameraActivity extends Activity {
                 CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE);
         return size == null ? 0
                 : (long) size.getWidth() * size.getHeight();
+    }
+
+    /** Depth/IR aux cameras lack BACKWARD_COMPATIBLE and must
+     *  never appear as a lens pill or the front camera. */
+    private static boolean isBackwardCompatible(
+            CameraCharacteristics chars) {
+        int[] caps = chars.get(
+                CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES);
+        if (caps == null) return true;
+        for (int cap : caps) {
+            if (cap == CameraCharacteristics
+                    .REQUEST_AVAILABLE_CAPABILITIES_BACKWARD_COMPATIBLE) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static boolean isLogicalMulti(CameraCharacteristics chars) {
@@ -1272,8 +1429,13 @@ public class CameraActivity extends Activity {
             String largestId = null;
             long largestArea = -1;
             for (String id : rearIds) {
-                CameraCharacteristics chars =
-                        manager.getCameraCharacteristics(id);
+                CameraCharacteristics chars;
+                try {
+                    chars = manager.getCameraCharacteristics(id);
+                } catch (Exception e) {
+                    continue;
+                }
+                if (!isBackwardCompatible(chars)) continue;
                 if (logicalId == null && isLogicalMulti(chars)
                         && chars.getPhysicalCameraIds().size() > 1) {
                     logicalId = id;
@@ -1298,10 +1460,19 @@ public class CameraActivity extends Activity {
                     range = mainChars.get(CameraCharacteristics
                             .CONTROL_ZOOM_RATIO_RANGE);
                 }
+                if (range != null) {
+                    discoveredZoomRatioMax = range.getUpper();
+                }
                 for (String physicalId : mainChars.getPhysicalCameraIds()) {
                     covered.add(physicalId);
-                    CameraCharacteristics phys = manager
-                            .getCameraCharacteristics(physicalId);
+                    CameraCharacteristics phys;
+                    try {
+                        phys = manager
+                                .getCameraCharacteristics(physicalId);
+                    } catch (Exception e) {
+                        continue;
+                    }
+                    if (!isBackwardCompatible(phys)) continue;
                     float focal = firstFocal(phys);
                     if (focal <= 0f) continue;
                     float ratio = snapRatio(focal / mainFocal);
@@ -1316,8 +1487,13 @@ public class CameraActivity extends Activity {
             // is often separate on Samsung): open directly.
             for (String id : rearIds) {
                 if (covered.contains(id)) continue;
-                CameraCharacteristics chars =
-                        manager.getCameraCharacteristics(id);
+                CameraCharacteristics chars;
+                try {
+                    chars = manager.getCameraCharacteristics(id);
+                } catch (Exception e) {
+                    continue;
+                }
+                if (!isBackwardCompatible(chars)) continue;
                 float focal = firstFocal(chars);
                 if (focal <= 0f) continue;
                 float ratio = snapRatio(focal / mainFocal);
@@ -1343,10 +1519,10 @@ public class CameraActivity extends Activity {
                 float max = digital == null ? 1f
                         : Math.min(8f, digital);
                 if (max >= 2f) {
-                    addLensOption(new LensOption(2f, mainRearId, false));
+                    addLensOption(new LensOption(2f, mainRearId, false, 1f));
                 }
                 if (max >= 4f) {
-                    addLensOption(new LensOption(4f, mainRearId, false));
+                    addLensOption(new LensOption(4f, mainRearId, false, 1f));
                 }
                 lensOptions.sort((a, b) -> Float.compare(a.ratio, b.ratio));
             }
@@ -1359,6 +1535,10 @@ public class CameraActivity extends Activity {
     }
 
     private void addLensOption(LensOption option) {
+        if (failedLensIds.contains(option.openId)
+                && !option.openId.equals(mainRearId)) {
+            return;
+        }
         for (LensOption existing : lensOptions) {
             if (Math.abs(existing.ratio - option.ratio) < 0.12f) return;
         }
@@ -1390,7 +1570,16 @@ public class CameraActivity extends Activity {
         // until onOpened — without this a second call leaked an
         // ImageReader and blocked on the old semaphore, then failed
         // as "camera busy".
-        if (finished || opening || camera != null || handler == null) return;
+        if (finished || camera != null || handler == null) return;
+        if (opening) {
+            // A flip/lens switch raced an in-flight open: remember
+            // the request instead of starting a second concurrent
+            // open (HAL "max cameras" error) or dropping it (dead
+            // preview). The stale callback re-opens for us.
+            pendingOpenWanted = true;
+            return;
+        }
+        pendingOpenWanted = false;
         opening = true;
         final int gen = generation;
         openingGeneration = gen;
@@ -1408,8 +1597,14 @@ public class CameraActivity extends Activity {
             hasBackCamera = false;
             List<String> rearIds = new ArrayList<>();
             String frontId = null;
+            long frontArea = -1;
             for (String id : manager.getCameraIdList()) {
-                CameraCharacteristics chars = manager.getCameraCharacteristics(id);
+                CameraCharacteristics chars;
+                try {
+                    chars = manager.getCameraCharacteristics(id);
+                } catch (Exception e) {
+                    continue;
+                }
                 Integer facing = chars.get(CameraCharacteristics.LENS_FACING);
                 boolean isFront = facing != null
                         && facing == CameraCharacteristics.LENS_FACING_FRONT;
@@ -1417,15 +1612,20 @@ public class CameraActivity extends Activity {
                         && facing == CameraCharacteristics.LENS_FACING_BACK;
                 // External/auxiliary/depth cameras are neither:
                 // never present one as the back camera.
-                if (isFront) {
+                if (isFront && isBackwardCompatible(chars)) {
                     hasFrontCamera = true;
-                    if (frontId == null) frontId = id;
+                    long area = pixelArea(chars);
+                    if (area > frontArea) {
+                        frontArea = area;
+                        frontId = id;
+                    }
                 }
                 if (isBack) {
                     hasBackCamera = true;
                     rearIds.add(id);
                 }
-                if (fallback == null && (isBack || isFront)) {
+                if (fallback == null && (isBack || isFront)
+                        && isBackwardCompatible(chars)) {
                     fallback = id;
                     fallbackFront = isFront;
                 }
@@ -1437,6 +1637,7 @@ public class CameraActivity extends Activity {
             // cover (common for ultra-wide on Samsung) are opened
             // directly. Generic — nothing model-specific.
             discoverLenses(manager, rearIds);
+            cameraKnown = true;
             if (frontFacing) {
                 chosen = frontId;
                 currentLensBase = 1f;
@@ -1459,7 +1660,9 @@ public class CameraActivity extends Activity {
             CameraCharacteristics chars = manager.getCameraCharacteristics(cameraId);
             Boolean flash = chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE);
             hasFlash = flash != null && flash;
-            if (torchOn && !hasFlash) torchOn = false;
+            // Keep torchOn as the user's intent across a lens
+            // without a flash (ultra-wide): it resumes on the main
+            // lens instead of being silently forgotten.
             Integer orientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION);
             sensorOrientation = orientation == null ? 90 : orientation;
             sensorArray = chars.get(
@@ -1483,6 +1686,29 @@ public class CameraActivity extends Activity {
                     CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM);
             float digitalMax = digitalZoom == null ? 1f
                     : Math.max(1f, Math.min(10f, digitalZoom));
+            digitalMaxOpen = digitalMax;
+            availableAfModes = chars.get(
+                    CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES);
+            Integer afRegions = chars.get(
+                    CameraCharacteristics.CONTROL_MAX_REGIONS_AF);
+            Integer aeRegions = chars.get(
+                    CameraCharacteristics.CONTROL_MAX_REGIONS_AE);
+            maxAfRegions = afRegions == null ? 0 : afRegions;
+            maxAeRegions = aeRegions == null ? 0 : aeRegions;
+            int[] oisModes = chars.get(CameraCharacteristics
+                    .LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION);
+            oisAvailable = oisModes != null && containsMode(oisModes,
+                    CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON);
+            int[] eisModes = chars.get(CameraCharacteristics
+                    .CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES);
+            eisAvailable = eisModes != null && containsMode(eisModes,
+                    CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON);
+            availableNrModes = chars.get(CameraCharacteristics
+                    .NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES);
+            availableEdgeModes = chars.get(CameraCharacteristics
+                    .EDGE_AVAILABLE_EDGE_MODES);
+            aeFpsRanges = chars.get(CameraCharacteristics
+                    .CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES);
             if (frontFacing) {
                 minZoom = 1f;
                 maxZoom = digitalMax;
@@ -1492,9 +1718,19 @@ public class CameraActivity extends Activity {
                         : lensOptions.get(0).ratio;
                 float lensMax = lensOptions.isEmpty() ? 1f
                         : lensOptions.get(lensOptions.size() - 1).ratio;
-                maxZoom = Math.max(lensMax,
-                        useZoomRatio ? zoomRatioMax
-                                : currentLensBase * digitalMax);
+                // Stable across lens switches: previously maxZoom
+                // depended on the open lens, so the slider thumb
+                // jumped on every lens change at the same zoom.
+                // Physical max (option.base) — not lensMax, which
+                // for single-lens digital steps is 4x and would
+                // claim 4*digitalMax zoom the crop cannot reach.
+                float physicalMax = 1f;
+                for (LensOption option : lensOptions) {
+                    physicalMax = Math.max(physicalMax, option.base);
+                }
+                maxZoom = Math.max(lensMax, Math.max(
+                        discoveredZoomRatioMax,
+                        physicalMax * digitalMax));
                 maxZoom = Math.min(maxZoom, 30f);
             }
             zoom = Math.max(minZoom, Math.min(maxZoom, zoom));
@@ -1505,17 +1741,23 @@ public class CameraActivity extends Activity {
                 fail("This camera cannot be used by SiteCam.");
                 return;
             }
+            jpegSizes = map.getOutputSizes(ImageFormat.JPEG);
+            previewSizes = map.getOutputSizes(SurfaceTexture.class);
+            recorderSizes = map.getOutputSizes(MediaRecorder.class);
             captureSize = videoMode
-                    ? chooseSize(map.getOutputSizes(MediaRecorder.class), 1920, 1080)
-                    : chooseCaptureSize(map.getOutputSizes(ImageFormat.JPEG),
-                            sensorArray);
-            previewSize = choosePreviewSize(
-                    map.getOutputSizes(SurfaceTexture.class), captureSize);
+                    ? chooseSize(recorderSizes,
+                            sizeFallbackLevel >= 2 ? 1280 : 1920,
+                            sizeFallbackLevel >= 2 ? 720 : 1080)
+                    : chooseCaptureSize(jpegSizes, sensorArray,
+                            sizeFallbackLevel >= 2
+                                    ? 8_000_000L : 12_500_000L);
+            previewSize = choosePreviewSize(previewSizes, captureSize,
+                    sizeFallbackLevel >= 1 ? 1280 : 1920);
             layoutPreview();
             if (!videoMode) {
                 if (imageReader != null) imageReader.close();
                 imageReader = ImageReader.newInstance(captureSize.getWidth(),
-                        captureSize.getHeight(), ImageFormat.JPEG, 4);
+                        captureSize.getHeight(), ImageFormat.JPEG, 3);
                 imageReader.setOnImageAvailableListener(
                         reader -> savePhoto(reader), handler);
             }
@@ -1544,7 +1786,7 @@ public class CameraActivity extends Activity {
                     }
                     opening = false;
                     camera = null;
-                    failOrRetry("Camera disconnected.");
+                    handleCameraLost("Camera disconnected.", -1);
                 }
 
                 @Override
@@ -1556,14 +1798,112 @@ public class CameraActivity extends Activity {
                     }
                     opening = false;
                     camera = null;
-                    failOrRetry("Camera error " + error + ".");
+                    handleCameraLost(error == CameraDevice.StateCallback
+                                    .ERROR_CAMERA_IN_USE
+                            || error == CameraDevice.StateCallback
+                                    .ERROR_MAX_CAMERAS_IN_USE
+                            ? "Camera is in use by another app."
+                            : "Camera error " + error + ".", error);
                 }
             }, handler);
         } catch (Exception e) {
             opening = false;
-            fail("Could not open the camera"
-                    + (e.getMessage() == null ? "." : ": " + e.getMessage()));
+            // Busy/disabled/aux-lens failures must not eject the
+            // user to the system camera (which is busy too, or
+            // loses the project): retry / fall back in place.
+            int reason = e instanceof CameraAccessException
+                    ? ((CameraAccessException) e).getReason() : -1;
+            handleCameraLost(reason == CameraAccessException.CAMERA_IN_USE
+                            || reason == CameraAccessException
+                                    .MAX_CAMERAS_IN_USE
+                            ? "Camera is in use by another app."
+                            : "Could not open the camera"
+                                    + (e.getMessage() == null ? "."
+                                            : ": " + e.getMessage()),
+                    reason == CameraAccessException.CAMERA_IN_USE
+                            ? CameraDevice.StateCallback.ERROR_CAMERA_IN_USE
+                            : -1);
         }
+    }
+
+    private static boolean containsMode(int[] modes, int wanted) {
+        if (modes == null) return false;
+        for (int mode : modes) if (mode == wanted) return true;
+        return false;
+    }
+
+    /**
+     * Camera lost/busy/error: save a partial recording if one was
+     * running, drop a failed auxiliary lens back to the main lens,
+     * and retry in place. Only a persistent main-camera failure
+     * falls through to failOrRetry's system-camera fallback; a
+     * busy camera stays here with an explanation (the system
+     * camera cannot open it either).
+     */
+    private void handleCameraLost(String message, int errorCode) {
+        runOnUiThread(() -> {
+            if (finished) return;
+            boolean wasRecording = recording || startingRecording;
+            String savedName = fileName;
+            long takenAt = captureTakenAt;
+            closeCamera();
+            if (wasRecording) {
+                File out = ProjectStore.childFile(
+                        ProjectStore.projectDir(this, projectId), savedName);
+                if (out.exists() && out.length() > 0
+                        && PhotoFiles.videoDurationMs(out) > 0) {
+                    // fileName may have been re-minted by close
+                    // paths; finalise under the recorded name.
+                    String current = fileName;
+                    fileName = savedName;
+                    onCaptureSaved(savedName, true, takenAt);
+                    fileName = current.equals(savedName)
+                            ? fileName : current;
+                } else {
+                    out.delete();
+                }
+                Toast.makeText(this, message
+                        + " Recording stopped.", Toast.LENGTH_LONG).show();
+            }
+            boolean busy = errorCode == CameraDevice.StateCallback
+                            .ERROR_CAMERA_IN_USE
+                    || errorCode == CameraDevice.StateCallback
+                            .ERROR_MAX_CAMERAS_IN_USE;
+            if (busy) {
+                statusView.setText(message
+                        + " Close the other app, then tap the shutter.");
+                updateModeUi();
+                statusView.setText(message
+                        + " Close the other app, then tap the shutter.");
+                return;
+            }
+            if (dropFailedLens(message)) return;
+            failOrRetry(message);
+        });
+    }
+
+    /** A standalone lens that will not open/configure: remove its
+     *  pill and reopen the main lens at 1x instead of failing. */
+    private boolean dropFailedLens(String message) {
+        if (frontFacing || forcedCameraId == null
+                || forcedCameraId.equals(mainRearId)) {
+            return false;
+        }
+        String failedId = forcedCameraId;
+        failedLensIds.add(failedId);
+        lensOptions.removeIf(o -> failedId.equals(o.openId));
+        forcedCameraId = null;
+        currentLensBase = 1f;
+        zoom = Math.max(minZoom, Math.min(maxZoom, 1f));
+        sizeFallbackLevel = 0;
+        Toast.makeText(this, "That lens could not open — "
+                + "back to the main lens.", Toast.LENGTH_LONG).show();
+        statusView.setText("Switching to main lens…");
+        closeCamera();
+        rebuildLensPill();
+        updateZoomUi();
+        openCamera();
+        return true;
     }
 
     /**
@@ -1573,7 +1913,8 @@ public class CameraActivity extends Activity {
      */
     private void retryOpenIfWanted(int staleGen) {
         if (openingGeneration == staleGen) opening = false;
-        if (resumed && !finished && camera == null && !opening) {
+        if (resumed && !finished && camera == null && !opening
+                && pendingOpenWanted) {
             runOnUiThread(this::openWhenReady);
         }
     }
@@ -1581,13 +1922,14 @@ public class CameraActivity extends Activity {
     /** Torch/flip/zoom reflect what this camera can actually do. */
     private void updateControlAvailability() {
         if (torchButton != null) {
-            torchButton.setAlpha(hasFlash ? 1f : 0.45f);
-            torchButton.setContentDescription(!hasFlash ? "No torch"
-                    : torchOn ? "Torch on" : "Torch off");
-            if (torchLabel != null) {
-                torchLabel.setText(!hasFlash ? "No torch"
-                        : torchOn ? "Torch on" : "Torch off");
-            }
+            boolean screen = !hasFlash && frontFacing;
+            torchButton.setAlpha(hasFlash || screen ? 1f : 0.45f);
+            String label = screen
+                    ? (screenLight ? "Light on" : "Screen light")
+                    : !hasFlash ? "No torch"
+                    : torchOn ? "Torch on" : "Torch off";
+            torchButton.setContentDescription(label);
+            if (torchLabel != null) torchLabel.setText(label);
         }
         if (flipButton != null) {
             boolean canFlip = hasFrontCamera && hasBackCamera;
@@ -1640,6 +1982,11 @@ public class CameraActivity extends Activity {
      * the active-array aspect keeps the whole scene.
      */
     private static Size chooseCaptureSize(Size[] sizes, Rect sensorArray) {
+        return chooseCaptureSize(sizes, sensorArray, 12_500_000L);
+    }
+
+    private static Size chooseCaptureSize(Size[] sizes, Rect sensorArray,
+                                          long maxArea) {
         if (sizes == null || sizes.length == 0) return new Size(1920, 1440);
         double sensorAspect = sensorArray == null ? 4.0 / 3.0
                 : (double) sensorArray.width() / sensorArray.height();
@@ -1647,7 +1994,7 @@ public class CameraActivity extends Activity {
         long bestArea = -1;
         for (Size size : sizes) {
             long area = (long) size.getWidth() * size.getHeight();
-            if (area > 12_500_000L) continue;
+            if (area > maxArea) continue;
             double aspect = (double) size.getWidth() / size.getHeight();
             if (Math.abs(aspect - sensorAspect) > 0.02) continue;
             if (area > bestArea) {
@@ -1655,7 +2002,10 @@ public class CameraActivity extends Activity {
                 best = size;
             }
         }
-        return best != null ? best : chooseSize(sizes, 4032, 3024);
+        return best != null ? best
+                : chooseSize(sizes,
+                        maxArea < 12_500_000L ? 3264 : 4032,
+                        maxArea < 12_500_000L ? 2448 : 3024);
     }
 
     /**
@@ -1665,14 +2015,19 @@ public class CameraActivity extends Activity {
      * short-side cap.
      */
     private static Size choosePreviewSize(Size[] sizes, Size capture) {
+        return choosePreviewSize(sizes, capture, 1920);
+    }
+
+    private static Size choosePreviewSize(Size[] sizes, Size capture,
+                                          int maxLong) {
         if (sizes == null || sizes.length == 0) return new Size(1280, 720);
         double captureAspect = (double) capture.getWidth() / capture.getHeight();
         Size best = null;
         long bestArea = -1;
         for (Size size : sizes) {
-            if (Math.max(size.getWidth(), size.getHeight()) > 1920
+            if (Math.max(size.getWidth(), size.getHeight()) > maxLong
                     || (long) size.getWidth() * size.getHeight()
-                            > 1920L * 1440L) {
+                            > (long) maxLong * maxLong * 3 / 4) {
                 continue;
             }
             double aspect = (double) size.getWidth() / size.getHeight();
@@ -1683,7 +2038,8 @@ public class CameraActivity extends Activity {
                 best = size;
             }
         }
-        return best != null ? best : chooseSize(sizes, 1920, 1080);
+        return best != null ? best
+                : chooseSize(sizes, maxLong, maxLong * 3 / 4);
     }
 
     private void createSession() {
@@ -1695,6 +2051,14 @@ public class CameraActivity extends Activity {
                 || !previewView.isAvailable()) {
             return;
         }
+        if (sessionCreatingGeneration == gen) {
+            // onResume + surface-available + permission callback
+            // can all ask while a session is configuring; a second
+            // createCaptureSession leaked surfaces and raced the
+            // repeating request.
+            return;
+        }
+        sessionCreatingGeneration = gen;
         try {
             SurfaceTexture texture = previewView.getSurfaceTexture();
             texture.setDefaultBufferSize(previewSize.getWidth(),
@@ -1717,6 +2081,9 @@ public class CameraActivity extends Activity {
                     new CameraCaptureSession.StateCallback() {
                         @Override
                         public void onConfigured(CameraCaptureSession configured) {
+                            if (sessionCreatingGeneration == gen) {
+                                sessionCreatingGeneration = -1;
+                            }
                             if (gen != generation) {
                                 configured.close();
                                 return;
@@ -1727,14 +2094,69 @@ public class CameraActivity extends Activity {
 
                         @Override
                         public void onConfigureFailed(CameraCaptureSession failed) {
-                            if (gen == generation) {
-                                failOrRetry("Camera preview could not start.");
+                            if (sessionCreatingGeneration == gen) {
+                                sessionCreatingGeneration = -1;
                             }
+                            failed.close();
+                            if (gen != generation) return;
+                            // Stream combination rejected (large
+                            // preview + full-size JPEG on an aux
+                            // lens): shrink preview, then capture,
+                            // before giving up on this lens/camera.
+                            if (sizeFallbackLevel < 2
+                                    && previewSizes != null) {
+                                sizeFallbackLevel++;
+                                runOnUiThread(() -> {
+                                    if (gen != generation
+                                            || camera == null) return;
+                                    captureSize = videoMode
+                                            ? chooseSize(recorderSizes,
+                                                    sizeFallbackLevel >= 2
+                                                            ? 1280 : 1920,
+                                                    sizeFallbackLevel >= 2
+                                                            ? 720 : 1080)
+                                            : chooseCaptureSize(jpegSizes,
+                                                    sensorArray,
+                                                    sizeFallbackLevel >= 2
+                                                            ? 8_000_000L
+                                                            : 12_500_000L);
+                                    previewSize = choosePreviewSize(
+                                            previewSizes, captureSize, 1280);
+                                    layoutPreview();
+                                    if (!videoMode) {
+                                        if (imageReader != null) {
+                                            imageReader.close();
+                                        }
+                                        imageReader = ImageReader
+                                                .newInstance(
+                                                        captureSize.getWidth(),
+                                                        captureSize.getHeight(),
+                                                        ImageFormat.JPEG, 3);
+                                        imageReader
+                                                .setOnImageAvailableListener(
+                                                        reader -> savePhoto(reader),
+                                                        handler);
+                                    }
+                                    createSession(gen);
+                                });
+                                return;
+                            }
+                            runOnUiThread(() -> {
+                                if (!dropFailedLens(
+                                        "Camera preview could not start.")) {
+                                    failOrRetry(
+                                            "Camera preview could not start.");
+                                }
+                            });
                         }
                     }, handler);
         } catch (Exception e) {
-            fail("Camera preview failed"
-                    + (e.getMessage() == null ? "." : ": " + e.getMessage()));
+            if (sessionCreatingGeneration == gen) {
+                sessionCreatingGeneration = -1;
+            }
+            handleCameraLost("Camera preview failed"
+                    + (e.getMessage() == null ? "." : ": " + e.getMessage()),
+                    -1);
         }
     }
 
@@ -1751,11 +2173,66 @@ public class CameraActivity extends Activity {
         return builder;
     }
 
+    /** AF mode this lens actually supports: fixed-focus ultra-wide
+     *  / front cameras may not offer CONTINUOUS_PICTURE, and asking
+     *  for an unsupported mode can fail the whole request. */
+    private int preferredAfMode(boolean wantAuto) {
+        if (availableAfModes == null) {
+            return wantAuto ? CaptureRequest.CONTROL_AF_MODE_AUTO
+                    : CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE;
+        }
+        int[] order = wantAuto
+                ? new int[]{CaptureRequest.CONTROL_AF_MODE_AUTO,
+                        CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE,
+                        CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO}
+                : videoMode || recording
+                ? new int[]{CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO,
+                        CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE,
+                        CaptureRequest.CONTROL_AF_MODE_AUTO}
+                : new int[]{CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE,
+                        CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO,
+                        CaptureRequest.CONTROL_AF_MODE_AUTO};
+        for (int mode : order) {
+            if (containsMode(availableAfModes, mode)) return mode;
+        }
+        return CaptureRequest.CONTROL_AF_MODE_OFF;
+    }
+
     private void applyCommonSettings(CaptureRequest.Builder builder) {
+        boolean focusActive = focusRegion != null
+                && System.currentTimeMillis() - focusRegionAt < 15_000;
         builder.set(CaptureRequest.CONTROL_AF_MODE,
-                CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE);
+                preferredAfMode(focusActive));
         builder.set(CaptureRequest.CONTROL_AE_MODE,
                 CaptureRequest.CONTROL_AE_MODE_ON);
+        if (focusActive) {
+            // Tap focus must reach the still/video request too:
+            // previously it only moved a preview metering region
+            // that refreshPreview immediately discarded, so the
+            // photo focused wherever continuous AF chose.
+            if (maxAfRegions > 0) {
+                builder.set(CaptureRequest.CONTROL_AF_REGIONS,
+                        new MeteringRectangle[]{focusRegion});
+            }
+            if (maxAeRegions > 0) {
+                builder.set(CaptureRequest.CONTROL_AE_REGIONS,
+                        new MeteringRectangle[]{focusRegion});
+            }
+        }
+        if (oisAvailable) {
+            builder.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
+                    CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON);
+        }
+        if (videoMode && eisAvailable) {
+            // Video-only EIS (preview shows the same crop, so
+            // framing stays honest); photos keep full FOV + OIS.
+            builder.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
+                    CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON);
+        }
+        android.util.Range<Integer> fps = preferredFpsRange();
+        if (fps != null) {
+            builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fps);
+        }
         if (hasFlash) {
             builder.set(CaptureRequest.FLASH_MODE, torchOn
                     ? CaptureRequest.FLASH_MODE_TORCH
@@ -1771,6 +2248,62 @@ public class CameraActivity extends Activity {
             if (crop != null) {
                 builder.set(CaptureRequest.SCALER_CROP_REGION, crop);
             }
+        }
+    }
+
+    /** Widest AE fps range reaching 30 with a low-light floor
+     *  (>=15): a fixed 30-30 range forces short exposures and
+     *  noisy dark video; 15-30 lets AE lengthen the exposure. */
+    private android.util.Range<Integer> preferredFpsRange() {
+        if (aeFpsRanges == null) return null;
+        android.util.Range<Integer> best = null;
+        for (android.util.Range<Integer> range : aeFpsRanges) {
+            if (range.getUpper() < 30 || range.getLower() < 15
+                    || range.getLower() > 30) {
+                continue;
+            }
+            if (best == null || range.getLower() < best.getLower()
+                    || (range.getLower().equals(best.getLower())
+                            && range.getUpper() < best.getUpper())) {
+                best = range;
+            }
+        }
+        return best;
+    }
+
+    /** Repeating-request callback: completes tap-focus when AF
+     *  locks (or fails to), instead of cancelling it instantly. */
+    private final CameraCaptureSession.CaptureCallback previewCallback =
+            new CameraCaptureSession.CaptureCallback() {
+                @Override
+                public void onCaptureCompleted(CameraCaptureSession s,
+                        CaptureRequest request, TotalCaptureResult result) {
+                    if (!focusPending) return;
+                    Integer afState = result.get(
+                            CaptureResult.CONTROL_AF_STATE);
+                    if (afState == null) return;
+                    if (afState == CaptureResult
+                                    .CONTROL_AF_STATE_FOCUSED_LOCKED
+                            || afState == CaptureResult
+                                    .CONTROL_AF_STATE_NOT_FOCUSED_LOCKED) {
+                        focusPending = false;
+                        mainHandler.removeCallbacks(focusTimeout);
+                        runOnUiThread(() -> {
+                            hideFocusRing();
+                            updateStatusText();
+                        });
+                        // Keep the region on the repeating request
+                        // (applyCommonSettings) so focus/exposure
+                        // stay where the user tapped until capture
+                        // or the region ages out.
+                        refreshPreview();
+                    }
+                }
+            };
+
+    private void hideFocusRing() {
+        if (focusRingView != null) {
+            focusRingView.setVisibility(View.GONE);
         }
     }
 
@@ -1793,15 +2326,27 @@ public class CameraActivity extends Activity {
         currentPreviewSurface = previewSurface;
         try {
             session.setRepeatingRequest(
-                    previewBuilder(previewSurface).build(), null, handler);
+                    previewBuilder(previewSurface).build(),
+                    previewCallback, handler);
             runOnUiThread(() -> {
                 retryAttempts = 0;
+                // Zoom requested while this lens was opening may
+                // now belong to a different lens: re-evaluate once
+                // instead of leaving the wrong lens open.
+                if (!frontFacing && !recording && !capturing) {
+                    LensOption target = lensForZoom(zoom);
+                    if (target != null && cameraId != null
+                            && !target.openId.equals(cameraId)) {
+                        setZoom(zoom);
+                    }
+                }
                 shutterButton.setAlpha(1f);
                 updateStatusText();
             });
         } catch (Exception e) {
-            fail("Camera preview failed"
-                    + (e.getMessage() == null ? "." : ": " + e.getMessage()));
+            handleCameraLost("Camera preview failed"
+                    + (e.getMessage() == null ? "." : ": " + e.getMessage()),
+                    -1);
         }
     }
 
@@ -1814,7 +2359,8 @@ public class CameraActivity extends Activity {
         }
         try {
             session.setRepeatingRequest(
-                    previewBuilder(currentPreviewSurface).build(), null, handler);
+                    previewBuilder(currentPreviewSurface).build(),
+                    previewCallback, handler);
         } catch (Exception ignored) {
             // A transient preview refresh failure is not fatal.
         }
@@ -1822,7 +2368,13 @@ public class CameraActivity extends Activity {
 
     private void closeCamera() {
         generation++; // invalidate in-flight open/session callbacks
-        opening = false;
+        sessionCreatingGeneration = -1;
+        focusPending = false;
+        mainHandler.removeCallbacks(focusTimeout);
+        hideFocusRing();
+        // opening stays true while an open is in flight: clearing
+        // it let flip/lens-switch start a second concurrent open.
+        // The stale callback clears it and honours pendingOpenWanted.
         // A capture interrupted by backgrounding/flip/mode-switch
         // must not leave a dead shutter on return: the in-flight
         // image is discarded by the generation check in savePhoto.
@@ -1833,7 +2385,8 @@ public class CameraActivity extends Activity {
         mainHandler.removeCallbacks(recordingTick);
         mainHandler.removeCallbacks(captureWatchdog);
         try {
-            if (recording) stopRecorderQuietly();
+            if (recording || startingRecording) stopRecorderQuietly();
+            startingRecording = false;
             if (session != null) {
                 session.close();
                 session = null;
@@ -1868,9 +2421,23 @@ public class CameraActivity extends Activity {
     // ---------- controls ----------
 
     private void toggleTorch() {
+        if (!cameraKnown) {
+            Toast.makeText(this, "Camera is still starting…",
+                    Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (!hasFlash && frontFacing) {
+            // Front cameras have no LED: use the letterbox bars as
+            // a screen light at full brightness instead of a dead
+            // control. Works for photo and video preview alike.
+            screenLight = !screenLight;
+            applyScreenLight(screenLight);
+            updateControlAvailability();
+            return;
+        }
         if (!hasFlash) {
-            Toast.makeText(this, "This camera has no torch — flip to the "
-                    + "back camera for flash.",
+            Toast.makeText(this, "This lens has no torch — "
+                    + "the main lens does.",
                     Toast.LENGTH_SHORT).show();
             return;
         }
@@ -1883,14 +2450,29 @@ public class CameraActivity extends Activity {
         refreshPreview();
     }
 
+    private void applyScreenLight(boolean on) {
+        if (rootFrame != null) {
+            rootFrame.setBackgroundColor(on ? Color.WHITE : Color.BLACK);
+        }
+        android.view.WindowManager.LayoutParams attrs =
+                getWindow().getAttributes();
+        attrs.screenBrightness = on ? 1f : -1f;
+        getWindow().setAttributes(attrs);
+    }
+
     private void flipCamera() {
         if (recording) {
             Toast.makeText(this, "Stop recording to flip camera.",
                     Toast.LENGTH_SHORT).show();
             return;
         }
-        if (capturing) {
-            Toast.makeText(this, "Capturing…", Toast.LENGTH_SHORT).show();
+        if (capturing || startingRecording || pendingWrites > 0) {
+            Toast.makeText(this, "Saving…", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (!cameraKnown) {
+            Toast.makeText(this, "Camera is still starting…",
+                    Toast.LENGTH_SHORT).show();
             return;
         }
         if (!hasFrontCamera || !hasBackCamera) {
@@ -1898,16 +2480,34 @@ public class CameraActivity extends Activity {
                     Toast.LENGTH_SHORT).show();
             return;
         }
+        if (!frontFacing) savedRearZoom = zoom;
         frontFacing = !frontFacing;
         torchOn = false;
+        screenLight = false;
+        applyScreenLight(false);
+        focusRegion = null;
+        sizeFallbackLevel = 0;
         if (torchLabel != null) torchLabel.setText("Torch off");
         if (torchButton != null) {
             torchButton.setContentDescription("Torch off");
         }
-        zoom = 1f;
+        // Restore the rear lens/zoom the user left instead of
+        // always resetting to 1x after a front-camera shot.
+        zoom = frontFacing ? 1f : savedRearZoom;
         minZoom = 1f;
         forcedCameraId = null;
-        currentLensBase = 1f;
+        if (!frontFacing) {
+            LensOption target = lensForZoom(zoom);
+            if (target != null) {
+                forcedCameraId = target.openId.equals(mainRearId)
+                        ? null : target.openId;
+                currentLensBase = target.base;
+            } else {
+                currentLensBase = 1f;
+            }
+        } else {
+            currentLensBase = 1f;
+        }
         updateZoomUi();
         rebuildLensPill();
         updateIntentExtras();
@@ -1918,35 +2518,93 @@ public class CameraActivity extends Activity {
     }
 
     private void setZoom(float wanted) {
-        float clamped = Math.max(minZoom, Math.min(maxZoom, wanted));
-        if (Math.abs(clamped - zoom) < 0.01f && camera != null) {
-            styleLensSegments();
+        if (capturing) {
+            // Pinch/slider during a still capture used to close
+            // the camera for a lens switch and discard the shot.
+            updateZoomUi();
             return;
+        }
+        float clamped = Math.max(minZoom, Math.min(maxZoom, wanted));
+        if (recording || startingRecording) {
+            // No lens switch mid-video: clamp to what the open
+            // lens can actually crop/zoom to, so the label never
+            // claims 3x while the video shows a 6x digital crop
+            // (or an out-of-range crop the HAL rejects).
+            float cap = useZoomRatio ? zoomRatioMax
+                    : currentLensBase * digitalMaxOpen;
+            float floor = useZoomRatio ? zoomRatioMin
+                    : currentLensBase;
+            clamped = Math.max(floor,
+                    Math.min(clamped, Math.max(floor, cap)));
+            if (Math.abs(clamped - zoom) < 0.01f) {
+                updateZoomUi();
+                styleLensSegments();
+                return;
+            }
+            zoom = clamped;
+            updateZoomUi();
+            styleLensSegments();
+            refreshPreview();
+            return;
+        }
+        if (Math.abs(clamped - zoom) < 0.01f && camera != null
+                && !opening) {
+            // Still verify the open lens matches (post-open
+            // re-evaluation calls setZoom(zoom) deliberately).
+            LensOption current = frontFacing ? null : lensForZoom(zoom);
+            if (current == null || cameraId == null
+                    || current.openId.equals(cameraId)) {
+                styleLensSegments();
+                return;
+            }
         }
         zoom = clamped;
         updateZoomUi();
         styleLensSegments();
-        if (frontFacing || recording) {
+        updateStatusText();
+        if (frontFacing) {
             refreshPreview();
             return;
         }
-        // Crossing to a lens that needs a different camera id
-        // (standalone ultra-wide/tele) reopens that camera;
-        // logical-camera lenses switch via zoom ratio in place.
         LensOption target = lensForZoom(zoom);
-        if (target != null && cameraId != null
-                && !target.openId.equals(cameraId) && !capturing) {
-            forcedCameraId = target.openId;
-            currentLensBase = target.viaZoomRatio ? 1f : target.ratio;
+        if (target == null) {
+            refreshPreview();
+            return;
+        }
+        boolean needsSwitch = cameraId != null
+                && !target.openId.equals(cameraId);
+        if (needsSwitch && opening) {
+            // Lens switch already in flight: just record the
+            // wanted zoom. Repeated pinch events previously each
+            // closed/reopened the camera, invalidating the
+            // previous open so the lens never arrived. startPreview
+            // re-evaluates against the final zoom.
+            return;
+        }
+        if (needsSwitch) {
+            // Hysteresis around a standalone lens boundary:
+            // pinching 3.0 -> 2.9 must not reopen the main lens
+            // for a 2.9x digital crop, then reopen tele at 3.0.
+            // Stay on the open lens until clearly below it
+            // (pill taps to 1x/0.5x still switch immediately).
+            boolean switchingDown = target.ratio < currentLensBase;
+            if (switchingDown && zoom > currentLensBase * 0.8f
+                    && !useZoomRatio) {
+                refreshPreview();
+                return;
+            }
+            forcedCameraId = target.openId.equals(mainRearId)
+                    ? null : target.openId;
+            currentLensBase = target.base;
+            focusRegion = null;
+            sizeFallbackLevel = 0;
             closeCamera();
             statusView.setText("Switching lens "
                     + formatZoom(target.ratio) + "…");
             openCamera();
             return;
         }
-        if (target != null) {
-            currentLensBase = target.viaZoomRatio ? 1f : target.ratio;
-        }
+        currentLensBase = target.base;
         refreshPreview();
     }
 
@@ -1967,86 +2625,155 @@ public class CameraActivity extends Activity {
     private void tapToFocus(float x, float y, int viewWidth, int viewHeight) {
         if (session == null || camera == null || sensorArray == null
                 || viewWidth <= 0 || viewHeight <= 0
-                || currentPreviewSurface == null) {
+                || currentPreviewSurface == null || capturing) {
+            return;
+        }
+        if (maxAfRegions <= 0 && maxAeRegions <= 0) {
+            Toast.makeText(this,
+                    "This lens has fixed focus.", Toast.LENGTH_SHORT).show();
             return;
         }
         try {
-            // Map the tap into sensor coordinates (portrait preview,
-            // landscape sensor: x/y swap). Approximate by design —
-            // metering regions are forgiving.
             float fractionX = Math.max(0f, Math.min(1f, x / viewWidth));
             float fractionY = Math.max(0f, Math.min(1f, y / viewHeight));
             // Map through the current crop/zoom region so taps
             // focus where the user actually tapped at any lens.
+            // Portrait preview, landscape sensor (orientation 90
+            // rear / 270 front are the phone norm; 0/180 handled
+            // for completeness).
             Rect visible = cropRegion();
             if (visible == null) visible = sensorArray;
-            int centreX = visible.left
-                    + (int) (fractionY * visible.width());
-            int centreY = visible.top
-                    + (int) ((frontFacing ? fractionX : 1f - fractionX)
-                            * visible.height());
+            float sensorFx;
+            float sensorFy;
+            if (frontFacing) {
+                sensorFx = fractionY;
+                sensorFy = fractionX;
+            } else if (sensorOrientation == 0) {
+                sensorFx = fractionX;
+                sensorFy = fractionY;
+            } else if (sensorOrientation == 180) {
+                sensorFx = 1f - fractionX;
+                sensorFy = 1f - fractionY;
+            } else if (sensorOrientation == 270) {
+                sensorFx = 1f - fractionY;
+                sensorFy = fractionX;
+            } else { // 90, typical rear
+                sensorFx = fractionY;
+                sensorFy = 1f - fractionX;
+            }
+            int centreX = visible.left + (int) (sensorFx * visible.width());
+            int centreY = visible.top + (int) (sensorFy * visible.height());
             int half = Math.max(40, sensorArray.width() / 20);
             Rect region = new Rect(
                     Math.max(sensorArray.left, centreX - half),
                     Math.max(sensorArray.top, centreY - half),
                     Math.min(sensorArray.right, centreX + half),
                     Math.min(sensorArray.bottom, centreY + half));
-            MeteringRectangle metering =
-                    new MeteringRectangle(region, MeteringRectangle.METERING_WEIGHT_MAX);
+            if (region.width() <= 0 || region.height() <= 0) return;
+            focusRegion = new MeteringRectangle(region,
+                    MeteringRectangle.METERING_WEIGHT_MAX);
+            focusRegionAt = System.currentTimeMillis();
+            focusPending = true;
+            showFocusRing(x, y);
             CaptureRequest.Builder builder =
                     previewBuilder(currentPreviewSurface);
-            builder.set(CaptureRequest.CONTROL_AF_REGIONS,
-                    new MeteringRectangle[]{metering});
-            builder.set(CaptureRequest.CONTROL_AE_REGIONS,
-                    new MeteringRectangle[]{metering});
-            builder.set(CaptureRequest.CONTROL_AF_MODE,
-                    CaptureRequest.CONTROL_AF_MODE_AUTO);
-            builder.set(CaptureRequest.CONTROL_AF_TRIGGER,
-                    CaptureRequest.CONTROL_AF_TRIGGER_START);
-            if (recording) {
-                // No single capture into the recorder surface: move
-                // the metering regions on the repeating request.
-                session.setRepeatingRequest(builder.build(), null, handler);
-                return;
+            // Repeating request carries the regions; a single
+            // capture carries the AF trigger edge (a trigger in
+            // the repeating request would retrigger every frame).
+            // previewCallback completes focus on AF lock, and
+            // applyCommonSettings keeps the region for the still.
+            // Previously one capture + immediate refreshPreview
+            // cancelled AF before it could lock.
+            session.setRepeatingRequest(builder.build(),
+                    previewCallback, handler);
+            if (!recording) {
+                builder.set(CaptureRequest.CONTROL_AF_TRIGGER,
+                        CaptureRequest.CONTROL_AF_TRIGGER_START);
+                session.capture(builder.build(), null, handler);
             }
-            session.capture(builder.build(),
-                    new CameraCaptureSession.CaptureCallback() {
-                        @Override
-                        public void onCaptureCompleted(CameraCaptureSession s,
-                                                       CaptureRequest request,
-                                                       TotalCaptureResult result) {
-                            refreshPreview();
-                        }
-                    }, handler);
+            mainHandler.removeCallbacks(focusTimeout);
+            mainHandler.postDelayed(focusTimeout, 3000);
             if (!recording) statusView.setText("Focusing…");
         } catch (Exception ignored) {
+            focusPending = false;
+            hideFocusRing();
             // Focus is best-effort; continuous AF remains.
         }
+    }
+
+    private void showFocusRing(float x, float y) {
+        if (focusRingView == null || previewView == null) return;
+        FrameLayout.LayoutParams lp =
+                (FrameLayout.LayoutParams) focusRingView.getLayoutParams();
+        int size = Ui.dp(this, 72);
+        lp.leftMargin = previewView.getLeft() + (int) x - size / 2;
+        lp.topMargin = previewView.getTop() + (int) y - size / 2;
+        focusRingView.setLayoutParams(lp);
+        focusRingView.setVisibility(View.VISIBLE);
+        focusRingView.setAlpha(1f);
+    }
+
+    private void flashCaptureFeedback() {
+        if (flashView == null) return;
+        flashView.setVisibility(View.VISIBLE);
+        flashView.setAlpha(0.55f);
+        flashView.animate().alpha(0f).setDuration(180)
+                .withEndAction(() -> flashView.setVisibility(View.GONE))
+                .start();
     }
 
     // ---------- photo ----------
 
     private void takePhoto() {
         if (capturing) return;
-        if (camera == null || session == null || imageReader == null) {
-            Toast.makeText(this, "Camera is still starting…",
+        if (pendingWrites >= 3) {
+            Toast.makeText(this, "Saving previous shots…",
                     Toast.LENGTH_SHORT).show();
             return;
         }
+        if (camera == null || session == null || imageReader == null) {
+            // Busy/lost camera: shutter doubles as the retry the
+            // status line promises, not a dead button.
+            Toast.makeText(this, opening
+                    ? "Camera is still starting…"
+                    : "Retrying camera…", Toast.LENGTH_SHORT).show();
+            if (!opening) openWhenReady();
+            return;
+        }
+        flashCaptureFeedback();
         capturing = true;
         capturingGeneration = generation;
         capturingFileName = fileName;
+        capturingLocation = locationSnapshot();
         captureTakenAt = System.currentTimeMillis() / 1000;
         shutterButton.setAlpha(0.45f);
         setModeSwitchEnabled(false);
         statusView.setText("Capturing…");
-        mainHandler.postDelayed(captureWatchdog, 6000);
+        mainHandler.postDelayed(captureWatchdog, 12000);
         try {
             CaptureRequest.Builder builder = camera.createCaptureRequest(
                     CameraDevice.TEMPLATE_STILL_CAPTURE);
             builder.addTarget(imageReader.getSurface());
             applyCommonSettings(builder);
             builder.set(CaptureRequest.JPEG_ORIENTATION, jpegOrientation());
+            builder.set(CaptureRequest.JPEG_QUALITY,
+                    (byte) (!allowModeSwitch ? 98 : 95));
+            if (availableNrModes != null && containsMode(availableNrModes,
+                    CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY)) {
+                builder.set(CaptureRequest.NOISE_REDUCTION_MODE,
+                        CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY);
+            }
+            if (availableEdgeModes != null && containsMode(availableEdgeModes,
+                    CaptureRequest.EDGE_MODE_HIGH_QUALITY)) {
+                builder.set(CaptureRequest.EDGE_MODE,
+                        CaptureRequest.EDGE_MODE_HIGH_QUALITY);
+            }
+            Location loc = capturingLocation;
+            if (loc != null) {
+                // Embed GPS in the original JPEG EXIF as well as
+                // the stamp/sidecar, so the file stands alone.
+                builder.set(CaptureRequest.JPEG_GPS_LOCATION, loc);
+            }
             // No stopRepeating: preview keeps running so the next
             // shot can be framed immediately (stay-in-camera).
             session.capture(builder.build(),
@@ -2103,85 +2830,188 @@ public class CameraActivity extends Activity {
 
     private void savePhoto(ImageReader reader) {
         Image image = null;
-        // A late image from a timed-out capture whose mode has since
-        // switched must not land in the new mode's pending file.
-        if (capturingGeneration != generation || capturingFileName == null
-                || !capturingFileName.equals(fileName)) {
-            try {
-                image = reader.acquireNextImage();
-            } catch (Exception ignored) {
-            } finally {
-                if (image != null) image.close();
-            }
-            return;
-        }
-        File out = outputFile();
+        byte[] bytes;
+        String savedName;
+        long takenAt;
         try {
             image = reader.acquireNextImage();
-            if (image == null || image.getPlanes().length == 0) {
+            if (image == null) return;
+            // A late image from a timed-out/switched capture must
+            // not land in the new mode's pending file. Drain any
+            // other queued images too, or a full ImageReader
+            // (maxImages) rejects every later capture.
+            if (capturingGeneration != generation
+                    || capturingFileName == null
+                    || !capturingFileName.equals(fileName)) {
+                image.close();
+                image = null;
+                drainReader(reader);
+                return;
+            }
+            if (image.getPlanes().length == 0) {
                 throw new IllegalStateException("no image");
             }
             ByteBuffer buffer = image.getPlanes()[0].getBuffer();
-            byte[] bytes = new byte[buffer.remaining()];
+            bytes = new byte[buffer.remaining()];
             buffer.get(bytes);
-            try (FileOutputStream stream = new FileOutputStream(out)) {
-                stream.write(bytes);
-                stream.getFD().sync();
-            }
-            if (out.length() == 0) throw new IllegalStateException("empty file");
-            mainHandler.removeCallbacks(captureWatchdog);
-            capturing = false;
-            String savedName = capturingFileName;
-            long takenAt = captureTakenAt;
-            runOnUiThread(() -> {
-                if (!allowModeSwitch) {
-                    // Document capture returns for the document screen.
-                    sessionCount++;
-                    succeed();
-                } else {
-                    onCaptureSaved(savedName, false, takenAt);
-                }
-            });
+            savedName = capturingFileName;
+            takenAt = captureTakenAt;
         } catch (Exception e) {
-            // Storage failure etc.: remove any partial file and let
-            // the user retry from the same framing.
-            out.delete();
+            drainReader(reader);
             runOnUiThread(() -> resetCapture(
                     "Could not save the photo — check storage and try again."));
+            return;
         } finally {
             if (image != null) image.close();
         }
+        if (bytes.length == 0) {
+            runOnUiThread(() -> resetCapture(
+                    "Could not save the photo — check storage and try again."));
+            return;
+        }
+        mainHandler.removeCallbacks(captureWatchdog);
+        if (!allowModeSwitch) {
+            // Document capture: write synchronously, then return
+            // for the document screen as before.
+            File out = ProjectStore.childFile(
+                    ProjectStore.projectDir(this, projectId), savedName);
+            try (FileOutputStream stream = new FileOutputStream(out)) {
+                stream.write(bytes);
+            } catch (Exception e) {
+                out.delete();
+                runOnUiThread(() -> resetCapture(
+                        "Could not save the photo — check storage and try again."));
+                return;
+            }
+            capturing = false;
+            runOnUiThread(() -> {
+                sessionCount++;
+                succeed();
+            });
+            return;
+        }
+        // Rapid-fire: the JPEG bytes are copied and the Image is
+        // closed, so re-arm the shutter immediately and write the
+        // file on a write pool. Previously the camera handler
+        // thread wrote + fsync'd a 12MP JPEG while capturing=true,
+        // blocking preview callbacks and the next shot. Exit/flip/
+        // mode-switch still wait for pendingWrites (see guards).
+        // Mint the next pending name BEFORE re-arming the shutter,
+        // on this handler thread: minting in a posted UI runnable
+        // left a window where a rapid second tap captured into
+        // the first shot's name and was then discarded as stale.
+        Location loc = capturingLocation;
+        mintNextPending(false);
+        capturing = false;
+        capturingGeneration = -1;
+        capturingFileName = null;
+        pendingWrites++;
+        runOnUiThread(() -> {
+            if (!capturing && camera != null && session != null) {
+                shutterButton.setAlpha(1f);
+                statusView.setText("Saved ✓ · ready for the next shot");
+            }
+            if (!capturing) setModeSwitchEnabled(true);
+            refreshPreview();
+        });
+        WRITE_POOL.execute(() -> {
+            File out = ProjectStore.childFile(
+                    ProjectStore.projectDir(this, projectId), savedName);
+            boolean written = false;
+            try (FileOutputStream stream = new FileOutputStream(out)) {
+                stream.write(bytes);
+                written = out.length() > 0;
+            } catch (Exception ignored) {
+            }
+            if (!written) {
+                out.delete();
+                runOnUiThread(() -> {
+                    pendingWrites = Math.max(0, pendingWrites - 1);
+                    Toast.makeText(this,
+                            "Could not save the photo — check storage.",
+                            Toast.LENGTH_LONG).show();
+                });
+                return;
+            }
+            runOnUiThread(() -> {
+                pendingWrites = Math.max(0, pendingWrites - 1);
+                onCaptureSaved(savedName, false, takenAt, true, loc);
+            });
+        });
+    }
+
+    private void drainReader(ImageReader reader) {
+        try {
+            Image extra;
+            while ((extra = reader.acquireNextImage()) != null) {
+                extra.close();
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    /** Mint + persist the next pending capture name. */
+    private void mintNextPending(boolean isVideo) {
+        fileName = uniqueCaptureName(isVideo ? "VID_" : "IMG_",
+                isVideo ? ".mp4" : ".jpg");
+        getSharedPreferences("pending_capture", MODE_PRIVATE).edit()
+                .putString("project_id", projectId)
+                .putString("file_name", fileName)
+                .putBoolean("is_video", isVideo)
+                .putBoolean("is_document", false)
+                .putLong("taken_at", System.currentTimeMillis() / 1000)
+                .putLong("started_at", System.currentTimeMillis())
+                .commit();
+        updateIntentExtras();
     }
 
     // ---------- video ----------
 
     private void startRecording() {
-        if (recording) return;
+        if (recording || startingRecording) return;
         if (camera == null || session == null
                 || currentPreviewSurface == null) {
-            Toast.makeText(this, "Camera is still starting…",
-                    Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, opening
+                    ? "Camera is still starting…"
+                    : "Retrying camera…", Toast.LENGTH_SHORT).show();
+            if (!opening) openWhenReady();
             return;
         }
+        // Guard the async session creation: a second shutter tap
+        // previously built a second MediaRecorder over the same
+        // file and leaked the first; flip/mode/back also raced it.
+        startingRecording = true;
+        shutterButton.setAlpha(0.45f);
+        statusView.setText("Starting recording…");
         final int gen = generation;
         captureTakenAt = System.currentTimeMillis() / 1000;
         try {
             recorder = new MediaRecorder();
             boolean withAudio = audioGranted();
             if (withAudio) {
-                recorder.setAudioSource(MediaRecorder.AudioSource.MIC);
+                // CAMCORDER tunes mic gain/processing for video
+                // (and the mic matching the camera orientation).
+                recorder.setAudioSource(
+                        MediaRecorder.AudioSource.CAMCORDER);
             }
             recorder.setVideoSource(MediaRecorder.VideoSource.SURFACE);
             recorder.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4);
             recorder.setOutputFile(outputFile().getAbsolutePath());
-            recorder.setVideoEncodingBitRate(10_000_000);
+            // Bitrate scaled to the actual frame size (~0.12
+            // bits/pixel/frame, clamped): 10Mbps was wasteful at
+            // 720p front and thin for detailed 1080p site video.
+            long pixels = (long) captureSize.getWidth()
+                    * captureSize.getHeight();
+            int bitRate = (int) Math.max(4_000_000L,
+                    Math.min(17_000_000L, pixels * 30L * 12L / 100L));
+            recorder.setVideoEncodingBitRate(bitRate);
             recorder.setVideoFrameRate(30);
             recorder.setVideoSize(captureSize.getWidth(), captureSize.getHeight());
             recorder.setVideoEncoder(MediaRecorder.VideoEncoder.H264);
             if (withAudio) {
                 recorder.setAudioEncoder(MediaRecorder.AudioEncoder.AAC);
                 recorder.setAudioEncodingBitRate(128_000);
-                recorder.setAudioSamplingRate(44_100);
+                recorder.setAudioSamplingRate(48_000);
             }
             recorder.setOrientationHint(jpegOrientation());
             recorder.setMaxDuration(180_000);
@@ -2201,6 +3031,7 @@ public class CameraActivity extends Activity {
 
             session.close();
             session = null;
+            sessionCreatingGeneration = gen;
             List<Surface> surfaces = Arrays.asList(
                     currentPreviewSurface, recorderSurface);
             camera.createCaptureSession(surfaces,
@@ -2212,6 +3043,7 @@ public class CameraActivity extends Activity {
                                 return;
                             }
                             session = configured;
+                            sessionCreatingGeneration = -1;
                             try {
                                 CaptureRequest.Builder builder =
                                         camera.createCaptureRequest(
@@ -2220,8 +3052,9 @@ public class CameraActivity extends Activity {
                                 builder.addTarget(recorderSurface);
                                 applyCommonSettings(builder);
                                 session.setRepeatingRequest(builder.build(),
-                                        null, handler);
+                                        previewCallback, handler);
                                 recorder.start();
+                                startingRecording = false;
                                 recording = true;
                                 recordingStartedAt = System.currentTimeMillis();
                                 runOnUiThread(() -> {
@@ -2234,7 +3067,7 @@ public class CameraActivity extends Activity {
                                     recordingTick.run();
                                 });
                             } catch (Exception e) {
-                                runOnUiThread(() -> fail(
+                                runOnUiThread(() -> recoverRecordingFailure(
                                         "Video recording failed"
                                                 + (e.getMessage() == null ? "."
                                                         : ": " + e.getMessage())));
@@ -2243,16 +3076,53 @@ public class CameraActivity extends Activity {
 
                         @Override
                         public void onConfigureFailed(CameraCaptureSession failed) {
+                            failed.close();
+                            if (sessionCreatingGeneration == gen) {
+                                sessionCreatingGeneration = -1;
+                            }
                             if (gen == generation) {
-                                runOnUiThread(() -> fail(
-                                        "Video recording could not start."));
+                                runOnUiThread(() -> {
+                                    // Smaller preview/video combo
+                                    // may configure where 1080p +
+                                    // 1080p did not.
+                                    if (sizeFallbackLevel < 2) {
+                                        sizeFallbackLevel++;
+                                        startingRecording = false;
+                                        closeCamera();
+                                        openCamera();
+                                        Toast.makeText(
+                                                CameraActivity.this,
+                                                "Video size reduced — "
+                                                        + "tap Record again.",
+                                                Toast.LENGTH_LONG).show();
+                                    } else {
+                                        recoverRecordingFailure(
+                                                "Video recording could "
+                                                        + "not start.");
+                                    }
+                                });
                             }
                         }
                     }, handler);
         } catch (Exception e) {
-            fail("Video recording failed"
+            recoverRecordingFailure("Video recording failed"
                     + (e.getMessage() == null ? "." : ": " + e.getMessage()));
         }
+    }
+
+    /** Recording pipeline failed: stay in the camera and reopen
+     *  the preview for a retry instead of ejecting to the system
+     *  camera app and losing the project framing. */
+    private void recoverRecordingFailure(String message) {
+        startingRecording = false;
+        recording = false;
+        mainHandler.removeCallbacks(recordingTick);
+        Toast.makeText(this, message + " Try again.",
+                Toast.LENGTH_LONG).show();
+        setModeSwitchEnabled(true);
+        updateModeUi();
+        closeCamera();
+        openCamera();
     }
 
     /**
@@ -2274,10 +3144,7 @@ public class CameraActivity extends Activity {
             if (exitAfterSave) {
                 cancelFinish();
             } else {
-                // Recorder session is spent; reopen for preview,
-                // preserving lens/zoom/mode.
-                closeCamera();
-                openCamera();
+                reopenPreviewAfterRecording();
             }
             return;
         }
@@ -2292,8 +3159,40 @@ public class CameraActivity extends Activity {
         setModeSwitchEnabled(true);
         updateModeUi();
         updateControlAvailability();
-        closeCamera();
-        openCamera();
+        reopenPreviewAfterRecording();
+    }
+
+    /**
+     * Back to preview on the same open camera/lens after a
+     * recording: closing and reopening the whole camera (lens
+     * rediscovery included) left a second of black preview and a
+     * fresh chance for a busy/lens failure between clips.
+     */
+    private void reopenPreviewAfterRecording() {
+        startingRecording = false;
+        try {
+            if (session != null) {
+                session.close();
+                session = null;
+            }
+            if (recorder != null) {
+                recorder.release();
+                recorder = null;
+            }
+            if (recordingSurface != null) {
+                recordingSurface.release();
+                recordingSurface = null;
+            }
+        } catch (Exception ignored) {
+        }
+        if (camera != null && previewView != null
+                && previewView.isAvailable()) {
+            shutterButton.setAlpha(0.45f);
+            createSession(generation);
+        } else {
+            closeCamera();
+            openCamera();
+        }
     }
 
     /**
@@ -2311,32 +3210,40 @@ public class CameraActivity extends Activity {
 
     private void onCaptureSaved(String savedName, boolean isVideo,
                                 long takenAt) {
+        onCaptureSaved(savedName, isVideo, takenAt, false);
+    }
+
+    private void onCaptureSaved(String savedName, boolean isVideo,
+                                long takenAt, boolean alreadyMinted) {
+        onCaptureSaved(savedName, isVideo, takenAt, alreadyMinted, null);
+    }
+
+    private void onCaptureSaved(String savedName, boolean isVideo,
+                                long takenAt, boolean alreadyMinted,
+                                Location locOverride) {
         sessionCount++;
         lastCaptureName = savedName;
         lastCaptureVideo = isVideo;
-        Location loc = locationSnapshot();
+        Location loc = locOverride != null
+                ? locOverride : locationSnapshot();
         queueForFinalise(savedName, isVideo, takenAt, loc);
-        // Mint the next pending file so the next shutter press
-        // never overwrites this capture.
-        fileName = uniqueCaptureName(isVideo ? "VID_" : "IMG_",
-                isVideo ? ".mp4" : ".jpg");
-        getSharedPreferences("pending_capture", MODE_PRIVATE).edit()
-                .putString("project_id", projectId)
-                .putString("file_name", fileName)
-                .putBoolean("is_video", isVideo)
-                .putBoolean("is_document", false)
-                .putLong("taken_at", System.currentTimeMillis() / 1000)
-                .putLong("started_at", System.currentTimeMillis())
-                .commit();
-        updateIntentExtras();
+        if (!alreadyMinted) {
+            // Mint the next pending file so the next shutter press
+            // never overwrites this capture. (Rapid-fire photos
+            // mint earlier, in savePhoto, to re-arm the shutter.)
+            mintNextPending(isVideo);
+        }
         updateGalleryThumb(savedName, isVideo);
         if (noteChip != null) noteChip.setVisibility(View.VISIBLE);
         setModeSwitchEnabled(true);
         updateModeUi();
-        statusView.setText("Saved ✓ · ready for the next shot");
+        if (!capturing) {
+            statusView.setText("Saved ✓ · ready for the next shot");
+        }
         // Resume the repeating preview stopped for still capture.
         if (!isVideo) refreshPreview();
-        if (shutterButton != null && camera != null && session != null) {
+        if (shutterButton != null && camera != null && session != null
+                && !isVideo && !capturing) {
             shutterButton.setAlpha(1f);
         }
         finaliseAsync(savedName, isVideo, takenAt, loc);
@@ -2443,14 +3350,25 @@ public class CameraActivity extends Activity {
                     sessionNotes.put(target,
                             new String[]{noteText, tagsText});
                     Context appContext = getApplicationContext();
-                    FINALISE_POOL.execute(() ->
-                            CaptureFinaliser.updateNoteTags(appContext,
-                                    projectId, target, noteText, tagsText));
+                    // Queued behind finalisation on the same pool,
+                    // so by execution the capture is in the project
+                    // (or finalisation failed): report honestly
+                    // instead of always claiming "Note saved."
+                    FINALISE_POOL.execute(() -> {
+                        boolean applied = CaptureFinaliser
+                                .updateNoteTags(appContext,
+                                        projectId, target,
+                                        noteText, tagsText);
+                        runOnUiThread(() -> Toast.makeText(this,
+                                applied ? "Note saved."
+                                        : "Note could not be saved — "
+                                                + "the capture is still "
+                                                + "being recovered.",
+                                Toast.LENGTH_SHORT).show());
+                    });
                     if (noteChip != null) {
-                        noteChip.setVisibility(View.GONE);
+                        noteChip.setVisibility(View.INVISIBLE);
                     }
-                    Toast.makeText(this, "Note saved.",
-                            Toast.LENGTH_SHORT).show();
                 })
                 .setNegativeButton("Cancel", null)
                 .show();
@@ -2499,6 +3417,8 @@ public class CameraActivity extends Activity {
      */
     private void failOrRetry(String message) {
         if (finished) return;
+        startingRecording = false;
+        if (dropFailedLens(message)) return;
         if (retryAttempts < 2 && resumed
                 && checkSelfPermission(Manifest.permission.CAMERA)
                         == PackageManager.PERMISSION_GRANTED) {

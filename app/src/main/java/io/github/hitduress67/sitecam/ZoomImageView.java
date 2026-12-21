@@ -26,6 +26,9 @@ public class ZoomImageView extends ImageView {
     private float scale = 1f;
     private boolean dragging;
     private OnSwipeListener swipeListener;
+    /** Reused per touch event; allocating float[9] at 60-120 Hz
+     *  during pinch/pan was steady GC churn. */
+    private final float[] matrixValues = new float[9];
     private ZoomImageView syncPeer;
     private boolean applyingSync;
 
@@ -34,11 +37,10 @@ public class ZoomImageView extends ImageView {
 
     private void notifySync() {
         if (syncPeer == null || applyingSync || getWidth() == 0) return;
-        float[] values = new float[9];
-        matrix.getValues(values);
+        matrix.getValues(matrixValues);
         syncPeer.applySync(fitScale == 0 ? 1f : scale / fitScale,
-                values[Matrix.MTRANS_X] / getWidth(),
-                values[Matrix.MTRANS_Y] / getHeight());
+                matrixValues[Matrix.MTRANS_X] / getWidth(),
+                matrixValues[Matrix.MTRANS_Y] / getHeight());
     }
 
     private void applySync(float relativeScale, float txFraction, float tyFraction) {
@@ -68,6 +70,7 @@ public class ZoomImageView extends ImageView {
                     public boolean onScale(ScaleGestureDetector detector) {
                         float target = clamp(scale * detector.getScaleFactor(),
                                 fitScale, fitScale * 6f);
+                        if (target == scale) return true;
                         float factor = target / scale;
                         scale = target;
                         matrix.postScale(factor, factor,
@@ -176,7 +179,7 @@ public class ZoomImageView extends ImageView {
     private void clampTranslation() {
         Drawable drawable = getDrawable();
         if (drawable == null) return;
-        float[] values = new float[9];
+        float[] values = matrixValues;
         matrix.getValues(values);
         float contentW = drawable.getIntrinsicWidth() * scale;
         float contentH = drawable.getIntrinsicHeight() * scale;
@@ -213,7 +216,9 @@ public class ZoomImageView extends ImageView {
                 break;
             case MotionEvent.ACTION_MOVE:
                 if (dragging && !scaleDetector.isInProgress()
-                        && scale > fitScale * 1.01f) {
+                        && scale > fitScale * 1.01f
+                        && (event.getX() != lastTouch.x
+                                || event.getY() != lastTouch.y)) {
                     matrix.postTranslate(event.getX() - lastTouch.x,
                             event.getY() - lastTouch.y);
                     clampTranslation();

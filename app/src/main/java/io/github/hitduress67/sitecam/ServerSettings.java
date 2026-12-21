@@ -63,9 +63,29 @@ final class ServerSettings {
                 && !endpoint.startsWith("http://")) {
             return false;
         }
+        // CR/LF in a credential can never be sent in an
+        // Authorization header; reject it here instead of letting
+        // HttpURLConnection throw mid-upload on every retry.
+        if (secret.contains("\n") || secret.contains("\r")
+                || username.contains("\n")
+                || username.contains("\r")) {
+            return false;
+        }
+        try {
+            // URL, not URI: URI.getHost() is null for underscore
+            // LAN hostnames (my_server.local) that work fine.
+            java.net.URL url = new java.net.URL(endpoint);
+            if (url.getHost() == null || url.getHost().isEmpty()
+                    || url.getPort() == 0 || url.getPort() > 65535) {
+                return false;
+            }
+        } catch (Exception e) {
+            return false;
+        }
         if (TYPE_S3.equals(type)) {
             return !username.isEmpty() && !bucket.isEmpty()
-                    && bucket.matches("[A-Za-z0-9][A-Za-z0-9._-]*");
+                    && bucket.matches("[A-Za-z0-9][A-Za-z0-9._-]*")
+                    && region.matches("[A-Za-z0-9][A-Za-z0-9-]*");
         }
         if (TYPE_WEBDAV.equals(type)) {
             // A colon in a Basic-auth username cannot be encoded.
@@ -103,6 +123,47 @@ final class ServerSettings {
         }
     }
 
+    /**
+     * Fingerprint of the saved settings without decrypting the
+     * secret. The fingerprint material never included the secret,
+     * so queue/grid code that only needs server identity must not
+     * pay an AndroidKeyStore decrypt (on the UI thread, per grid
+     * build) to get it. Must stay in step with load()'s
+     * normalisation, which it mirrors field by field.
+     */
+    static String fingerprint(Context context) {
+        SharedPreferences prefs = context.getSharedPreferences(
+                PREFS, Context.MODE_PRIVATE);
+        ServerSettings s = new ServerSettings();
+        s.type = normaliseType(prefs.getString("type", TYPE_WEBDAV));
+        s.endpoint = normaliseEndpoint(prefs.getString("endpoint", ""));
+        s.username = prefs.getString("username", "").trim();
+        s.bucket = prefs.getString("bucket", "").trim();
+        String region = prefs.getString("region", "us-east-1").trim();
+        s.region = region.isEmpty() ? "us-east-1" : region;
+        return s.fingerprint();
+    }
+
+    /**
+     * True when the S3 endpoint already names the bucket as a
+     * virtual host (bucket as subdomain of the S3 host), so the
+     * bucket must not be added to the path again — doing so made
+     * every request address a non-existent "my-bucket" key prefix
+     * inside the bucket (or fail outright on AWS).
+     */
+    boolean s3VirtualHost() {
+        if (!TYPE_S3.equals(type) || bucket.isEmpty()) return false;
+        try {
+            String host = new java.net.URL(endpoint).getHost();
+            return host != null && host.toLowerCase(
+                    java.util.Locale.US).startsWith(
+                            bucket.toLowerCase(java.util.Locale.US)
+                                    + ".");
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
     static String normaliseType(String type) {
         if (TYPE_S3.equals(type) || TYPE_HTTPS.equals(type)) return type;
         return TYPE_WEBDAV;
@@ -137,11 +198,71 @@ final class ServerSettings {
         String path = slash >= 0 ? rest.substring(slash) : "";
         int atSign = authority.lastIndexOf('@');
         if (atSign >= 0) authority = authority.substring(atSign + 1);
+        authority = normaliseAuthority(authority);
         while (path.endsWith("/")) {
             path = path.substring(0, path.length() - 1);
         }
         if (authority.isEmpty()) return "";
-        return scheme + "://" + authority + path;
+        return scheme + "://" + authority + encodeEndpointPath(path);
+    }
+
+    /** Lowercase/IDN-encode the host; keep any :port (and IPv6 []). */
+    private static String normaliseAuthority(String authority) {
+        String host = authority.trim();
+        String port = "";
+        if (host.startsWith("[")) {
+            int close = host.indexOf(']');
+            if (close < 0) return authority;
+            port = host.substring(close + 1);
+            host = host.substring(0, close + 1);
+            return host.toLowerCase(java.util.Locale.US) + port;
+        }
+        int colon = host.lastIndexOf(':');
+        if (colon >= 0) {
+            port = host.substring(colon);
+            host = host.substring(0, colon);
+        }
+        try {
+            host = java.net.IDN.toASCII(
+                    host.toLowerCase(java.util.Locale.US));
+        } catch (Exception ignored) {
+            // Leave it; isConfigured() rejects an unparseable host.
+        }
+        return host + port;
+    }
+
+    /**
+     * Percent-encode an endpoint path as typed (spaces, non-ASCII
+     * folder names in a Nextcloud path) without double-encoding
+     * existing %XX escapes. An unencoded space made every request
+     * fail with a malformed-URL error the user could not act on.
+     */
+    private static String encodeEndpointPath(String path) {
+        StringBuilder out = new StringBuilder();
+        for (int i = 0; i < path.length();) {
+            int cp = path.codePointAt(i);
+            char c = path.charAt(i);
+            if (c == '%' && i + 2 < path.length()
+                    && Character.digit(path.charAt(i + 1), 16) >= 0
+                    && Character.digit(path.charAt(i + 2), 16) >= 0) {
+                out.append(path, i, i + 3);
+                i += 3;
+            } else if (cp < 128 && (Character.isLetterOrDigit(cp)
+                    || "-._~!$&'()*+,;=:@/".indexOf(cp) >= 0)) {
+                out.append((char) cp);
+                i++;
+            } else {
+                // Whole code point, so surrogate pairs (emoji in
+                // a folder name) encode as one UTF-8 sequence.
+                for (byte b : new String(Character.toChars(cp))
+                        .getBytes(StandardCharsets.UTF_8)) {
+                    out.append(String.format(java.util.Locale.US,
+                            "%%%02X", b & 0xFF));
+                }
+                i += Character.charCount(cp);
+            }
+        }
+        return out.toString();
     }
 
     String describe() {
@@ -199,6 +320,12 @@ final class ServerSettings {
         bucket = bucket == null ? "" : bucket.trim();
         region = region == null || region.trim().isEmpty()
                 ? "us-east-1" : region.trim();
+        // A pasted token often carries a trailing newline, which
+        // can never be sent in a header. Only the ends are
+        // stripped: spaces inside a password are the user's.
+        if (secret != null) {
+            secret = secret.replaceAll("[\\r\\n]+$", "");
+        }
         String secretEnc;
         if (secret == null || secret.isEmpty()) {
             // Empty field after a decrypt failure means "unchanged",
@@ -222,6 +349,14 @@ final class ServerSettings {
         if (ok) {
             storedSecretEnc = secretEnc;
             secretUnreadable = false;
+            // Saving settings is the user fixing the server or
+            // credentials: parked failures (401/403/full disk)
+            // get one fresh attempt instead of sitting out a
+            // multi-hour backoff with the fix already in place.
+            try {
+                UploadQueue.makeFailedDue(context);
+            } catch (Exception ignored) {
+            }
         }
         return ok;
     }

@@ -8,6 +8,7 @@ import android.content.pm.PackageManager;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
+import android.graphics.Typeface;
 import android.location.Location;
 import android.location.LocationManager;
 import android.net.Uri;
@@ -16,6 +17,7 @@ import android.view.MotionEvent;
 import android.view.View;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
+import android.widget.TextView;
 import android.widget.Toast;
 
 import org.json.JSONArray;
@@ -39,6 +41,7 @@ public class MapActivity extends Activity {
         String projectId;
         String projectName;
         String captureId;
+        String kind = "photo";
         String label;
         double lat;
         double lon;
@@ -96,7 +99,7 @@ public class MapActivity extends Activity {
         root.removeAllViews();
         selected = null;
         Ui.screenHeader(this, root, "Map", v -> finish());
-        root.addView(Ui.text(this, "Loading…", 15, Ui.MUTED));
+        root.addView(Ui.loadingState(this, "Loading places…"));
         // Collecting pins parses every project.json; that belongs
         // off the UI thread (it froze opening the map on a phone
         // with large projects).
@@ -125,71 +128,116 @@ public class MapActivity extends Activity {
         selected = null;
         if (projectMissing) {
             Ui.screenHeader(this, root, "Map", v -> finish());
-            root.addView(Ui.text(this,
-                    "That project is no longer on this phone.",
-                    15, Ui.MUTED));
-            root.addView(Ui.button(this, "Show all projects", v -> {
-                projectId = null;
-                show();
-            }));
+            root.addView(Ui.emptyState(this, "📍",
+                    "That project is gone",
+                    "It is no longer on this phone. Places from "
+                            + "your other projects are still here.",
+                    "Show all projects", v -> {
+                        projectId = null;
+                        show();
+                    }));
             root.addView(Ui.button(this, "← Back", v -> finish()));
             return;
         }
         Ui.screenHeader(this, root, "Map", v -> finish());
         root.addView(Ui.text(this,
-                (projectId == null ? "All projects" : "This project")
-                        + " · " + pins.size()
-                        + (pins.size() == 1 ? " photo" : " photos")
-                        + " with a location. Tap a numbered pin to "
-                        + "see it, or “Open in maps” for streets.",
+                pins.size()
+                        + (pins.size() == 1 ? " location" : " locations")
+                        + " from your photos, videos and documents"
+                        + (projectId == null
+                                ? " across all projects."
+                                : " in this project.")
+                        + " Tap a numbered pin to see it, or choose "
+                        + "from the list below.",
                 14, Ui.MUTED));
 
         if (pins.isEmpty()) {
+            boolean permitted = checkSelfPermission(
+                    Manifest.permission.ACCESS_FINE_LOCATION)
+                            == PackageManager.PERMISSION_GRANTED
+                    || checkSelfPermission(
+                            Manifest.permission.ACCESS_COARSE_LOCATION)
+                            == PackageManager.PERMISSION_GRANTED;
             root.addView(Ui.emptyState(this, "📍",
-                    "No located photos yet",
-                    "Photos taken with location allowed appear here "
-                            + "automatically. Check Settings > "
-                            + "Permissions if location is off.",
-                    null, null));
+                    "No places yet",
+                    permitted
+                            ? "Photos taken from now on will appear "
+                                    + "here with the place they were "
+                                    + "taken. Open a project and take "
+                                    + "the first one."
+                            : "SiteCam needs location permission to "
+                                    + "stamp where a photo was taken. "
+                                    + "Allow it and new photos will "
+                                    + "appear here.",
+                    permitted ? "Go to projects" : "Allow location",
+                    v -> {
+                        if (permitted) {
+                            Intent intent = new Intent(this,
+                                    MainActivity.class);
+                            intent.addFlags(
+                                    Intent.FLAG_ACTIVITY_CLEAR_TOP
+                                    | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+                            startActivity(intent);
+                            finish();
+                        } else {
+                            requestPermissions(new String[]{
+                                    Manifest.permission
+                                            .ACCESS_FINE_LOCATION},
+                                    REQ_LOCATION);
+                        }
+                    }));
             root.addView(Ui.button(this, "← Back", v -> finish()));
             return;
         }
 
         plot = new PlotView(this);
-        StringBuilder plotDescription = new StringBuilder(
-                "Plotted map of " + pins.size()
-                        + " capture locations, numbered as in the "
-                        + "list below:");
-        for (int i = 0; i < Math.min(pins.size(), MAX_LISTED); i++) {
-            plotDescription.append(" ").append(i + 1).append(" ")
-                    .append(pins.get(i).label).append(";");
-        }
-        if (pins.size() > MAX_LISTED) {
-            plotDescription.append(" and ")
-                    .append(pins.size() - MAX_LISTED).append(" more;");
-        }
-        plot.setContentDescription(plotDescription.toString());
+        // Summary only: reciting up to 200 pins here duplicated
+        // the list below and buried the actual controls.
+        plot.setContentDescription("Map plot of " + pins.size()
+                + " locations, numbered as in the list below. "
+                + "Choose a place from the Locations list.");
         plot.setImportantForAccessibility(
                 View.IMPORTANT_FOR_ACCESSIBILITY_YES);
         plot.setLayoutParams(new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, Ui.dp(this, 320)));
         root.addView(plot);
 
-        detail = new LinearLayout(this);
-        detail.setOrientation(LinearLayout.VERTICAL);
+        detail = Ui.card(this);
         root.addView(detail);
         showDetail(null);
 
+        Location here = lastKnownLocation();
+        boolean imperial = AppSettings.imperial(this);
+        if (here == null) {
+            // Above the list, not after up to 200 rows where
+            // nobody would ever reach it.
+            boolean permitted = checkSelfPermission(
+                    Manifest.permission.ACCESS_FINE_LOCATION)
+                            == PackageManager.PERMISSION_GRANTED
+                    || checkSelfPermission(
+                            Manifest.permission.ACCESS_COARSE_LOCATION)
+                            == PackageManager.PERMISSION_GRANTED;
+            root.addView(Ui.text(this, permitted
+                    ? "Distances from where you are now will appear "
+                            + "once this phone has a fresh position."
+                    : "Allow location to see how far each place is "
+                            + "from where you are now.",
+                    13, Ui.MUTED));
+            if (!permitted) {
+                root.addView(Ui.button(this, "Allow location",
+                        v -> requestPermissions(new String[]{
+                                Manifest.permission.ACCESS_FINE_LOCATION},
+                                REQ_LOCATION)));
+            }
+        }
         root.addView(Ui.sectionTitle(this, "Locations"));
         if (pins.size() > MAX_LISTED) {
             root.addView(Ui.text(this,
                     "Showing the latest " + MAX_LISTED + " of "
-                            + pins.size() + " locations; every pin is "
+                            + pins.size() + " places; every pin is "
                             + "on the plot above.",
-                    14, Ui.ACCENT));
+                    14, Ui.MUTED));
         }
-        Location here = lastKnownLocation();
-        boolean imperial = AppSettings.imperial(this);
         for (int i = 0; i < Math.min(pins.size(), MAX_LISTED); i++) {
             Pin pin = pins.get(i);
             String distance = "";
@@ -198,13 +246,12 @@ public class MapActivity extends Activity {
                         here.getLongitude(), pin.lat, pin.lon, imperial);
                 if (!text.isEmpty()) distance = " · " + text + " from here";
             }
-            // Same number as the pin on the plot.
-            String label = (i + 1) + ". 📍 " + pin.label + "\n"
-                    + pin.projectName
-                    + " · " + String.format(Locale.US, "%.6f, %.6f",
-                            pin.lat, pin.lon)
-                    + distance;
-            root.addView(Ui.button(this, label, v -> {
+            // Same number as the pin on the plot, in the icon
+            // circle. Raw coordinates moved to the detail card
+            // above; the list stays scannable.
+            String subtitle = pin.projectName + distance;
+            root.addView(Ui.listRow(this, String.valueOf(i + 1),
+                    pin.label, subtitle, v -> {
                 select(pin);
                 // The detail actions sit above the list; bring
                 // them on screen instead of leaving the tap
@@ -215,27 +262,6 @@ public class MapActivity extends Activity {
                                     - Ui.dp(this, 16))));
                 }
             }));
-        }
-        if (here == null) {
-            boolean permitted = checkSelfPermission(
-                    Manifest.permission.ACCESS_FINE_LOCATION)
-                            == PackageManager.PERMISSION_GRANTED
-                    || checkSelfPermission(
-                            Manifest.permission.ACCESS_COARSE_LOCATION)
-                            == PackageManager.PERMISSION_GRANTED;
-            root.addView(Ui.text(this, permitted
-                    ? "Distance/bearing from here needs a known "
-                            + "position; none is available yet."
-                    : "Distance/bearing from here needs location "
-                            + "permission.",
-                    13, Ui.MUTED));
-            if (!permitted) {
-                root.addView(Ui.button(this,
-                        "Allow location permission",
-                        v -> requestPermissions(new String[]{
-                                Manifest.permission.ACCESS_FINE_LOCATION},
-                                REQ_LOCATION)));
-            }
         }
         root.addView(Ui.button(this, "← Back", v -> finish()));
     }
@@ -259,6 +285,7 @@ public class MapActivity extends Activity {
                 pin.projectId = project.optString("id");
                 pin.projectName = project.optString("name");
                 pin.captureId = capture.optString("id");
+                pin.kind = capture.optString("kind", "photo");
                 pin.lat = capture.optDouble("latitude");
                 pin.lon = capture.optDouble("longitude");
                 // 0,0 (null island), NaN and out-of-range values
@@ -271,8 +298,13 @@ public class MapActivity extends Activity {
                 }
                 pin.takenAt = capture.optLong("taken_at");
                 pin.label = capture.optString("note").trim().isEmpty()
-                        ? capture.optString("file_name")
+                        ? capture.optString("file_name").trim()
                         : capture.optString("note").trim();
+                if (pin.label.isEmpty()) {
+                    pin.label = "video".equals(pin.kind) ? "Video"
+                            : "document".equals(pin.kind) ? "Document"
+                            : "Photo";
+                }
                 collected.add(pin);
             }
         }
@@ -290,22 +322,31 @@ public class MapActivity extends Activity {
         detail.removeAllViews();
         if (pin == null) {
             detail.addView(Ui.text(this,
-                    "Tap a pin or a location below for its capture.",
+                    "Tap a numbered pin, or choose a place below, "
+                            + "to see it here.",
                     14, Ui.MUTED));
             return;
         }
+        TextView name = Ui.text(this, pin.label, 16, Ui.TEXT);
+        name.setTypeface(Typeface.create(
+                "sans-serif-medium", Typeface.BOLD));
+        detail.addView(name);
         detail.addView(Ui.text(this,
-                pin.label + "\n" + pin.projectName + " · "
+                pin.projectName + " · "
                         + AppSettings.stamp(this, pin.takenAt,
                                 pin.lat, pin.lon, true),
-                15, Ui.ACCENT));
-        detail.addView(Ui.button(this, "View capture", v -> {
+                14, Ui.MUTED));
+        String viewLabel = "video".equals(pin.kind) ? "View video"
+                : "document".equals(pin.kind) ? "View document"
+                : "View photo";
+        detail.addView(Ui.primaryButton(this, viewLabel, v -> {
             Intent intent = new Intent(this, PhotoViewerActivity.class);
             intent.putExtra(PhotoViewerActivity.EXTRA_PROJECT_ID, pin.projectId);
             intent.putExtra(PhotoViewerActivity.EXTRA_CAPTURE_ID, pin.captureId);
             startActivity(intent);
         }));
-        detail.addView(Ui.button(this, "Open in maps", v -> openInMaps(pin)));
+        detail.addView(Ui.button(this, "Open in maps app",
+                v -> openInMaps(pin)));
     }
 
     private void openInMaps(Pin pin) {
@@ -365,6 +406,7 @@ public class MapActivity extends Activity {
         private final Paint pinPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint selectedPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint labelPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint ringPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final List<float[]> points = new ArrayList<>();
 
         PlotView(Context context) {
@@ -374,8 +416,12 @@ public class MapActivity extends Activity {
             grid.setStrokeWidth(1f);
             pinPaint.setColor(Ui.ACCENT);
             selectedPaint.setColor(Ui.AMBER);
-            labelPaint.setColor(Ui.TEXT);
-            labelPaint.setTextSize(Ui.dp(MapActivity.this, 11));
+            labelPaint.setColor(Ui.NAVY);
+            labelPaint.setTypeface(Typeface.create(
+                    "sans-serif-medium", Typeface.BOLD));
+            labelPaint.setTextSize(Ui.dp(MapActivity.this, 12));
+            ringPaint.setStyle(Paint.Style.STROKE);
+            ringPaint.setStrokeWidth(Ui.dp(MapActivity.this, 2));
             setFocusable(true);
         }
 
@@ -426,12 +472,27 @@ public class MapActivity extends Activity {
             for (int i = 0; i < points.size(); i++) {
                 float[] point = points.get(i);
                 boolean isSelected = pins.get(i) == selected;
-                canvas.drawCircle(point[0], point[1],
-                        isSelected ? radius * 1.4f : radius,
+                float r = isSelected ? radius * 1.4f : radius;
+                canvas.drawCircle(point[0], point[1], r,
                         isSelected ? selectedPaint : pinPaint);
-                canvas.drawText(String.valueOf(i + 1),
-                        point[0] + radius + 2, point[1] + radius / 2,
-                        labelPaint);
+                // White ring separates overlapping pins; the
+                // selected amber pin also gets a navy ring, as
+                // amber alone is ~2:1 on white.
+                ringPaint.setColor(Color.WHITE);
+                canvas.drawCircle(point[0], point[1], r, ringPaint);
+                if (isSelected) {
+                    ringPaint.setColor(Ui.NAVY);
+                    canvas.drawCircle(point[0], point[1],
+                            r + Ui.dp(MapActivity.this, 2), ringPaint);
+                }
+                String number = String.valueOf(i + 1);
+                float textX = Math.min(point[0] + r + Ui.dp(
+                                MapActivity.this, 3),
+                        getWidth() - labelPaint.measureText(number)
+                                - Ui.dp(MapActivity.this, 4));
+                canvas.drawText(number, Math.max(Ui.dp(
+                                MapActivity.this, 4), textX),
+                        point[1] + radius / 2, labelPaint);
             }
         }
 

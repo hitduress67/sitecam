@@ -35,6 +35,7 @@ public class TimelineActivity extends Activity {
         String projectId;
         String projectName;
         String captureId = "";
+        String icon = "•";
         String label;
     }
 
@@ -65,22 +66,25 @@ public class TimelineActivity extends Activity {
         Ui.screenHeader(this, root, "Timeline", v -> finish());
         if (onlyProjectId != null && !onlyProjectId.isEmpty()
                 && ProjectStore.load(this, onlyProjectId) == null) {
-            root.addView(Ui.text(this,
-                    "That project is no longer on this phone.",
-                    15, Ui.MUTED));
-            root.addView(Ui.button(this, "Show all projects", v -> {
-                onlyProjectId = null;
-                show();
-            }));
+            root.addView(Ui.emptyState(this, "🕘",
+                    "That project is gone",
+                    "It is no longer on this phone. Everything else "
+                            + "is still here.",
+                    "Show all projects", v -> {
+                        onlyProjectId = null;
+                        show();
+                    }));
             root.addView(Ui.button(this, "← Back", v -> finish()));
             return;
         }
         root.addView(Ui.text(this,
                 onlyProjectId == null
-                        ? "Captures and activity across all projects."
-                        : "Captures and activity in this project.",
+                        ? "Photos, videos and updates across all "
+                                + "projects, newest first."
+                        : "Photos, videos and updates in this "
+                                + "project, newest first.",
                 14, Ui.MUTED));
-        root.addView(Ui.text(this, "Loading…", 15, Ui.MUTED));
+        root.addView(Ui.loadingState(this, "Loading your timeline…"));
         root.addView(Ui.button(this, "← Back", v -> finish()));
         // Collecting every project parses every project.json;
         // that belongs off the UI thread.
@@ -107,20 +111,27 @@ public class TimelineActivity extends Activity {
         Ui.screenHeader(this, root, "Timeline", v -> finish());
         root.addView(Ui.text(this,
                 onlyProjectId == null
-                        ? "Captures and activity across all projects."
-                        : "Captures and activity in this project.",
+                        ? "Photos, videos and updates across all "
+                                + "projects, newest first."
+                        : "Photos, videos and updates in this "
+                                + "project, newest first.",
                 14, Ui.MUTED));
         if (total > entries.size()) {
             root.addView(Ui.text(this,
                     "Showing the latest " + entries.size() + " of "
-                            + total + " entries.",
-                    14, Ui.ACCENT));
+                            + total + ". Older items are still in "
+                            + "their projects.",
+                    14, Ui.MUTED));
         }
         if (entries.isEmpty()) {
+            boolean oneProject = onlyProjectId != null
+                    && !onlyProjectId.isEmpty();
             root.addView(Ui.emptyState(this, "🕘", "Nothing yet",
                     "Take a photo in a project and it will show up "
                             + "here, newest first, with comments, "
-                            + "forms and uploads.", null, null));
+                            + "forms and uploads.",
+                    oneProject ? "Open the project" : "Go to projects",
+                    v -> openProjects()));
         }
         String currentDay = null;
         SimpleDateFormat dayFormat =
@@ -135,18 +146,19 @@ public class TimelineActivity extends Activity {
                     : "unknown";
             if (!day.equals(currentDay)) {
                 currentDay = day;
-                root.addView(Ui.text(this,
+                root.addView(Ui.sectionTitle(this,
                         entry.at > 0 ? dayLabel(entry.at, day)
-                                : "Date unknown",
-                        19, Ui.ACCENT));
+                                : "Date unknown"));
             }
-            String label = (entry.at > 0
-                    ? timeFormat.format(new Date(entry.at * 1000))
-                            + " · "
-                    : "") + entry.label
-                    + (onlyProjectId == null
-                            ? "\n" + entry.projectName : "");
-            root.addView(Ui.button(this, label, v -> open(entry)));
+            String time = entry.at > 0
+                    ? timeFormat.format(new Date(entry.at * 1000)) : "";
+            String subtitle = onlyProjectId == null
+                    ? (time.isEmpty() ? entry.projectName
+                            : time + " · " + entry.projectName)
+                    : time;
+            root.addView(Ui.listRow(this, entry.icon, entry.label,
+                    subtitle.isEmpty() ? null : subtitle,
+                    v -> open(entry)));
         }
         root.addView(Ui.button(this, "← Back", v -> finish()));
     }
@@ -157,8 +169,8 @@ public class TimelineActivity extends Activity {
         String today = format.format(calendar.getTime());
         calendar.add(Calendar.DAY_OF_YEAR, -1);
         String yesterday = format.format(calendar.getTime());
-        if (day.equals(today)) return "Today · " + day;
-        if (day.equals(yesterday)) return "Yesterday · " + day;
+        if (day.equals(today)) return "Today";
+        if (day.equals(yesterday)) return "Yesterday";
         return new SimpleDateFormat("EEEE d MMMM yyyy", Locale.US)
                 .format(new Date(atSeconds * 1000));
     }
@@ -185,13 +197,20 @@ public class TimelineActivity extends Activity {
                     entry.projectName = project.optString("name");
                     entry.captureId = capture.optString("id");
                     String kind = capture.optString("kind", "photo");
-                    String icon = "video".equals(kind) ? "🎥"
+                    entry.icon = "video".equals(kind) ? "🎥"
                             : "document".equals(kind) ? "📄" : "📷";
-                    entry.label = icon + " "
-                            + (capture.optBoolean("favourite") ? "★ " : "")
-                            + (capture.optString("note").trim().isEmpty()
-                                    ? capture.optString("file_name")
-                                    : capture.optString("note").trim());
+                    String name = capture.optString("note").trim()
+                            .isEmpty()
+                            ? capture.optString("file_name").trim()
+                            : capture.optString("note").trim();
+                    if (name.isEmpty()) {
+                        name = "video".equals(kind) ? "Video"
+                                : "document".equals(kind) ? "Document"
+                                : "Photo";
+                    }
+                    entry.label =
+                            (capture.optBoolean("favourite") ? "★ " : "")
+                            + name;
                     entries.add(entry);
                 }
             }
@@ -217,7 +236,9 @@ public class TimelineActivity extends Activity {
                             && captureIds.contains(eventCaptureId)
                             ? eventCaptureId : "";
                     String actor = event.optString("actor_name");
-                    entry.label = "• " + event.optString("detail")
+                    entry.icon = "•";
+                    String detail = event.optString("detail").trim();
+                    entry.label = (detail.isEmpty() ? "Update" : detail)
                             + (actor.isEmpty() ? "" : " — " + actor);
                     entries.add(entry);
                 }
@@ -228,6 +249,18 @@ public class TimelineActivity extends Activity {
                 b.at > 0 ? b.at : Long.MIN_VALUE,
                 a.at > 0 ? a.at : Long.MIN_VALUE));
         return entries;
+    }
+
+    private void openProjects() {
+        Intent intent = new Intent(this, MainActivity.class);
+        if (onlyProjectId != null && !onlyProjectId.isEmpty()) {
+            intent.putExtra(MainActivity.EXTRA_OPEN_PROJECT,
+                    onlyProjectId);
+        }
+        intent.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP
+                | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        startActivity(intent);
+        finish();
     }
 
     private void open(Entry entry) {

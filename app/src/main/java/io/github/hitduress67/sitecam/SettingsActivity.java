@@ -5,20 +5,25 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.content.res.ColorStateList;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.provider.Settings;
+import android.text.Editable;
 import android.text.InputType;
+import android.text.TextWatcher;
 import android.view.View;
 import android.widget.AdapterView;
-import android.widget.TextView;
 import android.widget.ArrayAdapter;
+import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.EditText;
+import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.Spinner;
+import android.widget.TextView;
 import android.widget.Toast;
 
 /**
@@ -34,6 +39,8 @@ public class SettingsActivity extends Activity {
     private boolean dialogShowing;
     /** Spinner listeners fire for the initial selection too. */
     private boolean initialising;
+    /** Label of the permission last requested, for the denied toast. */
+    private String pendingPermissionLabel;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -64,7 +71,20 @@ public class SettingsActivity extends Activity {
             String[] permissions, int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions,
                 grantResults);
-        if (requestCode == REQ_PERMISSION && root != null) show();
+        if (requestCode == REQ_PERMISSION && root != null) {
+            boolean denied = grantResults.length == 0
+                    || grantResults[0]
+                            != PackageManager.PERMISSION_GRANTED;
+            if (denied && pendingPermissionLabel != null) {
+                // Android may not show the prompt again; point at
+                // the route that always works instead of silence.
+                toast(pendingPermissionLabel + " is still off. "
+                        + "Use “Open Android app settings” below "
+                        + "to allow it.");
+            }
+            pendingPermissionLabel = null;
+            show();
+        }
     }
 
     private void toast(String message) {
@@ -89,11 +109,63 @@ public class SettingsActivity extends Activity {
 
     private Spinner spinner(String[] labels, int selected) {
         Spinner spinner = new Spinner(this);
-        spinner.setAdapter(new ArrayAdapter<>(this,
-                android.R.layout.simple_spinner_dropdown_item, labels));
+        // Closed view uses the plain item layout (the dropdown
+        // layout as closed view looked cramped and off-theme);
+        // card background + 56dp height match Ui.field.
+        ArrayAdapter<String> adapter = new ArrayAdapter<>(this,
+                android.R.layout.simple_spinner_item, labels);
+        adapter.setDropDownViewResource(
+                android.R.layout.simple_spinner_dropdown_item);
+        spinner.setAdapter(adapter);
         spinner.setSelection(selected);
-        spinner.setMinimumHeight(Ui.dp(this, 48));
+        spinner.setBackground(Ui.rounded(this, Ui.CARD, 12,
+                Ui.DIVIDER, 1));
+        // Extra right padding leaves room for the chevron that
+        // spinnerRow overlays (the card background replaced the
+        // system dropdown arrow).
+        spinner.setPadding(Ui.dp(this, 14), Ui.dp(this, 8),
+                Ui.dp(this, 40), Ui.dp(this, 8));
+        spinner.setMinimumHeight(Ui.dp(this, 56));
         return spinner;
+    }
+
+    /** Spinner plus a visible ▾ so it reads as a dropdown. */
+    private FrameLayout spinnerRow(Spinner spinner) {
+        FrameLayout row = new FrameLayout(this);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        lp.setMargins(0, Ui.dp(this, 4), 0, Ui.dp(this, 4));
+        row.setLayoutParams(lp);
+        row.addView(spinner, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT));
+        TextView chevron = Ui.text(this, "▾", 20, Ui.MUTED);
+        chevron.setPadding(0, 0, Ui.dp(this, 14), 0);
+        chevron.setImportantForAccessibility(
+                View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        FrameLayout.LayoutParams chevronLp =
+                new FrameLayout.LayoutParams(
+                        FrameLayout.LayoutParams.WRAP_CONTENT,
+                        FrameLayout.LayoutParams.WRAP_CONTENT);
+        chevronLp.gravity = android.view.Gravity.END
+                | android.view.Gravity.CENTER_VERTICAL;
+        row.addView(chevron, chevronLp);
+        return row;
+    }
+
+    /** 48dp+ checkbox in the app's type/colour, blue tick. */
+    private CheckBox checkBox(String label, boolean checked) {
+        CheckBox box = new CheckBox(this);
+        box.setText(label);
+        box.setTextSize(16);
+        box.setTextColor(Ui.TEXT);
+        box.setButtonTintList(ColorStateList.valueOf(Ui.ACCENT));
+        box.setMinHeight(Ui.dp(this, 52));
+        box.setPadding(Ui.dp(this, 4), Ui.dp(this, 4),
+                Ui.dp(this, 4), Ui.dp(this, 4));
+        box.setChecked(checked);
+        return box;
     }
 
     private void show() {
@@ -102,12 +174,13 @@ public class SettingsActivity extends Activity {
         Ui.screenHeader(this, root, "Settings", v -> finish());
         root.addView(Ui.text(this,
                 "You are " + CrewStore.describeCurrent(this),
-                14, Ui.ACCENT));
+                14, Ui.MUTED));
 
         // Capture
         root.addView(Ui.sectionTitle(this, "Capture"));
-        root.addView(Ui.text(this, "Stamp format on new captures",
-                14, Ui.MUTED));
+        root.addView(Ui.hint(this,
+                "Changes here save as soon as you make them."));
+        root.addView(Ui.formLabel(this, "Stamp on new photos"));
         int stampIndex = 0;
         for (int i = 0; i < AppSettings.STAMP_FORMATS.length; i++) {
             if (AppSettings.STAMP_FORMATS[i]
@@ -116,34 +189,32 @@ public class SettingsActivity extends Activity {
             }
         }
         Spinner stampSpinner = spinner(AppSettings.STAMP_LABELS, stampIndex);
-        stampSpinner.setContentDescription("Stamp format");
+        stampSpinner.setContentDescription("Stamp on new photos");
         onSpinnerChosen(stampSpinner, position -> {
             if (!AppSettings.setStampFormat(this,
                     AppSettings.STAMP_FORMATS[position])) {
                 toast("Could not save the stamp format.");
             }
         });
-        root.addView(stampSpinner);
-        root.addView(Ui.text(this, "Camera", 14, Ui.MUTED));
+        root.addView(spinnerRow(stampSpinner));
+        root.addView(Ui.formLabel(this, "Camera"));
         Spinner cameraSpinner = spinner(new String[]{
                 "SiteCam camera (torch, zoom, grid)",
                 "System camera app"},
                 AppSettings.inAppCamera(this) ? 0 : 1);
         cameraSpinner.setContentDescription("Camera choice");
-        root.addView(cameraSpinner);
+        root.addView(spinnerRow(cameraSpinner));
         root.addView(Ui.text(this,
                 "If the SiteCam camera ever fails, it falls back to "
                         + "the system camera automatically.",
                 13, Ui.MUTED));
-        CheckBox grid = new CheckBox(this);
-        grid.setText("Rule-of-thirds grid in the SiteCam camera");
-        grid.setTextColor(Ui.TEXT);
-        grid.setMinHeight(Ui.dp(this, 48));
-        grid.setChecked(AppSettings.cameraGrid(this));
+        CheckBox grid = checkBox(
+                "Show a grid in the SiteCam camera",
+                AppSettings.cameraGrid(this));
         // The grid only exists in the in-app camera; grey it out
         // (visibly disabled) when the system camera is chosen.
         grid.setEnabled(AppSettings.inAppCamera(this));
-        grid.setAlpha(grid.isEnabled() ? 1f : 0.5f);
+        grid.setAlpha(grid.isEnabled() ? 1f : 0.7f);
         grid.setOnCheckedChangeListener((button, checked) -> {
             if (!initialising
                     && !AppSettings.setCameraGrid(this, checked)) {
@@ -157,9 +228,9 @@ public class SettingsActivity extends Activity {
                 toast("Could not save the camera choice.");
             }
             grid.setEnabled(inApp);
-            grid.setAlpha(inApp ? 1f : 0.5f);
+            grid.setAlpha(inApp ? 1f : 0.7f);
         });
-        root.addView(Ui.text(this, "Distance units (map)", 14, Ui.MUTED));
+        root.addView(Ui.formLabel(this, "Distance units on the map"));
         Spinner unitsSpinner = spinner(new String[]{
                 "Metric (m / km)", "Imperial (ft / mi)"},
                 AppSettings.imperial(this) ? 1 : 0);
@@ -169,14 +240,14 @@ public class SettingsActivity extends Activity {
                 toast("Could not save the distance units.");
             }
         });
-        root.addView(unitsSpinner);
-        root.addView(Ui.text(this,
-                "Capture settings save as soon as you change them.",
-                13, Ui.MUTED));
+        root.addView(spinnerRow(unitsSpinner));
 
         // Permissions: status, grant, and the system settings route.
         root.addView(Ui.sectionTitle(this, "Permissions"));
-        permissionRow("Location (GPS stamp)",
+        root.addView(Ui.hint(this,
+                "Tap one that is off to allow it. These are only "
+                        + "used on this phone."));
+        permissionRow("Location (place stamp on photos)",
                 Manifest.permission.ACCESS_FINE_LOCATION);
         permissionRow("Camera", Manifest.permission.CAMERA);
         permissionRow("Microphone (video sound, voice notes)",
@@ -197,61 +268,67 @@ public class SettingsActivity extends Activity {
 
         // Own server / branding / crew / data
         root.addView(Ui.sectionTitle(this, "Your server & company"));
-        root.addView(Ui.text(this, ServerSettings.load(this).describe(),
-                13, Ui.MUTED));
-        if (CrewStore.isAdmin(this)) {
-            root.addView(Ui.button(this, "⚙ Server settings (upload & sync)",
-                    v -> openMain(MainActivity.EXTRA_OPEN_SERVER)));
-            root.addView(Ui.button(this, "🏢 Company branding",
-                    v -> openMain(MainActivity.EXTRA_OPEN_BRANDING)));
-        } else {
-            root.addView(Ui.text(this,
-                    "Server and branding are admin-only for your "
-                            + "current crew profile.",
-                    13, Ui.MUTED));
-        }
-        root.addView(Ui.text(this, BrandingSettings.load(this).describe(this),
-                13, Ui.MUTED));
-        root.addView(Ui.button(this, "👥 Crew & roles", v ->
-                startActivity(new Intent(this, CrewActivity.class))));
-        root.addView(Ui.button(this, "💾 Data, backup & storage", v ->
-                startActivity(new Intent(this, DataActivity.class))));
+        boolean admin = CrewStore.isAdmin(this);
+        // Rows, not emoji buttons with the status text floating
+        // between them: each row carries its own current state.
+        // Non-admins see the same rows without a chevron (admin
+        // only), rather than the settings vanishing.
+        root.addView(Ui.listRow(this, "⚙", "Server settings",
+                ServerSettings.load(this).describe()
+                        + (admin ? "" : " · Admin only"),
+                admin ? v -> openMain(MainActivity.EXTRA_OPEN_SERVER)
+                        : null));
+        root.addView(Ui.listRow(this, "🏢", "Company branding",
+                BrandingSettings.load(this).describe(this)
+                        + (admin ? "" : " · Admin only"),
+                admin ? v -> openMain(MainActivity.EXTRA_OPEN_BRANDING)
+                        : null));
+        root.addView(Ui.listRow(this, "👥", "Crew & roles",
+                "Who can use SiteCam on this phone, and what they "
+                        + "can do",
+                v -> startActivity(new Intent(this, CrewActivity.class))));
+        root.addView(Ui.listRow(this, "💾", "Data, backup & storage",
+                "Back up, restore, and see how much space projects "
+                        + "use",
+                v -> startActivity(new Intent(this, DataActivity.class))));
 
         // Integrations: webhook to the user's own server. Export
         // formats (CSV/JSON/.ics) live on each project's Info tab
         // and in Data & storage; there is no marketplace/account.
-        root.addView(Ui.text(this, "Integrations", 19, Ui.TEXT));
+        root.addView(Ui.sectionTitle(this, "Notify your server"));
         root.addView(Ui.text(this,
-                "SiteCam can POST a small JSON notification to a "
-                        + "webhook URL on your own server when an "
-                        + "upload completes or a report is generated "
-                        + "— for your own scripts, home automation or "
-                        + "job system. Nothing is sent anywhere else, "
-                        + "and leaving the URL empty turns it off.",
+                "Advanced, and optional. SiteCam can send a short "
+                        + "message to an address on your own server "
+                        + "(a “webhook”) when an upload finishes or "
+                        + "a report is made — handy for your own "
+                        + "scripts or job system. Nothing is sent "
+                        + "anywhere else, and leaving the address "
+                        + "empty turns it off.",
                 14, Ui.MUTED));
         if (CrewStore.isAdmin(this)) {
             EditText webhookUrl = Ui.field(this, root,
-                    "Webhook URL (https://… on your server)",
+                    "Server address to notify (webhook URL)",
                     Integrations.webhookUrl(this));
+            webhookUrl.setHint("https://… on your server");
             webhookUrl.setInputType(InputType.TYPE_CLASS_TEXT
                     | InputType.TYPE_TEXT_VARIATION_URI);
             EditText webhookSecret = Ui.field(this, root,
                     Integrations.webhookSecretSet(this)
-                            ? "Signing secret (stored — leave blank "
-                                    + "to keep it)"
-                            : "Signing secret (optional)",
+                            ? "Secret code (saved — leave blank to "
+                                    + "keep it)"
+                            : "Secret code (optional)",
                     "");
             webhookSecret.setInputType(InputType.TYPE_CLASS_TEXT
                     | InputType.TYPE_TEXT_VARIATION_PASSWORD);
             root.addView(Ui.text(this,
-                    "With a secret, each POST carries an "
-                            + "X-SiteCam-Signature HMAC header your "
-                            + "server can verify. The secret itself "
-                            + "is encrypted on this phone and never "
-                            + "sent. Plain http:// is allowed for a "
-                            + "LAN server but is unencrypted.",
+                    "A secret code lets your server check each "
+                            + "message really came from SiteCam. It "
+                            + "is stored encrypted on this phone and "
+                            + "never sent. An http:// address works "
+                            + "for a server at home or in the office, "
+                            + "but is not encrypted.",
                     13, Ui.MUTED));
-            root.addView(Ui.button(this, "Save webhook", v -> {
+            root.addView(Ui.button(this, "Save", v -> {
                 String secret = webhookSecret.getText().toString();
                 String error = Integrations.saveWebhook(this,
                         webhookUrl.getText().toString(),
@@ -259,38 +336,60 @@ public class SettingsActivity extends Activity {
                         // unless the URL was cleared (turning off
                         // clears both, handled in Integrations).
                         secret.isEmpty() ? null : secret);
+                webhookUrl.setError(error);
                 toast(error == null
                         ? (Integrations.webhookConfigured(this)
-                                ? "Webhook saved."
-                                : "Webhook off.")
+                                ? "Saved. Your server will be "
+                                        + "notified from now on."
+                                : "Notifications off.")
                         : error);
                 if (error == null) show();
             }));
             if (Integrations.webhookSecretSet(this)) {
-                root.addView(Ui.button(this, "Clear signing secret", v -> {
+                root.addView(Ui.button(this, "Remove secret code", v -> {
                     String error = Integrations.saveWebhook(this,
                             Integrations.webhookUrl(this), "");
                     toast(error == null
-                            ? "Signing secret cleared." : error);
+                            ? "Secret code removed." : error);
                     if (error == null) show();
                 }));
             }
-            root.addView(Ui.button(this, "Send test webhook", v -> {
-                toast("Sending test webhook…");
+            Button testButton = Ui.button(this,
+                    "Send a test message", null);
+            // Ui.button with no listener is disabled by design;
+            // wire it here so it can disable itself while sending
+            // (a second tap used to send a second test).
+            Ui.setButtonEnabled(this, testButton, true, false);
+            testButton.setOnClickListener(v -> {
+                Ui.setButtonEnabled(this, testButton, false, false);
+                testButton.setText("Sending test message…");
+                testButton.setContentDescription(
+                        "Sending test message");
                 new Thread(() -> {
                     String error = Integrations.sendTestWebhook(this);
-                    runOnUiThread(() -> toast(error == null
-                            ? "Test webhook delivered (HTTP 2xx)."
-                            : "Test webhook failed: " + error));
+                    runOnUiThread(() -> {
+                        if (isFinishing() || isDestroyed()) return;
+                        Ui.setButtonEnabled(this, testButton,
+                                true, false);
+                        testButton.setText("Send a test message");
+                        testButton.setContentDescription(
+                                "Send a test message");
+                        toast(error == null
+                                ? "Test message delivered. Your "
+                                        + "server answered."
+                                : "Test message failed: " + error);
+                    });
                 }).start();
-            }));
+            });
+            root.addView(testButton);
         } else {
             root.addView(Ui.text(this,
                     Integrations.webhookConfigured(this)
-                            ? "A webhook is configured. Only an admin "
-                                    + "profile can change it."
-                            : "No webhook configured. Only an admin "
-                                    + "profile can set one up.",
+                            ? "Your server is being notified. Only "
+                                    + "an admin profile can change "
+                                    + "this."
+                            : "Not set up. Only an admin profile "
+                                    + "can set this up.",
                     13, Ui.MUTED));
         }
 
@@ -320,11 +419,9 @@ public class SettingsActivity extends Activity {
         }
         if (lockOn) {
             if (LockActivity.biometricsAvailable(this)) {
-                CheckBox biometric = new CheckBox(this);
-                biometric.setText("Unlock with fingerprint / face");
-                biometric.setTextColor(Ui.TEXT);
-                biometric.setMinHeight(Ui.dp(this, 48));
-                biometric.setChecked(AppLock.biometricEnabled(this));
+                CheckBox biometric = checkBox(
+                        "Unlock with fingerprint / face",
+                        AppLock.biometricEnabled(this));
                 biometric.setOnCheckedChangeListener((button, checked) -> {
                     if (initialising) return;
                     // Changing how the lock opens needs the PIN,
@@ -352,7 +449,8 @@ public class SettingsActivity extends Activity {
                                 + "this device; the PIN is the unlock.",
                         13, Ui.MUTED));
             }
-            root.addView(Ui.text(this, "Re-lock", 14, Ui.MUTED));
+            root.addView(Ui.formLabel(this,
+                    "Lock again after leaving SiteCam for"));
             int timeoutIndex = 2;
             for (int i = 0; i < AppLock.TIMEOUT_MINUTES.length; i++) {
                 if (AppLock.TIMEOUT_MINUTES[i]
@@ -378,14 +476,15 @@ public class SettingsActivity extends Activity {
                         },
                         () -> show());
             });
-            root.addView(timeoutSpinner);
-            root.addView(Ui.button(this, "Turn app lock off",
+            root.addView(spinnerRow(timeoutSpinner));
+            root.addView(Ui.destructiveButton(this, "Turn app lock off",
                     v -> disableLockDialog()));
         }
 
         // Help / about / onboarding
         root.addView(Ui.sectionTitle(this, "Help & about"));
-        root.addView(Ui.button(this, "▶ Replay the welcome tour",
+        root.addView(Ui.listRow(this, "▶", "Welcome tour",
+                "See the three intro screens again",
                 v -> Onboarding.showReplay(this, () -> {
                     if (CrewStore.isAdmin(this)) {
                         openMain(MainActivity.EXTRA_OPEN_SERVER);
@@ -396,12 +495,13 @@ public class SettingsActivity extends Activity {
                                 + "a server.");
                     }
                 })));
-        root.addView(Ui.button(this, "❓ Help", v -> helpDialog()));
+        root.addView(Ui.listRow(this, "?", "Help",
+                "How SiteCam works, step by step",
+                v -> helpDialog()));
         root.addView(Ui.text(this,
                 Native.version() + "\nYour site, your server. No "
-                        + "account, no default cloud, no trackers: "
-                        + "captures stay on this phone until you point "
-                        + "SiteCam at a WebDAV, S3-compatible or HTTPS "
+                        + "SiteCam account and no trackers: photos "
+                        + "stay on this phone until you connect a "
                         + "server you control.",
                 14, Ui.MUTED));
         root.addView(Ui.button(this, "← Back", v -> finish()));
@@ -413,8 +513,11 @@ public class SettingsActivity extends Activity {
                 == PackageManager.PERMISSION_GRANTED;
         root.addView(Ui.listRow(this, granted ? "✓" : "○", label,
                 granted ? "Allowed" : "Not allowed — tap to allow",
-                granted ? null : v -> requestPermissions(
-                        new String[]{permission}, REQ_PERMISSION)));
+                granted ? null : v -> {
+                    pendingPermissionLabel = label;
+                    requestPermissions(new String[]{permission},
+                            REQ_PERMISSION);
+                }));
     }
 
     /**
@@ -424,10 +527,9 @@ public class SettingsActivity extends Activity {
      */
     private void confirmPin(String title, Runnable onConfirmed,
                             Runnable onCancelled) {
-        LinearLayout form = new LinearLayout(this);
-        form.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout form = dialogForm();
         EditText pin = pinField("Current PIN");
-        TextView error = Ui.text(this, "", 14, Ui.DESTRUCTIVE);
+        TextView error = errorLabel();
         form.addView(pin);
         form.addView(error);
         AlertDialog dialog = new AlertDialog.Builder(this)
@@ -480,12 +582,49 @@ public class SettingsActivity extends Activity {
         EditText field = new EditText(this);
         field.setHint(hint);
         field.setContentDescription(hint);
+        field.setTextSize(16);
         field.setTextColor(Ui.TEXT);
         field.setHintTextColor(Ui.MUTED);
-        field.setMinHeight(Ui.dp(this, 48));
+        // Same box as Ui.field; the bare underline field looked
+        // like a different app inside these dialogs.
+        field.setBackground(Ui.rounded(this, Ui.CARD, 12, Ui.DIVIDER, 1));
+        field.setMinHeight(Ui.dp(this, 56));
+        field.setPadding(Ui.dp(this, 14), Ui.dp(this, 10),
+                Ui.dp(this, 14), Ui.dp(this, 10));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        lp.setMargins(0, Ui.dp(this, 4), 0, Ui.dp(this, 4));
+        field.setLayoutParams(lp);
         field.setInputType(InputType.TYPE_CLASS_NUMBER
                 | InputType.TYPE_NUMBER_VARIATION_PASSWORD);
         return field;
+    }
+
+    /** Dialog form with the padding AlertDialog does not add. */
+    private LinearLayout dialogForm() {
+        LinearLayout form = new LinearLayout(this);
+        form.setOrientation(LinearLayout.VERTICAL);
+        form.setPadding(Ui.dp(this, 24), Ui.dp(this, 8),
+                Ui.dp(this, 24), 0);
+        return form;
+    }
+
+    /** Error line that takes no space until it has something to say. */
+    private TextView errorLabel() {
+        TextView error = Ui.text(this, "", 14, Ui.DESTRUCTIVE);
+        error.setVisibility(View.GONE);
+        error.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence t,
+                    int start, int count, int after) {}
+            @Override public void onTextChanged(CharSequence t,
+                    int start, int before, int count) {
+                error.setVisibility(t.length() == 0
+                        ? View.GONE : View.VISIBLE);
+            }
+            @Override public void afterTextChanged(Editable t) {}
+        });
+        return error;
     }
 
     private void pinDialog(boolean changing) {
@@ -493,13 +632,12 @@ public class SettingsActivity extends Activity {
             toast("Setting the app-lock PIN is admin-only.");
             return;
         }
-        LinearLayout form = new LinearLayout(this);
-        form.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout form = dialogForm();
         EditText current = changing ? pinField("Current PIN") : null;
         if (current != null) form.addView(current);
         EditText pin = pinField("New PIN (4-8 digits)");
         EditText confirm = pinField("Repeat new PIN");
-        TextView error = Ui.text(this, "", 14, Ui.DESTRUCTIVE);
+        TextView error = errorLabel();
         form.addView(pin);
         form.addView(confirm);
         form.addView(error);
@@ -563,10 +701,9 @@ public class SettingsActivity extends Activity {
     }
 
     private void disableLockDialog() {
-        LinearLayout form = new LinearLayout(this);
-        form.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout form = dialogForm();
         EditText current = pinField("Current PIN");
-        TextView error = Ui.text(this, "", 14, Ui.DESTRUCTIVE);
+        TextView error = errorLabel();
         form.addView(current);
         form.addView(error);
         AlertDialog dialog = new AlertDialog.Builder(this)
@@ -612,25 +749,28 @@ public class SettingsActivity extends Activity {
         new AlertDialog.Builder(this)
                 .setTitle("SiteCam help")
                 .setMessage(
-                        "1. Create a project for the job.\n"
-                        + "2. Capture photos, video and documents — each "
-                        + "is stamped with time and GPS, hashed, and "
-                        + "kept on this phone.\n"
-                        + "3. Optionally point SiteCam at your own "
-                        + "server (WebDAV, S3-compatible or HTTPS PUT) "
-                        + "for auto-upload, two-way sync and share "
-                        + "links. Without a server everything still "
-                        + "works offline.\n"
-                        + "4. Mark up, comment, fill forms, raise "
-                        + "invoices, get sign-off, and send PDF/HTML "
-                        + "reports.\n"
-                        + "5. Find anything later with Search, Map, "
-                        + "Timeline, filters, favourites and archive.\n\n"
-                        + "Long-press a capture for comments, share "
-                        + "link, favourite, cover photo, edit, markup "
-                        + "and delete. Roles (admin/crew/client viewer) "
-                        + "gate this phone's UI; your server's own "
-                        + "permissions decide who can reach its files.")
+                        "1. Make a project for the job (Projects, "
+                        + "bottom left).\n"
+                        + "2. Tap the amber camera button in the "
+                        + "middle to take photos and video. Each one "
+                        + "is stamped with the time and place and "
+                        + "kept on this phone — no signal needed.\n"
+                        + "3. If you want, connect a server you own "
+                        + "(More, then Server settings) and photos "
+                        + "back up there by themselves. Without one, "
+                        + "everything still works.\n"
+                        + "4. In a project you can tick off "
+                        + "checklists, fill in forms, draw on photos, "
+                        + "comment, and make a report to send your "
+                        + "client.\n"
+                        + "5. Activity shows what happened lately; "
+                        + "Reports gathers your reports; Search and "
+                        + "the map find old photos fast.\n\n"
+                        + "Press and hold a photo for comments, "
+                        + "sharing, marking it a favourite, drawing "
+                        + "on it and deleting it. Crew roles (admin, "
+                        + "crew, client viewer) control what each "
+                        + "person can do on this phone.")
                 .setPositiveButton("Done", null)
                 .show();
     }

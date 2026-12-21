@@ -77,11 +77,45 @@ final class UploadQueue {
                     reset = true;
                 }
             }
-            if (reset) save(context, entries);
+            // Prune old done entries. They are kept so the grid
+            // can show "uploaded" and share/storage-cleanup can
+            // verify the exact uploaded version, but keeping one
+            // per file forever made every load/save/grid parse
+            // grow without bound. Pruning is the safe direction:
+            // a pruned capture simply shows no upload state, is
+            // re-uploaded if re-queued, and its original is no
+            // longer eligible for storage cleanup.
+            boolean pruned = pruneDone(entries);
+            if (reset || pruned) save(context, entries);
             return entries;
         } catch (Exception e) {
             return new JSONArray();
         }
+    }
+
+    private static final int MAX_DONE_ENTRIES = 2000;
+
+    /** Drop the oldest done entries beyond the cap. True if any. */
+    private static boolean pruneDone(JSONArray entries) {
+        java.util.List<JSONObject> done = new ArrayList<>();
+        for (int i = 0; i < entries.length(); i++) {
+            JSONObject e = entries.optJSONObject(i);
+            if (e != null && DONE.equals(e.optString("state"))) {
+                done.add(e);
+            }
+        }
+        if (done.size() <= MAX_DONE_ENTRIES) return false;
+        done.sort((a, b) -> Long.compare(a.optLong("uploaded_at"),
+                b.optLong("uploaded_at")));
+        java.util.Set<JSONObject> drop = java.util.Collections
+                .newSetFromMap(new java.util.IdentityHashMap<>());
+        drop.addAll(done.subList(0, done.size() - MAX_DONE_ENTRIES));
+        // Walk backwards so removals do not shift pending indexes.
+        for (int i = entries.length() - 1; i >= 0; i--) {
+            JSONObject e = entries.optJSONObject(i);
+            if (e == null || drop.contains(e)) entries.remove(i);
+        }
+        return true;
     }
 
     private static void save(Context context, JSONArray entries) {
@@ -126,8 +160,8 @@ final class UploadQueue {
                     files.put(name, prev == null || prev);
                 }
             }
-            String fingerprint =
-                    ServerSettings.load(context).fingerprint();
+            String fingerprint = ServerSettings.fingerprint(context);
+            File projectDir = ProjectStore.projectDir(context, projectId);
             // Index once: find() per file is O(queue) each, and the
             // queue keeps a done entry per file ever uploaded.
             java.util.Map<String, JSONObject> byName = new HashMap<>();
@@ -157,7 +191,21 @@ final class UploadQueue {
                                 && !fingerprint.equals(existing
                                         .optString("server_fingerprint"));
                         String state = existing.optString("state");
-                        if ((mutable || otherServer)
+                        // A file replaced on disk under the same
+                        // name (re-import, restore, edit) is a new
+                        // version even for "immutable" originals:
+                        // the done entry describes other bytes.
+                        File onDisk = ProjectStore.childFile(
+                                projectDir, fileName);
+                        boolean changedOnDisk = onDisk.isFile()
+                                && (!existing.has("uploaded_size")
+                                        || existing.optLong(
+                                                "uploaded_size")
+                                            != onDisk.length()
+                                        || existing.optLong(
+                                                "uploaded_mtime")
+                                            != onDisk.lastModified());
+                        if ((mutable || otherServer || changedOnDisk)
                                 && DONE.equals(state)) {
                             existing.put("state", PENDING);
                             existing.put("attempts", 0);
@@ -168,9 +216,10 @@ final class UploadQueue {
                             // mid-upload: queue another pass instead
                             // of letting completion mark it done.
                             existing.put("requeue", true);
-                        } else if ((mutable || otherServer)
+                        } else if ((mutable || otherServer
+                                        || changedOnDisk)
                                 && FAILED.equals(state)) {
-                            if (otherServer) {
+                            if (otherServer || changedOnDisk) {
                                 existing.put("attempts", 0);
                             }
                             existing.put("next_retry_at", 0);
@@ -328,6 +377,30 @@ final class UploadQueue {
         notifyChanged();
     }
 
+    /**
+     * Make parked failures due again without resetting attempts
+     * (server settings were just saved — see ServerSettings.save).
+     */
+    static void makeFailedDue(Context context) {
+        synchronized (LOCK) {
+            JSONArray entries = load(context);
+            boolean changed = false;
+            for (int i = 0; i < entries.length(); i++) {
+                JSONObject e = entries.optJSONObject(i);
+                if (e != null && FAILED.equals(e.optString("state"))
+                        && e.optLong("next_retry_at")
+                                > System.currentTimeMillis()) {
+                    try {
+                        e.put("next_retry_at", 0);
+                        changed = true;
+                    } catch (Exception ignored) {
+                    }
+                }
+            }
+            if (changed) save(context, entries);
+        }
+    }
+
     /** True when this exact file's upload is confirmed done. */
     static boolean isDone(Context context, String projectId, String fileName) {
         synchronized (LOCK) {
@@ -350,8 +423,7 @@ final class UploadQueue {
             if (e == null || !DONE.equals(e.optString("state"))) {
                 return false;
             }
-            ServerSettings settings = ServerSettings.load(context);
-            if (!settings.fingerprint().equals(
+            if (!ServerSettings.fingerprint(context).equals(
                     e.optString("server_fingerprint"))) {
                 return false;
             }
@@ -370,7 +442,9 @@ final class UploadQueue {
      * project — calling isDoneCurrent per grid cell re-parsed the
      * entire queue per capture, O(captures x queue) on the UI
      * thread, which is the single worst large-project cost in the
-     * app. Stats are per done entry in this project only.
+     * app. Stats are per done entry in this project only. The
+     * server fingerprint is read without decrypting the secret,
+     * so a grid build never touches AndroidKeyStore.
      */
     static java.util.Set<String> verifiedDoneFiles(Context context,
                                                    String projectId,
@@ -381,7 +455,7 @@ final class UploadQueue {
         synchronized (LOCK) {
             entries = load(context);
         }
-        String fingerprint = ServerSettings.load(context).fingerprint();
+        String fingerprint = ServerSettings.fingerprint(context);
         for (int i = 0; i < entries.length(); i++) {
             JSONObject e = entries.optJSONObject(i);
             if (e == null || !DONE.equals(e.optString("state"))
@@ -421,18 +495,27 @@ final class UploadQueue {
             ConnectivityManager cm = (ConnectivityManager)
                     context.getSystemService(Context.CONNECTIVITY_SERVICE);
             if (cm == null) return false;
-            Network network = cm.getActiveNetwork();
-            if (network == null) return false;
-            NetworkCapabilities caps = cm.getNetworkCapabilities(network);
-            // Wi-Fi or wired ethernet both satisfy "Wi-Fi only"
-            // (the point is avoiding metered mobile data).
-            return caps != null
-                    && caps.hasCapability(
-                            NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                    && (caps.hasTransport(
-                                NetworkCapabilities.TRANSPORT_WIFI)
-                            || caps.hasTransport(
-                                NetworkCapabilities.TRANSPORT_ETHERNET));
+            // Check every network, not just the active one: with
+            // a VPN up the active network is the VPN (no Wi-Fi
+            // transport) even though the traffic underneath rides
+            // Wi-Fi, and "Wi-Fi only" blocked uploads forever.
+            // Wi-Fi or wired ethernet both satisfy it (the point
+            // is avoiding metered mobile data).
+            for (Network network : cm.getAllNetworks()) {
+                NetworkCapabilities caps =
+                        cm.getNetworkCapabilities(network);
+                if (caps != null
+                        && caps.hasCapability(NetworkCapabilities
+                                .NET_CAPABILITY_INTERNET)
+                        && (caps.hasTransport(NetworkCapabilities
+                                    .TRANSPORT_WIFI)
+                                || caps.hasTransport(
+                                        NetworkCapabilities
+                                                .TRANSPORT_ETHERNET))) {
+                    return true;
+                }
+            }
+            return false;
         } catch (Exception e) {
             return false;
         }
@@ -483,7 +566,12 @@ final class UploadQueue {
                         e.optLong("next_retry_at"));
             }
             if (earliest == Long.MAX_VALUE) return;
-            delayMs = Math.max(Math.max(5_000L, minDelayMs),
+            // Due-but-blocked (Wi-Fi-only while on mobile data)
+            // must not re-check every few seconds forever: that
+            // loop decrypted settings and re-parsed the queue on
+            // a 5s timer for as long as the process lived.
+            long floor = earliest <= now ? 5L * 60 * 1000 : 5_000L;
+            delayMs = Math.max(Math.max(floor, minDelayMs),
                     Math.min(earliest - now, 30L * 60 * 1000));
             if (minDelayMs > 0) delayMs = Math.max(delayMs, minDelayMs);
             if (scheduledRetry != null) {
@@ -506,7 +594,16 @@ final class UploadQueue {
      * start restrictions, permission problems).
      */
     static void process(Context context, boolean force) {
+        // Callers include the UI thread (app start, settings
+        // save); loading settings decrypts the secret via
+        // AndroidKeyStore and hasOutstanding parses the queue, so
+        // neither belongs there. The foreground-service start
+        // decision is based on app state, not the calling thread.
         Context app = context.getApplicationContext();
+        new Thread(() -> processBlocking(app, force)).start();
+    }
+
+    private static void processBlocking(Context app, boolean force) {
         ServerSettings settings = ServerSettings.load(app);
         if (!settings.isConfigured() || !hasOutstanding(app)) {
             return;
@@ -607,15 +704,18 @@ final class UploadQueue {
             }
             if (next == null) break;
             notifyChanged();
-            boolean ok = uploadOne(context, settings, next, projectNames);
-            if (ok) {
+            int outcome = uploadOne(context, settings, next,
+                    projectNames);
+            if (outcome > 0) {
                 result[0]++;
                 String pid = next.optString("project_id");
                 Integer count = doneByProject.get(pid);
                 doneByProject.put(pid, count == null ? 1 : count + 1);
-            } else {
+            } else if (outcome < 0) {
                 result[1]++;
             }
+            // outcome == 0: entry pruned (local file deleted) —
+            // neither an upload nor a failure worth notifying.
             notifyChanged();
         }
         for (java.util.Map.Entry<String, Integer> e
@@ -637,7 +737,8 @@ final class UploadQueue {
         return result;
     }
 
-    private static boolean uploadOne(Context context,
+    /** 1 = uploaded, -1 = failed, 0 = pruned (file gone). */
+    private static int uploadOne(Context context,
                                      ServerSettings settings,
                                      JSONObject entry,
                                      java.util.Map<String, String> projectNames) {
@@ -645,6 +746,7 @@ final class UploadQueue {
         String fileName = entry.optString("file_name");
         String error = null;
         long retryAfterMs = 0;
+        int httpCode = 0;
         boolean missing = false;
         File file = ProjectStore.childFile(
                 ProjectStore.projectDir(context, projectId), fileName);
@@ -668,6 +770,7 @@ final class UploadQueue {
         } catch (Uploader.HttpException e) {
             error = Uploader.friendly(e);
             retryAfterMs = e.retryAfterMs;
+            httpCode = e.code;
         } catch (Exception e) {
             error = Uploader.friendly(e);
         }
@@ -677,13 +780,13 @@ final class UploadQueue {
         synchronized (LOCK) {
             JSONArray entries = load(context);
             JSONObject stored = find(entries, projectId, fileName);
-            if (stored == null) return error == null;
+            if (stored == null) return error == null ? 1 : -1;
             if (!entry.optString("id").isEmpty()
                     && !entry.optString("id")
                             .equals(stored.optString("id"))) {
                 // Entry was deleted and recreated mid-upload; the
                 // new entry still needs its own upload.
-                return error == null;
+                return error == null ? 1 : -1;
             }
             try {
                 if (missing) {
@@ -696,7 +799,7 @@ final class UploadQueue {
                         if (e != null && e != stored) kept.put(e);
                     }
                     save(context, kept);
-                    return false;
+                    return 0;
                 }
                 if (error == null
                         && (changedDuring
@@ -724,6 +827,21 @@ final class UploadQueue {
                     long backoffMs = Math.min(30 * 60 * 1000L,
                             30_000L << Math.min(attempts - 1, 6));
                     backoffMs += (long) (Math.random() * 10_000L);
+                    // Permanent-looking failures (bad credentials,
+                    // missing bucket/folder, file too large, server
+                    // full) will not fix themselves in 30 minutes;
+                    // retrying them all day only spams failure
+                    // notifications. Park for 6h — a manual retry,
+                    // a settings save, or a changed file wakes the
+                    // entry immediately. shortcut: a server that
+                    // recovers on its own (disk freed) is picked up
+                    // at most 6h late.
+                    if (httpCode == 401 || httpCode == 403
+                            || httpCode == 404 || httpCode == 413
+                            || httpCode == 507) {
+                        backoffMs = Math.max(backoffMs,
+                                6L * 60 * 60 * 1000);
+                    }
                     if (retryAfterMs > backoffMs) {
                         backoffMs = Math.min(retryAfterMs,
                                 24L * 60 * 60 * 1000);
@@ -738,7 +856,7 @@ final class UploadQueue {
             }
             save(context, entries);
         }
-        return error == null;
+        return error == null ? 1 : -1;
     }
 
     private static void notifyChanged() {

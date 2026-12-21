@@ -20,9 +20,15 @@ import android.os.IBinder;
  */
 public class UploadService extends Service {
     static final String EXTRA_FORCE = "force";
-    private volatile boolean running;
-    private volatile boolean pendingForce;
-    private volatile boolean rerunRequested;
+    // running/pendingForce/rerunRequested are guarded by LOCK:
+    // onStartCommand (main thread) and the worker finishing a
+    // drain raced on them, and a start arriving between the
+    // worker's last rerun check and running=false was dropped —
+    // its uploads waited for some unrelated future trigger.
+    private final Object LOCK = new Object();
+    private boolean running;
+    private boolean pendingForce;
+    private boolean rerunRequested;
     private volatile int latestStartId;
     private volatile boolean timedOut;
 
@@ -47,10 +53,9 @@ public class UploadService extends Service {
         boolean force = intent != null
                 && intent.getBooleanExtra(EXTRA_FORCE, false);
         latestStartId = startId;
-        int[] counts = UploadQueue.counts(this, null);
-        String text = counts[0] + counts[3] > 0
-                ? (counts[0] + counts[3]) + " file(s) to upload"
-                : "Checking the upload queue";
+        // No queue parse on the main thread just for this label:
+        // counts() reads and parses the whole queue JSON.
+        String text = "Uploading to your server";
         try {
             if (Build.VERSION.SDK_INT >= 29) {
                 startForeground(Notifications.ID_FOREGROUND,
@@ -67,28 +72,48 @@ public class UploadService extends Service {
             stopSelf(startId);
             return START_NOT_STICKY;
         }
-        if (!running) timedOut = false;
-        if (running) {
-            // A manual "upload now" (force) arriving mid-drain must
-            // not be dropped just because a Wi-Fi-only drain is
-            // already running: run once more with the new flag.
-            pendingForce = pendingForce || force;
-            rerunRequested = true;
-            return START_NOT_STICKY;
+        synchronized (LOCK) {
+            if (!running) timedOut = false;
+            if (running) {
+                // A manual "upload now" (force) arriving mid-drain
+                // must not be dropped just because a Wi-Fi-only
+                // drain is already running: run once more with
+                // the new flag.
+                pendingForce = pendingForce || force;
+                rerunRequested = true;
+                return START_NOT_STICKY;
+            }
+            running = true;
+            pendingForce = force;
         }
-        running = true;
-        pendingForce = force;
         new Thread(() -> {
             try {
-                boolean runForce;
-                do {
-                    rerunRequested = false;
-                    runForce = pendingForce;
-                    pendingForce = false;
+                while (true) {
+                    boolean runForce;
+                    synchronized (LOCK) {
+                        rerunRequested = false;
+                        runForce = pendingForce;
+                        pendingForce = false;
+                    }
+                    // A timeout that fired before this thread got
+                    // going must not start a fresh drain against
+                    // an exhausted foreground-service quota.
+                    if (timedOut) break;
                     UploadQueue.drainBlocking(this, runForce);
-                } while (rerunRequested && !timedOut);
+                    synchronized (LOCK) {
+                        if (!rerunRequested || timedOut) {
+                            // Clearing running in the same lock as
+                            // the rerun check is what closes the
+                            // dropped-start race.
+                            running = false;
+                            break;
+                        }
+                    }
+                }
             } finally {
-                running = false;
+                synchronized (LOCK) {
+                    running = false;
+                }
                 stopForeground(STOP_FOREGROUND_REMOVE);
                 // Only stop for the newest start request; a start
                 // that arrived after this drain began keeps the
@@ -105,6 +130,10 @@ public class UploadService extends Service {
      * annotation would break compilation against older SDKs; the
      * framework still dispatches it on API 35+.
      */
+    public void onTimeout(int startId, int fgsType) {
+        onTimeout(startId);
+    }
+
     public void onTimeout(int startId) {
         timedOut = true;
         // Actually stop the drain (after its in-flight file), not

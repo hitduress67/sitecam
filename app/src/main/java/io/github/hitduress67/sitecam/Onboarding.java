@@ -8,6 +8,9 @@ import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.RectF;
 import android.graphics.Typeface;
+import android.text.SpannableString;
+import android.text.Spanned;
+import android.text.style.ForegroundColorSpan;
 import android.view.Gravity;
 import android.view.KeyEvent;
 import android.widget.Toast;
@@ -34,25 +37,21 @@ final class Onboarding {
             "Reports & checklists",
     };
     private static final String[] BODIES = {
-            "Make a project for each job, then tap the big camera "
-                    + "button at the bottom to take photos and video. "
-                    + "Each one is stamped with the time and place. "
-                    + "No signal needed — everything stays on this "
-                    + "phone.",
+            "Make a project for each job, then tap the amber camera "
+                    + "button in the middle at the bottom to take "
+                    + "photos and video. Each one is stamped with "
+                    + "the time and place. No signal needed — "
+                    + "everything stays on this phone.",
             "Optional, and you can do it later. There is no SiteCam "
                     + "account or subscription: connect a server you "
                     + "already own (Nextcloud and similar) and photos "
                     + "back up there automatically. Until then, "
                     + "everything simply stays on this phone.",
             "Open a project to tick off its checklist, fill in "
-                    + "forms and make a client report. The bottom "
-                    + "buttons take you straight to Activity, the "
-                    + "camera and Reports from anywhere.",
-    };
-    private static final String[] DESCRIPTIONS = {
-            "Illustration of a camera",
-            "Illustration of uploading to a server",
-            "Illustration of a report with a checklist",
+                    + "forms and make a report for your client. The "
+                    + "buttons at the bottom — Projects, Activity, "
+                    + "Camera, Reports and More — are always there, "
+                    + "wherever you are in the app.",
     };
 
     /**
@@ -143,20 +142,29 @@ final class Onboarding {
             LinearLayout top = new LinearLayout(activity);
             top.setOrientation(LinearLayout.HORIZONTAL);
             top.setGravity(Gravity.CENTER_VERTICAL);
-            TextView wordmark = Ui.text(activity, "SiteCam", 20, Ui.NAVY);
+            SpannableString wordmarkText =
+                    new SpannableString("● SiteCam");
+            wordmarkText.setSpan(new ForegroundColorSpan(Ui.AMBER),
+                    0, 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            TextView wordmark = Ui.text(activity, "", 20, Ui.NAVY);
+            wordmark.setText(wordmarkText);
+            wordmark.setContentDescription("SiteCam");
             wordmark.setTypeface(
                     Typeface.create("sans-serif-medium", Typeface.BOLD));
             top.addView(wordmark, new LinearLayout.LayoutParams(
                     0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
             Button skip = new Button(activity);
-            skip.setText("Skip");
+            skip.setText(replay ? "Close" : "Skip");
             skip.setAllCaps(false);
             skip.setTextSize(16);
             skip.setTextColor(Ui.ACCENT);
-            skip.setBackgroundColor(Color.TRANSPARENT);
+            skip.setBackground(Ui.ripple(activity, Ui.BG, 24,
+                    Color.TRANSPARENT, 0));
             skip.setMinHeight(Ui.dp(activity, 48));
             skip.setMinWidth(Ui.dp(activity, 64));
-            skip.setContentDescription("Skip the welcome tour");
+            skip.setContentDescription(replay
+                    ? "Close the welcome tour"
+                    : "Skip the welcome tour");
             skip.setOnClickListener(v -> finish(false));
             top.addView(skip);
             root.addView(top);
@@ -168,6 +176,8 @@ final class Onboarding {
             content.setPadding(0, Ui.dp(activity, 16), 0, Ui.dp(activity, 8));
 
             illustration = new IllustrationView(activity);
+            illustration.setImportantForAccessibility(
+                    View.IMPORTANT_FOR_ACCESSIBILITY_NO);
             LinearLayout.LayoutParams artLp = new LinearLayout.LayoutParams(
                     Ui.dp(activity, 220), Ui.dp(activity, 220));
             artLp.gravity = Gravity.CENTER_HORIZONTAL;
@@ -210,8 +220,17 @@ final class Onboarding {
             });
             root.addView(primary);
 
-            secondary = Ui.button(activity, "Set up my server",
-                    v -> finish(true));
+            // One secondary slot, always the same height so the
+            // primary button never jumps between pages: empty on
+            // page one, Back on page two, server setup at the end.
+            secondary = Ui.button(activity, "Back", v -> {
+                if (page == TITLES.length - 1) {
+                    finish(true);
+                } else if (page > 0) {
+                    page--;
+                    render();
+                }
+            });
             root.addView(secondary);
 
             dialog.setContentView(root);
@@ -221,8 +240,8 @@ final class Onboarding {
                         ViewGroup.LayoutParams.MATCH_PARENT);
                 window.setBackgroundDrawableResource(
                         android.R.color.transparent);
-                window.setStatusBarColor(Color.WHITE);
-                window.setNavigationBarColor(Color.WHITE);
+                window.setStatusBarColor(Ui.BG);
+                window.setNavigationBarColor(Ui.BG);
             }
             render();
         }
@@ -234,22 +253,35 @@ final class Onboarding {
         private void render() {
             boolean last = page == TITLES.length - 1;
             illustration.setPage(page);
-            illustration.setContentDescription(DESCRIPTIONS[page]);
             stepLabel.setText("Step " + (page + 1) + " of "
                     + TITLES.length);
             title.setText(TITLES[page]);
             body.setText(BODIES[page]);
-            primary.setText(last ? "Get started — my projects" : "Next");
+            primary.setText(last
+                    ? (replay ? "Done" : "Get started — my projects")
+                    : "Next");
             primary.setContentDescription(last
-                    ? "Get started" : "Next page");
+                    ? (replay ? "Done" : "Get started") : "Next page");
             // Server setup is offered on the last page. With no
             // callback (replay without a route) tapping it explains
             // where setup lives instead of silently doing nothing.
-            secondary.setVisibility(last ? View.VISIBLE : View.GONE);
+            // INVISIBLE (not GONE) on page one keeps Next in the
+            // same place on every page.
+            secondary.setText(last ? "Set up my server" : "Back");
+            secondary.setContentDescription(last
+                    ? "Set up my server" : "Back to the previous page");
+            secondary.setVisibility(page == 0
+                    ? View.INVISIBLE : View.VISIBLE);
+            if (dialog.isShowing()) {
+                title.announceForAccessibility(
+                        "Step " + (page + 1) + " of " + TITLES.length
+                                + ": " + TITLES[page]);
+            }
             if (!replay) AppSettings.setOnboardingPage(activity, page);
             dots.removeAllViews();
-            dots.setContentDescription(
-                    "Page " + (page + 1) + " of " + TITLES.length);
+            // Decorative: the "Step n of 3" label above says this.
+            dots.setImportantForAccessibility(
+                    View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
             for (int i = 0; i < TITLES.length; i++) {
                 View dot = new View(activity);
                 dot.setBackground(Ui.rounded(activity,
@@ -324,23 +356,22 @@ final class Onboarding {
             paint.setColor(Ui.NAVY);
             canvas.drawRoundRect(new RectF(cx - bw * 0.22f, cy - bh * 0.68f,
                     cx + bw * 0.22f, cy - bh * 0.42f), r * 0.08f, r * 0.08f, paint);
-            paint.setColor(Ui.AMBER);
             canvas.drawCircle(cx + bw * 0.38f, cy - bh * 0.58f, r * 0.07f, paint);
-            // Body.
-            paint.setColor(Ui.NAVY);
+            // Body in the amber of the camera logo/button.
+            paint.setColor(Ui.AMBER);
             canvas.drawRoundRect(new RectF(cx - bw / 2, cy - bh / 2,
                     cx + bw / 2, cy + bh / 2), r * 0.14f, r * 0.14f, paint);
             // Lens rings.
             paint.setColor(Color.WHITE);
             canvas.drawCircle(cx, cy, r * 0.34f, paint);
-            paint.setColor(Ui.ACCENT);
-            canvas.drawCircle(cx, cy, r * 0.25f, paint);
             paint.setColor(Ui.NAVY);
+            canvas.drawCircle(cx, cy, r * 0.25f, paint);
+            paint.setColor(Ui.ACCENT);
             canvas.drawCircle(cx, cy, r * 0.14f, paint);
             paint.setColor(Color.WHITE);
             canvas.drawCircle(cx - r * 0.05f, cy - r * 0.05f, r * 0.045f, paint);
             // Stamp strip under the camera.
-            paint.setColor(Ui.ACCENT);
+            paint.setColor(Ui.NAVY);
             canvas.drawRoundRect(new RectF(cx - bw * 0.42f, cy + bh * 0.62f,
                     cx + bw * 0.42f, cy + bh * 0.62f + r * 0.09f),
                     r * 0.045f, r * 0.045f, paint);
