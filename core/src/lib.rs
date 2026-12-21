@@ -13,10 +13,54 @@ use sha2::{Digest, Sha256};
 /// Derived from Cargo.toml so the version reported in reports and
 /// the About screen can never drift from the shipped release.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const CODENAME: &str = "Hive";
+pub const CODENAME: &str = "Camera";
 
 pub fn version_string() -> String {
     format!("SiteCam {VERSION} \"{CODENAME}\" (core)")
+}
+
+/// Camera lens maths (1.4.0): snap a focal-length ratio (physical
+/// lens focal / main lens focal) to a stock-camera step when
+/// close, so pills read 0.5x/1x/3x instead of 0.53x/2.87x.
+pub fn snap_zoom_ratio(ratio: f64) -> f64 {
+    if !ratio.is_finite() || ratio <= 0.0 {
+        return 1.0;
+    }
+    for step in [0.5, 0.6, 0.7, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 5.0, 10.0] {
+        if (ratio - step).abs() / step < 0.14 {
+            return step;
+        }
+    }
+    (ratio * 10.0).round() / 10.0
+}
+
+/// Clamp a wanted zoom into [min, max], tolerating swapped or
+/// non-finite bounds from HAL characteristics.
+pub fn clamp_zoom(wanted: f64, min: f64, max: f64) -> f64 {
+    let lo = if min.is_finite() && min > 0.0 {
+        min
+    } else {
+        1.0
+    };
+    let hi = if max.is_finite() && max >= lo {
+        max
+    } else {
+        lo
+    };
+    if !wanted.is_finite() {
+        return lo.max(1.0).min(hi);
+    }
+    wanted.clamp(lo, hi)
+}
+
+/// Stock-camera zoom label: "0.5x", "1x", "3x", "2.4x".
+pub fn zoom_label(ratio: f64) -> String {
+    let r = snap_zoom_ratio(ratio);
+    if (r - r.round()).abs() < 0.05 {
+        format!("{}x", r.round() as i64)
+    } else {
+        format!("{r:.1}x")
+    }
 }
 
 /// Tolerant deserialisers for old/hand-edited JSON: a JSON null in a
@@ -5404,6 +5448,15 @@ mod jni_bridge {
     }
 
     #[no_mangle]
+    pub extern "system" fn Java_io_github_hitduress67_sitecam_Native_snapZoomRatio(
+        _env: JNIEnv,
+        _class: JClass,
+        ratio: f64,
+    ) -> f64 {
+        snap_zoom_ratio(ratio)
+    }
+
+    #[no_mangle]
     pub extern "system" fn Java_io_github_hitduress67_sitecam_Native_stamp(
         mut env: JNIEnv,
         _class: JClass,
@@ -6092,7 +6145,7 @@ mod tests {
 
     #[test]
     fn version_string_names_release() {
-        assert_eq!(version_string(), "SiteCam 1.3.0 \"Hive\" (core)");
+        assert_eq!(version_string(), "SiteCam 1.4.0 \"Camera\" (core)");
         assert_eq!(VERSION, env!("CARGO_PKG_VERSION"));
     }
 
@@ -8894,5 +8947,31 @@ mod tests {
         // Bearing that rounds to 360 displays as 0.
         let text = distance_bearing_text(0.0, 0.0, 1.0, -0.001, false);
         assert!(text.contains("(0°)"), "{text}");
+    }
+    #[test]
+    fn zoom_ratio_snaps_to_stock_steps() {
+        // S23 FE-class lenses: ultra-wide ~0.53x, tele ~2.9x.
+        assert_eq!(snap_zoom_ratio(0.53), 0.5);
+        assert_eq!(snap_zoom_ratio(1.0), 1.0);
+        assert_eq!(snap_zoom_ratio(2.87), 3.0);
+        assert_eq!(snap_zoom_ratio(0.62), 0.6);
+        assert_eq!(snap_zoom_ratio(2.4), 2.5);
+        assert_eq!(snap_zoom_ratio(1.23), 1.2);
+        assert_eq!(snap_zoom_ratio(0.0), 1.0);
+        assert_eq!(snap_zoom_ratio(f64::NAN), 1.0);
+        assert_eq!(snap_zoom_ratio(-2.0), 1.0);
+    }
+
+    #[test]
+    fn zoom_clamp_and_labels() {
+        assert_eq!(clamp_zoom(0.5, 0.5, 30.0), 0.5);
+        assert_eq!(clamp_zoom(0.2, 0.5, 30.0), 0.5);
+        assert_eq!(clamp_zoom(99.0, 0.5, 30.0), 30.0);
+        assert_eq!(clamp_zoom(f64::NAN, 0.5, 30.0), 1.0);
+        assert_eq!(clamp_zoom(2.0, f64::NAN, f64::NAN), 1.0);
+        assert_eq!(zoom_label(0.53), "0.5x");
+        assert_eq!(zoom_label(1.0), "1x");
+        assert_eq!(zoom_label(2.87), "3x");
+        assert_eq!(zoom_label(2.4), "2.5x");
     }
 }

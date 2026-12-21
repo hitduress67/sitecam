@@ -679,6 +679,10 @@ public class MainActivity extends Activity {
         }
         handleOpenIntent(getIntent());
         if (savedInstanceState == null) {
+            // Stay-in-camera captures finalise in the background;
+            // any left unfinalised by process death are saved
+            // automatically (they were taken intentionally).
+            finaliseCameraQueue();
             // Recovery first; onboarding/permissions wait their
             // turn instead of stacking dialogs on first launch.
             offerPendingRecovery();
@@ -887,6 +891,59 @@ public class MainActivity extends Activity {
         pendingIsDocument = prefs.getBoolean("is_document", false);
         pendingTakenAt = prefs.getLong("taken_at", 0);
         pendingStartedAt = prefs.getLong("started_at", 0);
+    }
+
+    /**
+     * Auto-finalise stay-in-camera captures left in the persistent
+     * queue by process death (1.4.0). No dialog: the shots were
+     * taken intentionally, they just never got stamped/appended.
+     */
+    private void finaliseCameraQueue() {
+        try {
+            org.json.JSONArray queue = new org.json.JSONArray(
+                    getSharedPreferences("camera_queue", MODE_PRIVATE)
+                            .getString("queue", "[]"));
+            if (queue.length() == 0) return;
+            getSharedPreferences("camera_queue", MODE_PRIVATE).edit()
+                    .putString("queue", "[]").commit();
+            new Thread(() -> {
+                int saved = 0;
+                for (int i = 0; i < queue.length(); i++) {
+                    JSONObject entry = queue.optJSONObject(i);
+                    if (entry == null) continue;
+                    Location loc = null;
+                    if (entry.has("latitude")) {
+                        loc = new Location("sitecam-queue");
+                        loc.setLatitude(entry.optDouble("latitude"));
+                        loc.setLongitude(entry.optDouble("longitude"));
+                        if (entry.has("accuracy")) {
+                            loc.setAccuracy(
+                                    (float) entry.optDouble("accuracy"));
+                        }
+                    }
+                    CaptureFinaliser.Result result =
+                            CaptureFinaliser.finalise(this,
+                                    entry.optString("project_id"),
+                                    entry.optString("file_name"),
+                                    "", "",
+                                    entry.optLong("taken_at",
+                                            System.currentTimeMillis()
+                                                    / 1000),
+                                    loc,
+                                    entry.optBoolean("is_video"));
+                    if (result.ok && !result.alreadySaved) saved++;
+                }
+                if (saved > 0) {
+                    int count = saved;
+                    runOnUiThread(() -> {
+                        toast("Recovered " + count
+                                + " capture(s) from the camera.");
+                        refreshCurrent();
+                    });
+                }
+            }).start();
+        } catch (Exception ignored) {
+        }
     }
 
     /** Fresh launch with a stranded completed capture: offer it. */
@@ -3594,15 +3651,45 @@ public class MainActivity extends Activity {
             }
             String cameraError = data == null ? null
                     : data.getStringExtra(CameraActivity.EXTRA_CAMERA_ERROR);
+            int sessionCount = data == null ? 0
+                    : data.getIntExtra(
+                            CameraActivity.EXTRA_SESSION_COUNT, 0);
+            if (!pendingIsDocument && sessionCount > 0) {
+                // Stay-in-camera session (1.4.0): captures were
+                // finalised in the background, no note prompt, no
+                // "cancelled" toast. Refresh now and again shortly
+                // for any finalisation still in flight.
+                String doneProject = pendingProjectId;
+                clearPendingCapture();
+                stopLiveFix();
+                toast("Saved " + sessionCount + " capture"
+                        + (sessionCount == 1 ? "" : "s") + ".");
+                if (doneProject != null
+                        && doneProject.equals(openProjectId)) {
+                    showProject(doneProject);
+                    mainHandler.postDelayed(() -> {
+                        if (!isFinishing() && !isDestroyed()
+                                && doneProject.equals(openProjectId)
+                                && !dialogShowing()) {
+                            keepScroll = true;
+                            showProject(doneProject);
+                        }
+                    }, 2000);
+                } else {
+                    refreshCurrent();
+                }
+                return;
+            }
             if (resultCode != RESULT_OK && cameraError != null
                     && pendingProjectId != null && pendingPhotoName != null) {
-                // In-app camera failed: same pending file, system camera.
+                // In-app camera failed before any capture: same
+                // pending file, system camera.
                 toast("SiteCam camera unavailable (" + cameraError
                         + ") — using the system camera.");
                 launchSystemCamera();
                 return;
             }
-            // Success or user cancel: fall through to the shared path.
+            // Document success or user cancel: shared path.
         } else if (requestCode != REQ_CAMERA) {
             return;
         }
@@ -3741,152 +3828,21 @@ public class MainActivity extends Activity {
     private void finishCapture(String projectId, String photoName, String note,
                                String tagsCsv, long takenAt, Location loc,
                                boolean isVideo) {
-        // Hashing and stamping a full-size photo belong off the UI thread.
+        // Hashing and stamping a full-size photo belong off the UI
+        // thread. CaptureFinaliser is shared with the in-app
+        // camera, which finalises in the background and stays open.
         new Thread(() -> {
-            try {
-                // Stamp/hash first (slow), then reload + append +
-                // save under the store lock: edits or a sync during
-                // stamping must not be overwritten by a stale copy.
-                File dir = ProjectStore.projectDir(this, projectId);
-                File photo = ProjectStore.childFile(dir, photoName);
-                String stamp = AppSettings.stamp(this, takenAt,
-                        loc == null ? 0 : loc.getLatitude(),
-                        loc == null ? 0 : loc.getLongitude(),
-                        loc != null);
-
-                // Videos carry the stamp in metadata/report only; the
-                // burned-in copy is a photo feature.
-                String stampedName = PhotoFiles.stampedName(photoName);
-                boolean stampedOk = !isVideo && PhotoFiles.burnStamp(
-                        photo, ProjectStore.childFile(dir, stampedName), stamp);
-
-                JSONObject capture = new JSONObject();
-                capture.put("id", UUID.randomUUID().toString());
-                capture.put("file_name", photoName);
-                capture.put("stamped_file", stampedOk ? stampedName : "");
-                capture.put("taken_at", takenAt);
-                capture.put("latitude", loc == null ? JSONObject.NULL : loc.getLatitude());
-                capture.put("longitude", loc == null ? JSONObject.NULL : loc.getLongitude());
-                capture.put("gps_accuracy_m", loc != null
-                        && loc.hasAccuracy()
-                        ? (double) loc.getAccuracy() : JSONObject.NULL);
-                capture.put("note", note);
-                capture.put("tags", ProjectStore.parseTags(tagsCsv));
-                capture.put("kind", isVideo ? "video" : "photo");
-                capture.put("markup_file", "");
-                capture.put("scan_file", "");
-                capture.put("voice_file", "");
-                capture.put("transcript", "");
-                capture.put("document_text", "");
-                capture.put("codes", new JSONArray());
-                capture.put("measurements", new JSONArray());
-                capture.put("thumbnail_file", "");
-                capture.put("original_removed", false);
-                capture.put("favourite", false);
-                CrewStore.stampAuthor(this, capture);
-                // Hash pins the original; the stamped copy is derived.
-                capture.put("sha256", ProjectStore.sha256File(photo));
-                // On-device analysis (photos only): sharpness for
-                // the blur warning, perceptual hashes for
-                // near-duplicate detection. Advisory only — a
-                // failure here never loses the capture.
-                JSONObject analysis = isVideo ? null
-                        : ImageAnalysis.analyseFile(photo);
-                String similarTo = null;
-                if (analysis != null) {
-                    capture.put("phash", analysis.optString("phash"));
-                    capture.put("ahash", analysis.optString("ahash"));
-                    capture.put("sharpness",
-                            analysis.optDouble("sharpness"));
+            CaptureFinaliser.Result result = CaptureFinaliser.finalise(
+                    this, projectId, photoName, note, tagsCsv, takenAt,
+                    loc, isVideo);
+            runOnUiThread(() -> {
+                if (result.ok) clearPendingCapture();
+                if (isFinishing() || isDestroyed()) return;
+                toast(result.message);
+                if (result.ok && projectId.equals(openProjectId)) {
+                    showProject(projectId);
                 }
-
-                synchronized (ProjectStore.LOCK) {
-                    JSONObject p = loadProject(projectId);
-                    if (p == null) {
-                        runOnUiThread(() -> toast(
-                                "Project not found — capture file "
-                                        + "kept and will be offered "
-                                        + "for recovery."));
-                        return;
-                    }
-                    if (analysis != null) {
-                        similarTo = ImageAnalysis.nearestMatch(p,
-                                analysis.optString("phash"),
-                                capture.optString("id"));
-                    }
-                    // Duplicate guard (1.0.0): a recovered capture
-                    // whose save completed before process death
-                    // must not be added twice.
-                    JSONArray existing = p.optJSONArray("captures");
-                    if (existing != null) {
-                        for (int i = 0; i < existing.length(); i++) {
-                            JSONObject c = existing.optJSONObject(i);
-                            if (c != null && photoName.equals(
-                                    c.optString("file_name"))) {
-                                runOnUiThread(() -> {
-                                    clearPendingCapture();
-                                    toast("That capture is already "
-                                            + "saved.");
-                                });
-                                return;
-                            }
-                        }
-                    }
-                    JSONArray captures = p.optJSONArray("captures");
-                    if (captures == null) {
-                        captures = new JSONArray();
-                        p.put("captures", captures);
-                    }
-                    captures.put(capture);
-                    ActivityLog.append(this, p, "capture",
-                            "Added a " + (isVideo ? "video" : "photo")
-                                    + " capture"
-                                    + (note.isEmpty() ? "" : ": " + note),
-                            capture.optString("id"));
-                    ProjectStore.save(this, p);
-                    // Sidecar beside the photo, so metadata travels
-                    // with the file.
-                    ProjectStore.writeSidecar(this, projectId, capture);
-                }
-                ServerSettings settings = ServerSettings.load(this);
-                if (settings.autoUpload) {
-                    UploadQueue.enqueueCapture(this, projectId, capture);
-                    UploadQueue.process(this, false);
-                }
-                String accuracy = loc != null && loc.hasAccuracy()
-                        ? " · GPS ±" + Math.round(loc.getAccuracy()) + " m"
-                        : loc == null ? " · no GPS fix" : "";
-                String quality = "";
-                if (analysis != null && analysis.optBoolean("blurry")) {
-                    quality += " · ⚠ may be blurry / low detail — "
-                            + "consider retaking";
-                }
-                if (similarTo != null && !similarTo.isEmpty()) {
-                    quality += " · ≈ looks like earlier capture "
-                            + similarTo;
-                }
-                String qualityNote = quality;
-                runOnUiThread(() -> {
-                    clearPendingCapture();
-                    if (isFinishing() || isDestroyed()) return;
-                    toast("Saved · " + stamp + accuracy + (isVideo
-                            ? " · video"
-                            : stampedOk ? " · stamped copy made"
-                            : " · could not stamp, original kept")
-                            + qualityNote);
-                    if (projectId.equals(openProjectId)) showProject(projectId);
-                });
-            } catch (Exception e) {
-                // Pending stays persisted: the file is offered for
-                // recovery on next launch instead of orphaned.
-                runOnUiThread(() -> {
-                    if (isFinishing() || isDestroyed()) return;
-                    toast("Could not save capture metadata: "
-                            + e.getMessage()
-                            + " — the file is kept and will be "
-                            + "offered for recovery.");
-                });
-            }
+            });
         }).start();
     }
 

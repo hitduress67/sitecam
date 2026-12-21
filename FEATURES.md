@@ -159,3 +159,10 @@ targeted) · **Equivalent** (different mechanism, same job) ·
   (barcode via scanner app, map without bundled tiles, voice
   transcription via the device recogniser, crew/share/client
   updates via your server instead of accounts/cloud).
+
+
+- **1.4.0 "Camera"** (shipped 2026-12-21): stay-in-camera rapid
+  capture with background finalisation, full-FOV letterboxed
+  preview, 0.5x/1x/3x lens pills via logical multi-camera /
+  physical cameras, gallery thumbnail clipping fix. Reported by
+  John from Galaxy S23 FE device testing of 1.3.0.

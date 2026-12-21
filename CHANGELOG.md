@@ -8,6 +8,43 @@ going forward (the initial 0.1.0 build used versionCode 1).
 
 ## [Unreleased]
 
+## [1.4.0 "Camera"] - 2026-12-21
+
+### Fixed
+- **Camera stays open after capture** (reported on Galaxy S23 FE:
+  "when I capture a picture I am kicked off the camera page").
+  Photos and videos finalise in the background (stamp/GPS/hash/
+  upload) while the camera stays ready for the next shot, with a
+  session count badge on the gallery thumbnail and an optional
+  non-blocking "Add note" chip instead of the forced note prompt.
+  Only close/back/gallery exits. Rapid shutter presses, process
+  death mid-finalisation (persistent queue, auto-recovered next
+  launch) and sequence-safe file names handled.
+- **Full field of view**: preview was fill-cropped to the tall
+  screen, cutting roughly a third of the horizontal FOV versus
+  the stock camera. Preview is now letterboxed at the capture
+  aspect ratio between the bars, capture size matches the sensor
+  native aspect, and tap-to-focus maps through the current
+  lens/zoom crop.
+- **Gallery thumbnail overflow**: bottom-left thumbnail bitmap
+  drew outside its circular frame. Now a fixed 56dp rounded
+  frame, centre-cropped and clipped, with margins and a session
+  count badge; bottom row columns are fixed-width so nothing
+  clips at narrow widths/display zoom.
+- Transient camera errors retry in place instead of ejecting to
+  the system camera; torch/flip/shutter explain on tap instead
+  of being dead disabled buttons; window insets respected.
+
+### Added
+- **Wide/zoom lens options**: 0.5x ultra-wide | 1x main | 3x
+  telephoto pills (where the hardware exposes them) via logical
+  multi-camera zoom ratio, falling back to opening standalone
+  physical cameras, then honest digital-zoom steps. Pinch and
+  log-scale slider zoom across lenses; lens/zoom preserved across
+  photo/video switch and captures. Generic focal-length
+  discovery, nothing model-specific.
+
+
 ### Changed
 - **Permanent release signing**: 1.2.0 re-signed with a single
   long-lived release key (cert SHA-256

@@ -23,6 +23,9 @@ import android.hardware.camera2.CaptureRequest;
 import android.hardware.camera2.TotalCaptureResult;
 import android.hardware.camera2.params.MeteringRectangle;
 import android.hardware.camera2.params.StreamConfigurationMap;
+import android.location.Location;
+import android.location.LocationListener;
+import android.location.LocationManager;
 import android.media.Image;
 import android.media.ImageReader;
 import android.media.MediaRecorder;
@@ -54,15 +57,25 @@ import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 /**
  * In-app camera (0.6.0) on the Camera2 API: photo (JPEG via
  * ImageReader) and video (MediaRecorder), torch, pinch/slider zoom,
  * front/back switch, rule-of-thirds grid and tap-to-focus.
  *
- * The file is written straight into the project folder under the
- * name MainActivity chose, so the existing stamp/GPS/hash/upload
- * pipeline runs unchanged on the result. Photo/Video switch in
+ * Stay-in-camera (1.4.0): each capture is finalised in the
+ * background (stamp/GPS/hash/upload via CaptureFinaliser) and the
+ * camera stays open for the next shot, like CompanyCam/stock
+ * camera. Only explicit close/back/gallery exits; document
+ * captures still return immediately for the document screen.
+ * Preview is letterboxed to the capture aspect ratio (full sensor
+ * field of view, no fill-crop), and rear lens pills (0.5x/1x/3x
+ * where the hardware exposes them) switch physical lenses via
+ * the logical multi-camera zoom ratio or direct physical cameras. Photo/Video switch in
  * place (1.1.1): a fresh pending name is minted for the new kind
  * and written to the same pending-capture store MainActivity uses,
  * so process-death recovery and the result intent follow the
@@ -78,6 +91,7 @@ public class CameraActivity extends Activity {
     static final String EXTRA_VIDEO = "video";
     static final String EXTRA_CAMERA_ERROR = "camera_error";
     static final String EXTRA_ALLOW_MODE_SWITCH = "allow_mode_switch";
+    static final String EXTRA_SESSION_COUNT = "session_count";
     private static final String EXTRA_FRONT_FACING = "front_facing";
 
     private static final int REQ_PERMISSIONS = 41;
@@ -104,6 +118,60 @@ public class CameraActivity extends Activity {
     private LinearLayout modePillView;
     private TextView stampChip;
     private boolean gpsStamp;
+    private FrameLayout rootFrame;
+    private LinearLayout controlsView;
+    private android.widget.ImageView galleryThumb;
+    private TextView galleryBadge;
+    private Button noteChip;
+    private LinearLayout lensPillView;
+    private final List<TextView> lensSegments = new ArrayList<>();
+    private int sessionCount;
+    private String lastCaptureName;
+    private boolean lastCaptureVideo;
+    private long captureTakenAt;
+    private final Map<String, String[]> sessionNotes =
+            new ConcurrentHashMap<>();
+    private static final ExecutorService FINALISE_POOL =
+            Executors.newSingleThreadExecutor();
+    private Location lastLocation;
+    private LocationManager locationManager;
+    private final LocationListener locationListener =
+            new LocationListener() {
+                @Override public void onLocationChanged(Location loc) {
+                    if (loc != null && (lastLocation == null
+                            || loc.getTime() >= lastLocation.getTime())) {
+                        lastLocation = loc;
+                    }
+                }
+                @Override public void onProviderEnabled(String p) {}
+                @Override public void onProviderDisabled(String p) {}
+                @SuppressWarnings("deprecation")
+                @Override public void onStatusChanged(String p, int s,
+                                                      Bundle e) {}
+            };
+
+    /** One selectable rear lens (or digital-zoom step fallback). */
+    private static final class LensOption {
+        final float ratio;       // relative to main lens (0.5, 1, 3)
+        final String openId;     // camera id to open for this lens
+        final boolean viaZoomRatio; // logical cam + CONTROL_ZOOM_RATIO
+        LensOption(float ratio, String openId, boolean viaZoomRatio) {
+            this.ratio = ratio;
+            this.openId = openId;
+            this.viaZoomRatio = viaZoomRatio;
+        }
+    }
+    private final List<LensOption> lensOptions = new ArrayList<>();
+    private String mainRearId;
+    private float minZoom = 1f;
+    private float zoomRatioMin = 1f;
+    private float zoomRatioMax = 1f;
+    private boolean useZoomRatio;
+    private float currentLensBase = 1f; // ratio of physically open lens
+    private String forcedCameraId;
+    private int captureSequence;
+    private int retryAttempts;
+    private LinearLayout topBarView;
 
     private HandlerThread thread;
     private Handler handler;
@@ -247,6 +315,7 @@ public class CameraActivity extends Activity {
     protected void onResume() {
         super.onResume();
         resumed = true;
+        startLocationUpdates();
         thread = new HandlerThread("sitecam-camera");
         thread.start();
         handler = new Handler(thread.getLooper());
@@ -260,6 +329,7 @@ public class CameraActivity extends Activity {
     @Override
     protected void onPause() {
         resumed = false;
+        stopLocationUpdates();
         boolean wasRecording = recording;
         closeCamera();
         if (thread != null) {
@@ -273,18 +343,16 @@ public class CameraActivity extends Activity {
         }
         super.onPause();
         if (wasRecording && !finished) {
-            // Backgrounded mid-video: the file was finalised in
-            // closeCamera. Hand a playable file to the normal
-            // pipeline; a too-short/corrupt one is discarded as a
-            // plain cancel rather than saved or falling back to the
-            // system camera behind the user's back.
+            // Backgrounded mid-video: finalise a playable file in
+            // the background and stay in the camera (1.4.0); a
+            // too-short/corrupt one is discarded. Returning to the
+            // app reopens the preview for the next shot.
             File out = outputFile();
             if (out.exists() && out.length() > 0
                     && PhotoFiles.videoDurationMs(out) > 0) {
-                succeed();
+                onCaptureSaved(fileName, true);
             } else {
                 out.delete();
-                cancelFinish();
             }
         }
     }
@@ -292,6 +360,7 @@ public class CameraActivity extends Activity {
     @Override
     public void onBackPressed() {
         if (recording) {
+            // Back = stop, save, and leave (explicit exit).
             stopRecordingAndFinish(true);
         } else if (capturing) {
             Toast.makeText(this, "Capturing…", Toast.LENGTH_SHORT).show();
@@ -300,20 +369,73 @@ public class CameraActivity extends Activity {
         }
     }
 
+    private void startLocationUpdates() {
+        try {
+            if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION)
+                    != PackageManager.PERMISSION_GRANTED
+                    && checkSelfPermission(
+                            Manifest.permission.ACCESS_COARSE_LOCATION)
+                            != PackageManager.PERMISSION_GRANTED) {
+                return;
+            }
+            locationManager = (LocationManager)
+                    getSystemService(LOCATION_SERVICE);
+            if (locationManager == null) return;
+            for (String provider : new String[]{
+                    LocationManager.GPS_PROVIDER,
+                    LocationManager.NETWORK_PROVIDER}) {
+                try {
+                    Location last =
+                            locationManager.getLastKnownLocation(provider);
+                    if (last != null && (lastLocation == null
+                            || last.getTime() > lastLocation.getTime())) {
+                        lastLocation = last;
+                    }
+                    if (locationManager.isProviderEnabled(provider)) {
+                        locationManager.requestLocationUpdates(
+                                provider, 1000, 0, locationListener,
+                                Looper.getMainLooper());
+                    }
+                } catch (Exception ignored) {
+                }
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void stopLocationUpdates() {
+        try {
+            if (locationManager != null) {
+                locationManager.removeUpdates(locationListener);
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    /** Fresh-enough location snapshot for a capture, or null. */
+    private Location locationSnapshot() {
+        Location loc = lastLocation;
+        if (loc == null) return null;
+        long age = System.currentTimeMillis() - loc.getTime();
+        return age >= -60_000 && age <= 10 * 60_000L ? loc : null;
+    }
+
     private void cancelFinish() {
         if (finished) return;
         finished = true;
         mainHandler.removeCallbacks(recordingTick);
-        setResult(RESULT_CANCELED, resultIntent());
+        // Captures taken this session were already finalised in
+        // the background; report them so MainActivity refreshes
+        // instead of treating the exit as a cancelled capture.
+        setResult(sessionCount > 0 ? RESULT_OK : RESULT_CANCELED,
+                resultIntent());
         finish();
     }
 
     /** Back to the project gallery without capturing. */
     private void exitToGallery() {
         if (recording) {
-            Toast.makeText(this, "Stop recording first, then tap ✕ to "
-                    + "go back.",
-                    Toast.LENGTH_SHORT).show();
+            stopRecordingAndFinish(true);
         } else if (capturing) {
             Toast.makeText(this, "Capturing…", Toast.LENGTH_SHORT).show();
         } else {
@@ -325,15 +447,29 @@ public class CameraActivity extends Activity {
 
     private void buildUi() {
         FrameLayout frame = new FrameLayout(this);
+        rootFrame = frame;
         frame.setBackgroundColor(Color.BLACK);
+        // Keep controls clear of gesture/status bars on tall phones.
+        frame.setOnApplyWindowInsetsListener((view, insets) -> {
+            if (controlsView != null) {
+                controlsView.setPadding(Ui.dp(this, 8), Ui.dp(this, 12),
+                        Ui.dp(this, 8),
+                        Ui.dp(this, 16) + insets.getSystemWindowInsetBottom());
+            }
+            return insets;
+        });
 
         previewView = new TextureView(this);
         previewView.setContentDescription(videoMode
                 ? "Video camera preview. Tap to focus, pinch to zoom."
                 : "Camera preview. Tap to focus, pinch to zoom.");
-        frame.addView(previewView, new FrameLayout.LayoutParams(
+        FrameLayout.LayoutParams previewLp = new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT));
+                FrameLayout.LayoutParams.MATCH_PARENT);
+        previewLp.gravity = Gravity.CENTER;
+        frame.addView(previewView, previewLp);
+        frame.addOnLayoutChangeListener((v, l, top, r, b,
+                ol, ot, orr, ob) -> layoutPreview());
         previewView.setSurfaceTextureListener(new TextureView.SurfaceTextureListener() {
             @Override
             public void onSurfaceTextureAvailable(SurfaceTexture surface,
@@ -364,9 +500,11 @@ public class CameraActivity extends Activity {
         gridView = new GridView(this);
         gridView.setVisibility(AppSettings.cameraGrid(this)
                 ? View.VISIBLE : View.GONE);
-        frame.addView(gridView, new FrameLayout.LayoutParams(
+        FrameLayout.LayoutParams gridLp = new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT));
+                FrameLayout.LayoutParams.MATCH_PARENT);
+        gridLp.gravity = Gravity.CENTER;
+        frame.addView(gridView, gridLp);
 
         scaleDetector = new ScaleGestureDetector(this,
                 new ScaleGestureDetector.SimpleOnScaleGestureListener() {
@@ -398,6 +536,7 @@ public class CameraActivity extends Activity {
         // stamp will be applied (a setting, not a GPS-fix claim —
         // MainActivity owns the live fix).
         LinearLayout topBar = new LinearLayout(this);
+        topBarView = topBar;
         topBar.setOrientation(LinearLayout.HORIZONTAL);
         topBar.setGravity(Gravity.CENTER_VERTICAL);
         topBar.setPadding(Ui.dp(this, 16), Ui.dp(this, 12),
@@ -437,6 +576,9 @@ public class CameraActivity extends Activity {
         frame.addView(topBar, topParams);
 
         LinearLayout controls = new LinearLayout(this);
+        controlsView = controls;
+        controls.addOnLayoutChangeListener((v, l, top, r, b,
+                ol, ot, orr, ob) -> layoutPreview());
         controls.setOrientation(LinearLayout.VERTICAL);
         controls.setPadding(Ui.dp(this, 8), Ui.dp(this, 12),
                 Ui.dp(this, 8), Ui.dp(this, 16));
@@ -472,8 +614,9 @@ public class CameraActivity extends Activity {
         zoomBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override
             public void onProgressChanged(SeekBar bar, int progress, boolean fromUser) {
-                if (fromUser && maxZoom > 1f) {
-                    setZoom(1f + (maxZoom - 1f) * progress / 100f);
+                if (fromUser && maxZoom > minZoom) {
+                    setZoom((float) (minZoom * Math.pow(
+                            maxZoom / minZoom, progress / 100.0)));
                 }
             }
 
@@ -484,32 +627,47 @@ public class CameraActivity extends Activity {
                 0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         controls.addView(zoomRow);
 
+        controls.addView(lensPill());
+        noteChip = new Button(this);
+        noteChip.setText("✎ Add note to last capture");
+        noteChip.setTextSize(14);
+        noteChip.setTextColor(Ui.NAVY);
+        noteChip.setBackground(Ui.rounded(this, Color.WHITE, 20));
+        noteChip.setMinHeight(Ui.dp(this, 48));
+        noteChip.setPadding(Ui.dp(this, 18), Ui.dp(this, 8),
+                Ui.dp(this, 18), Ui.dp(this, 8));
+        noteChip.setVisibility(View.GONE);
+        noteChip.setOnClickListener(v -> promptSessionNote());
+        LinearLayout.LayoutParams noteLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        noteLp.gravity = Gravity.CENTER_HORIZONTAL;
+        noteLp.setMargins(0, 0, 0, Ui.dp(this, 8));
+        noteChip.setLayoutParams(noteLp);
+        controls.addView(noteChip);
         controls.addView(modePill());
 
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
-        row.addView(galleryColumn(project), columnParams());
+        row.addView(galleryColumn(project), fixedColumnParams(72));
         torchButton = roundButton("🔦", "Torch off", v -> toggleTorch());
-        torchButton.setEnabled(false); // until flash availability is known
-        torchButton.setAlpha(0.45f);
+        torchButton.setAlpha(0.45f); // dim until flash known; tap explains
         torchLabel = (TextView) ((LinearLayout) torchButton.getParent())
                 .getChildAt(1);
-        row.addView((View) torchButton.getParent(), columnParams());
+        row.addView((View) torchButton.getParent(), fixedColumnParams(64));
         flipButton = roundButton("⇋", "Flip camera", v -> flipCamera());
-        flipButton.setEnabled(false); // until camera list is known
-        flipButton.setAlpha(0.45f);
+        flipButton.setAlpha(0.45f); // dim until cameras known; tap explains
         flipLabel = (TextView) ((LinearLayout) flipButton.getParent())
                 .getChildAt(1);
-        row.addView((View) flipButton.getParent(), columnParams());
+        row.addView((View) flipButton.getParent(), fixedColumnParams(64));
 
         shutterButton = new Button(this);
         shutterButton.setTextSize(30);
         shutterButton.setMinWidth(0);
         shutterButton.setMinimumWidth(0);
         shutterButton.setPadding(0, 0, 0, 0);
-        shutterButton.setEnabled(false); // until the preview is live
-        shutterButton.setAlpha(0.45f);
+        shutterButton.setAlpha(0.45f); // dim until preview live; tap explains
         shutterButton.setOnClickListener(v -> {
             if (videoMode) {
                 if (recording) stopRecordingAndFinish(false);
@@ -543,7 +701,7 @@ public class CameraActivity extends Activity {
                 .getChildAt(1);
         gridLabel.setText(gridView.getVisibility() == View.VISIBLE
                 ? "Grid on" : "Grid off");
-        row.addView((View) gridButton.getParent(), columnParams());
+        row.addView((View) gridButton.getParent(), fixedColumnParams(64));
         controls.addView(row);
 
         FrameLayout.LayoutParams controlsParams = new FrameLayout.LayoutParams(
@@ -555,27 +713,69 @@ public class CameraActivity extends Activity {
         updateModeUi();
     }
 
-    /** Latest-capture thumbnail that returns to the project gallery. */
+    /**
+     * Latest-capture thumbnail, bottom-left, that returns to the
+     * project gallery. Fixed 56dp frame with margins inside its
+     * 72dp column, image centre-cropped and clipped to rounded
+     * corners — the 1.3.0 weighted column + oval background let
+     * the bitmap draw outside its frame on tall phones.
+     */
     private LinearLayout galleryColumn(JSONObject project) {
         LinearLayout column = new LinearLayout(this);
         column.setOrientation(LinearLayout.VERTICAL);
         column.setGravity(Gravity.CENTER_HORIZONTAL);
-        ImageButton thumb = new ImageButton(this);
-        thumb.setScaleType(ImageView.ScaleType.CENTER_CROP);
-        thumb.setPadding(Ui.dp(this, 3), Ui.dp(this, 3),
-                Ui.dp(this, 3), Ui.dp(this, 3));
-        thumb.setBackground(Ui.oval(
-                Color.argb(70, 0xFF, 0xFF, 0xFF), Color.WHITE, Ui.dp(this, 2)));
-        thumb.setImageResource(android.R.drawable.ic_menu_gallery);
-        thumb.setContentDescription("Gallery — back to project");
-        thumb.setOnClickListener(v -> exitToGallery());
-        LinearLayout.LayoutParams thumbLp = new LinearLayout.LayoutParams(
-                Ui.dp(this, 52), Ui.dp(this, 52));
-        thumbLp.gravity = Gravity.CENTER_HORIZONTAL;
-        thumb.setLayoutParams(thumbLp);
-        column.addView(thumb);
+        FrameLayout thumbFrame = new FrameLayout(this);
+        LinearLayout.LayoutParams frameLp = new LinearLayout.LayoutParams(
+                Ui.dp(this, 56), Ui.dp(this, 56));
+        frameLp.gravity = Gravity.CENTER_HORIZONTAL;
+        thumbFrame.setLayoutParams(frameLp);
+        galleryThumb = new ImageView(this);
+        galleryThumb.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        galleryThumb.setBackground(Ui.rounded(this,
+                Color.argb(70, 0xFF, 0xFF, 0xFF), 12, Color.WHITE, 2));
+        galleryThumb.setClipToOutline(true);
+        galleryThumb.setOutlineProvider(
+                new android.view.ViewOutlineProvider() {
+                    @Override
+                    public void getOutline(View view,
+                            android.graphics.Outline outline) {
+                        outline.setRoundRect(0, 0, view.getWidth(),
+                                view.getHeight(), Ui.dp(
+                                        CameraActivity.this, 12));
+                    }
+                });
+        galleryThumb.setImageResource(android.R.drawable.ic_menu_gallery);
+        galleryThumb.setContentDescription("Gallery — back to project");
+        galleryThumb.setClickable(true);
+        galleryThumb.setFocusable(true);
+        galleryThumb.setOnClickListener(v -> exitToGallery());
+        FrameLayout.LayoutParams thumbLp = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT);
+        int inset = Ui.dp(this, 2);
+        thumbLp.setMargins(inset, inset, inset, inset);
+        galleryThumb.setLayoutParams(thumbLp);
+        thumbFrame.addView(galleryThumb);
+        galleryBadge = new TextView(this);
+        galleryBadge.setTextColor(Color.WHITE);
+        galleryBadge.setTextSize(12);
+        galleryBadge.setTypeface(Typeface.DEFAULT_BOLD);
+        galleryBadge.setGravity(Gravity.CENTER);
+        galleryBadge.setBackground(Ui.oval(
+                Color.rgb(0x09, 0x67, 0xD2), Color.WHITE, Ui.dp(this, 1)));
+        galleryBadge.setMinWidth(Ui.dp(this, 22));
+        galleryBadge.setMinHeight(Ui.dp(this, 22));
+        galleryBadge.setVisibility(View.GONE);
+        FrameLayout.LayoutParams badgeLp = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT);
+        badgeLp.gravity = Gravity.TOP | Gravity.END;
+        galleryBadge.setLayoutParams(badgeLp);
+        thumbFrame.addView(galleryBadge);
+        column.addView(thumbFrame);
         TextView label = Ui.text(this, "Gallery", 12, Color.WHITE);
         label.setGravity(Gravity.CENTER);
+        label.setSingleLine(true);
         column.addView(label);
         org.json.JSONArray captures = project == null ? null
                 : project.optJSONArray("captures");
@@ -585,12 +785,30 @@ public class CameraActivity extends Activity {
                 boolean isVideo = "video".equals(latest.optString("kind"))
                         || latest.optString("file_name")
                                 .toLowerCase(java.util.Locale.US).endsWith(".mp4");
-                ThumbCache.loadInto(thumb,
+                ThumbCache.loadInto(galleryThumb,
                         ProjectStore.displayFile(this, projectId, latest),
-                        144, isVideo);
+                        168, isVideo);
             }
         }
         return column;
+    }
+
+    /** Refresh thumbnail + session count badge after a capture. */
+    private void updateGalleryThumb(String fileName, boolean isVideo) {
+        if (galleryThumb != null) {
+            ThumbCache.loadInto(galleryThumb,
+                    ProjectStore.childFile(
+                            ProjectStore.projectDir(this, projectId),
+                            fileName),
+                    168, isVideo);
+        }
+        if (galleryBadge != null) {
+            galleryBadge.setText(String.valueOf(sessionCount));
+            galleryBadge.setVisibility(
+                    sessionCount > 0 ? View.VISIBLE : View.GONE);
+            galleryBadge.setContentDescription(sessionCount
+                    + " captured this session");
+        }
     }
 
     /** Shutter, pill selection, preview description and status. */
@@ -636,7 +854,10 @@ public class CameraActivity extends Activity {
         String silent = videoMode && !audioGranted()
                 ? " · no sound (mic off)" : "";
         statusView.setText(mode
-                + (frontFacing ? " · front camera" : " · back camera")
+                + (frontFacing ? " · front camera"
+                        : " · " + formatZoom(zoom) + " lens")
+                + (sessionCount > 0
+                        ? " · " + sessionCount + " saved" : "")
                 + silent);
         if (stampChip != null) {
             // Photos get a burned-in stamp copy; videos carry the
@@ -662,6 +883,96 @@ public class CameraActivity extends Activity {
     private LinearLayout.LayoutParams columnParams() {
         return new LinearLayout.LayoutParams(
                 0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+    }
+
+    private LinearLayout.LayoutParams fixedColumnParams(int widthDp) {
+        return new LinearLayout.LayoutParams(Ui.dp(this, widthDp),
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+    }
+
+    /**
+     * Lens selector pills (0.5× ultra-wide | 1× main | 3× tele)
+     * above the mode pill, like a stock camera. Rebuilt when the
+     * camera reports its lenses; hidden for the front camera and
+     * while recording controls would be confusing (taps explain).
+     */
+    private LinearLayout lensPill() {
+        LinearLayout pill = new LinearLayout(this);
+        pill.setOrientation(LinearLayout.HORIZONTAL);
+        pill.setGravity(Gravity.CENTER);
+        pill.setBackground(Ui.rounded(this,
+                Color.argb(70, 0xFF, 0xFF, 0xFF), 24));
+        pill.setPadding(Ui.dp(this, 4), Ui.dp(this, 4),
+                Ui.dp(this, 4), Ui.dp(this, 4));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        lp.gravity = Gravity.CENTER_HORIZONTAL;
+        lp.setMargins(0, Ui.dp(this, 4), 0, Ui.dp(this, 4));
+        pill.setLayoutParams(lp);
+        pill.setVisibility(View.GONE);
+        lensPillView = pill;
+        return pill;
+    }
+
+    private void rebuildLensPill() {
+        if (lensPillView == null) return;
+        lensPillView.removeAllViews();
+        lensSegments.clear();
+        boolean show = !frontFacing && lensOptions.size() > 1;
+        lensPillView.setVisibility(show ? View.VISIBLE : View.GONE);
+        if (!show) return;
+        for (LensOption option : lensOptions) {
+            TextView segment = new TextView(this);
+            segment.setText(formatZoom(option.ratio));
+            segment.setTextSize(15);
+            segment.setTypeface(
+                    Typeface.create("sans-serif-medium", Typeface.BOLD));
+            segment.setGravity(Gravity.CENTER);
+            segment.setMinWidth(Ui.dp(this, 56));
+            segment.setMinHeight(Ui.dp(this, 48));
+            segment.setPadding(Ui.dp(this, 14), Ui.dp(this, 10),
+                    Ui.dp(this, 14), Ui.dp(this, 10));
+            segment.setClickable(true);
+            segment.setFocusable(true);
+            segment.setContentDescription("Lens " + formatZoom(option.ratio)
+                    + (option.ratio < 0.9f ? ", ultra-wide"
+                            : option.ratio > 1.4f ? ", telephoto" : ", main"));
+            segment.setOnClickListener(v -> {
+                if (recording) {
+                    Toast.makeText(this,
+                            "Stop recording to switch lens.",
+                            Toast.LENGTH_SHORT).show();
+                } else if (capturing) {
+                    Toast.makeText(this, "Capturing…",
+                            Toast.LENGTH_SHORT).show();
+                } else {
+                    setZoom(option.ratio);
+                }
+            });
+            lensSegments.add(segment);
+            lensPillView.addView(segment);
+        }
+        styleLensSegments();
+    }
+
+    private void styleLensSegments() {
+        for (int i = 0; i < lensSegments.size()
+                && i < lensOptions.size(); i++) {
+            boolean selected = Math.abs(lensOptions.get(i).ratio - zoom)
+                    < 0.06f;
+            TextView segment = lensSegments.get(i);
+            segment.setTextColor(selected ? Ui.NAVY : Color.WHITE);
+            segment.setBackground(selected
+                    ? Ui.rounded(this, Color.WHITE, 20) : null);
+        }
+    }
+
+    static String formatZoom(float ratio) {
+        if (Math.abs(ratio - Math.round(ratio)) < 0.05f) {
+            return Math.round(ratio) + "×";
+        }
+        return String.format(java.util.Locale.US, "%.1f×", ratio);
     }
 
     private TextView topChip(String label) {
@@ -724,8 +1035,8 @@ public class CameraActivity extends Activity {
                 Typeface.create("sans-serif-medium", Typeface.BOLD));
         segment.setGravity(Gravity.CENTER);
         segment.setMinHeight(Ui.dp(this, 48));
-        segment.setPadding(Ui.dp(this, 22), Ui.dp(this, 10),
-                Ui.dp(this, 22), Ui.dp(this, 10));
+        segment.setPadding(Ui.dp(this, 16), Ui.dp(this, 10),
+                Ui.dp(this, 16), Ui.dp(this, 10));
         segment.setClickable(true);
         segment.setFocusable(true);
         segment.setOnClickListener(v -> {
@@ -812,7 +1123,12 @@ public class CameraActivity extends Activity {
             }
         }
         File dir = ProjectStore.projectDir(this, projectId);
-        String stem = prefix + System.currentTimeMillis();
+        // Sequence + random suffix: rapid captures in the same
+        // millisecond must never mint the same name.
+        String stem = prefix + System.currentTimeMillis()
+                + "_" + (++captureSequence) + "_"
+                + Integer.toHexString(
+                        (int) (Math.random() * 0xFFFF));
         String name = stem + ext;
         for (int n = 1; used.contains(name)
                 || new File(dir, name).exists(); n++) {
@@ -837,6 +1153,7 @@ public class CameraActivity extends Activity {
         Intent result = new Intent();
         result.putExtra(EXTRA_FILE_NAME, fileName);
         result.putExtra(EXTRA_VIDEO, videoMode);
+        result.putExtra(EXTRA_SESSION_COUNT, sessionCount);
         return result;
     }
 
@@ -867,6 +1184,8 @@ public class CameraActivity extends Activity {
         column.addView(button);
         TextView labelView = Ui.text(this, label, 12, Color.WHITE);
         labelView.setGravity(Gravity.CENTER);
+        labelView.setSingleLine(true);
+        labelView.setEllipsize(android.text.TextUtils.TruncateAt.END);
         column.addView(labelView);
         return button;
     }
@@ -910,6 +1229,161 @@ public class CameraActivity extends Activity {
         }
     }
 
+    private static float firstFocal(CameraCharacteristics chars) {
+        float[] focals = chars.get(
+                CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS);
+        return focals == null || focals.length == 0 ? 0f : focals[0];
+    }
+
+    private static long pixelArea(CameraCharacteristics chars) {
+        Size size = chars.get(
+                CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE);
+        return size == null ? 0
+                : (long) size.getWidth() * size.getHeight();
+    }
+
+    private static boolean isLogicalMulti(CameraCharacteristics chars) {
+        int[] caps = chars.get(
+                CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES);
+        if (caps == null) return false;
+        for (int cap : caps) {
+            if (cap == CameraCharacteristics
+                    .REQUEST_AVAILABLE_CAPABILITIES_LOGICAL_MULTI_CAMERA) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Build rear lens options from focal lengths. Main lens =
+     * logical multi-camera if present, else the largest rear
+     * sensor. Ratios are focal/mainFocal, rounded to stock-camera
+     * steps (0.5/1/2/3/5) when close. Options the logical camera
+     * can reach by zoom ratio use it; others open directly.
+     */
+    private void discoverLenses(CameraManager manager,
+                                List<String> rearIds) {
+        lensOptions.clear();
+        mainRearId = null;
+        if (rearIds.isEmpty()) return;
+        try {
+            String logicalId = null;
+            String largestId = null;
+            long largestArea = -1;
+            for (String id : rearIds) {
+                CameraCharacteristics chars =
+                        manager.getCameraCharacteristics(id);
+                if (logicalId == null && isLogicalMulti(chars)
+                        && chars.getPhysicalCameraIds().size() > 1) {
+                    logicalId = id;
+                }
+                long area = pixelArea(chars);
+                if (area > largestArea) {
+                    largestArea = area;
+                    largestId = id;
+                }
+            }
+            mainRearId = logicalId != null ? logicalId : largestId;
+            CameraCharacteristics mainChars =
+                    manager.getCameraCharacteristics(mainRearId);
+            float mainFocal = firstFocal(mainChars);
+            if (mainFocal <= 0f) return;
+            java.util.Set<String> covered = new java.util.HashSet<>();
+            covered.add(mainRearId);
+            // Physical lenses inside the logical camera.
+            if (logicalId != null) {
+                android.util.Range<Float> range = null;
+                if (android.os.Build.VERSION.SDK_INT >= 30) {
+                    range = mainChars.get(CameraCharacteristics
+                            .CONTROL_ZOOM_RATIO_RANGE);
+                }
+                for (String physicalId : mainChars.getPhysicalCameraIds()) {
+                    covered.add(physicalId);
+                    CameraCharacteristics phys = manager
+                            .getCameraCharacteristics(physicalId);
+                    float focal = firstFocal(phys);
+                    if (focal <= 0f) continue;
+                    float ratio = snapRatio(focal / mainFocal);
+                    boolean viaZoom = range != null
+                            && ratio >= range.getLower() - 0.05f
+                            && ratio <= range.getUpper() + 0.05f;
+                    addLensOption(new LensOption(ratio,
+                            viaZoom ? logicalId : physicalId, viaZoom));
+                }
+            }
+            // Standalone rear cameras not covered above (ultra-wide
+            // is often separate on Samsung): open directly.
+            for (String id : rearIds) {
+                if (covered.contains(id)) continue;
+                CameraCharacteristics chars =
+                        manager.getCameraCharacteristics(id);
+                float focal = firstFocal(chars);
+                if (focal <= 0f) continue;
+                float ratio = snapRatio(focal / mainFocal);
+                if (ratio < 0.35f || ratio > 12f) continue;
+                addLensOption(new LensOption(ratio, id, false));
+            }
+            if (lensOptions.isEmpty()) {
+                addLensOption(new LensOption(1f, mainRearId, false));
+            }
+            boolean hasMain = false;
+            for (LensOption option : lensOptions) {
+                if (Math.abs(option.ratio - 1f) < 0.06f) hasMain = true;
+            }
+            if (!hasMain) {
+                addLensOption(new LensOption(1f, mainRearId,
+                        logicalId != null));
+            }
+            lensOptions.sort((a, b) -> Float.compare(a.ratio, b.ratio));
+            // Single-lens fallback: honest digital zoom steps.
+            if (lensOptions.size() == 1) {
+                Float digital = mainChars.get(CameraCharacteristics
+                        .SCALER_AVAILABLE_MAX_DIGITAL_ZOOM);
+                float max = digital == null ? 1f
+                        : Math.min(8f, digital);
+                if (max >= 2f) {
+                    addLensOption(new LensOption(2f, mainRearId, false));
+                }
+                if (max >= 4f) {
+                    addLensOption(new LensOption(4f, mainRearId, false));
+                }
+                lensOptions.sort((a, b) -> Float.compare(a.ratio, b.ratio));
+            }
+        } catch (Exception ignored) {
+            // Lens discovery is best-effort; main camera still opens.
+            if (lensOptions.isEmpty() && mainRearId != null) {
+                lensOptions.add(new LensOption(1f, mainRearId, false));
+            }
+        }
+    }
+
+    private void addLensOption(LensOption option) {
+        for (LensOption existing : lensOptions) {
+            if (Math.abs(existing.ratio - option.ratio) < 0.12f) return;
+        }
+        lensOptions.add(option);
+    }
+
+    /** Snap a focal ratio to a stock-camera step (Rust core). */
+    static float snapRatio(float ratio) {
+        try {
+            return (float) Native.snapZoomRatio(ratio);
+        } catch (Throwable ignored) {
+            return ratio <= 0f ? 1f : Math.round(ratio * 10f) / 10f;
+        }
+    }
+
+    /** Lens option whose camera should be open at this zoom. */
+    private LensOption lensForZoom(float wanted) {
+        LensOption best = null;
+        for (LensOption option : lensOptions) {
+            if (option.ratio <= wanted + 0.06f) best = option;
+        }
+        return best != null ? best
+                : lensOptions.isEmpty() ? null : lensOptions.get(0);
+    }
+
     private void openCamera() {
         // Guard the async open: onResume, the surface listener and
         // the permission callback can all ask, and camera stays null
@@ -932,6 +1406,8 @@ public class CameraActivity extends Activity {
             boolean fallbackFront = false;
             hasFrontCamera = false;
             hasBackCamera = false;
+            List<String> rearIds = new ArrayList<>();
+            String frontId = null;
             for (String id : manager.getCameraIdList()) {
                 CameraCharacteristics chars = manager.getCameraCharacteristics(id);
                 Integer facing = chars.get(CameraCharacteristics.LENS_FACING);
@@ -941,24 +1417,37 @@ public class CameraActivity extends Activity {
                         && facing == CameraCharacteristics.LENS_FACING_BACK;
                 // External/auxiliary/depth cameras are neither:
                 // never present one as the back camera.
-                if (isFront) hasFrontCamera = true;
-                if (isBack) hasBackCamera = true;
-                if (fallback == null || (isBack && !fallbackFront
-                        && !frontFacing)) {
-                    if (fallback == null || isBack || isFront) {
-                        fallback = id;
-                        fallbackFront = isFront;
-                    }
+                if (isFront) {
+                    hasFrontCamera = true;
+                    if (frontId == null) frontId = id;
                 }
-                if (chosen == null && ((frontFacing && isFront)
-                        || (!frontFacing && isBack))) {
-                    chosen = id;
+                if (isBack) {
+                    hasBackCamera = true;
+                    rearIds.add(id);
                 }
+                if (fallback == null && (isBack || isFront)) {
+                    fallback = id;
+                    fallbackFront = isFront;
+                }
+            }
+            // Lens discovery (1.4.0): build 0.5x/1x/3x options from
+            // focal lengths. Prefer the logical multi-camera (HAL
+            // switches physical lenses via CONTROL_ZOOM_RATIO);
+            // standalone rear cameras the logical set does not
+            // cover (common for ultra-wide on Samsung) are opened
+            // directly. Generic — nothing model-specific.
+            discoverLenses(manager, rearIds);
+            if (frontFacing) {
+                chosen = frontId;
+                currentLensBase = 1f;
+            } else if (forcedCameraId != null
+                    && rearIds.contains(forcedCameraId)) {
+                chosen = forcedCameraId;
+            } else if (mainRearId != null) {
+                chosen = mainRearId;
             }
             if (chosen == null) {
                 chosen = fallback;
-                // Only one facing exists: report the camera we
-                // actually opened, not the one we asked for.
                 frontFacing = fallbackFront;
             }
             if (chosen == null) {
@@ -975,11 +1464,40 @@ public class CameraActivity extends Activity {
             sensorOrientation = orientation == null ? 90 : orientation;
             sensorArray = chars.get(
                     CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE);
+            // Zoom range: logical cameras report a zoom-ratio
+            // range (API 30+) that may start below 1 (ultra-wide);
+            // otherwise digital zoom from the open lens.
+            useZoomRatio = false;
+            zoomRatioMin = 1f;
+            zoomRatioMax = 1f;
+            if (android.os.Build.VERSION.SDK_INT >= 30) {
+                android.util.Range<Float> range = chars.get(
+                        CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE);
+                if (range != null && range.getUpper() > range.getLower()) {
+                    useZoomRatio = true;
+                    zoomRatioMin = range.getLower();
+                    zoomRatioMax = range.getUpper();
+                }
+            }
             Float digitalZoom = chars.get(
                     CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM);
-            maxZoom = digitalZoom == null ? 1f
-                    : Math.max(1f, Math.min(8f, digitalZoom));
-            zoom = Math.max(1f, Math.min(maxZoom, zoom));
+            float digitalMax = digitalZoom == null ? 1f
+                    : Math.max(1f, Math.min(10f, digitalZoom));
+            if (frontFacing) {
+                minZoom = 1f;
+                maxZoom = digitalMax;
+                currentLensBase = 1f;
+            } else {
+                minZoom = lensOptions.isEmpty() ? 1f
+                        : lensOptions.get(0).ratio;
+                float lensMax = lensOptions.isEmpty() ? 1f
+                        : lensOptions.get(lensOptions.size() - 1).ratio;
+                maxZoom = Math.max(lensMax,
+                        useZoomRatio ? zoomRatioMax
+                                : currentLensBase * digitalMax);
+                maxZoom = Math.min(maxZoom, 30f);
+            }
+            zoom = Math.max(minZoom, Math.min(maxZoom, zoom));
             StreamConfigurationMap map = chars.get(
                     CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
             if (map == null) {
@@ -989,13 +1507,15 @@ public class CameraActivity extends Activity {
             }
             captureSize = videoMode
                     ? chooseSize(map.getOutputSizes(MediaRecorder.class), 1920, 1080)
-                    : chooseSize(map.getOutputSizes(ImageFormat.JPEG), 4032, 3024);
+                    : chooseCaptureSize(map.getOutputSizes(ImageFormat.JPEG),
+                            sensorArray);
             previewSize = choosePreviewSize(
                     map.getOutputSizes(SurfaceTexture.class), captureSize);
+            layoutPreview();
             if (!videoMode) {
                 if (imageReader != null) imageReader.close();
                 imageReader = ImageReader.newInstance(captureSize.getWidth(),
-                        captureSize.getHeight(), ImageFormat.JPEG, 2);
+                        captureSize.getHeight(), ImageFormat.JPEG, 4);
                 imageReader.setOnImageAvailableListener(
                         reader -> savePhoto(reader), handler);
             }
@@ -1024,7 +1544,7 @@ public class CameraActivity extends Activity {
                     }
                     opening = false;
                     camera = null;
-                    fail("Camera disconnected.");
+                    failOrRetry("Camera disconnected.");
                 }
 
                 @Override
@@ -1036,7 +1556,7 @@ public class CameraActivity extends Activity {
                     }
                     opening = false;
                     camera = null;
-                    fail("Camera error " + error + ".");
+                    failOrRetry("Camera error " + error + ".");
                 }
             }, handler);
         } catch (Exception e) {
@@ -1061,7 +1581,6 @@ public class CameraActivity extends Activity {
     /** Torch/flip/zoom reflect what this camera can actually do. */
     private void updateControlAvailability() {
         if (torchButton != null) {
-            torchButton.setEnabled(hasFlash);
             torchButton.setAlpha(hasFlash ? 1f : 0.45f);
             torchButton.setContentDescription(!hasFlash ? "No torch"
                     : torchOn ? "Torch on" : "Torch off");
@@ -1072,25 +1591,17 @@ public class CameraActivity extends Activity {
         }
         if (flipButton != null) {
             boolean canFlip = hasFrontCamera && hasBackCamera;
-            flipButton.setEnabled(canFlip);
             flipButton.setAlpha(canFlip ? 1f : 0.45f);
             if (flipLabel != null) {
                 flipLabel.setText(canFlip ? "Flip camera" : "One camera");
             }
         }
         if (zoomBar != null) {
-            zoomBar.setEnabled(maxZoom > 1f);
-            zoomBar.setAlpha(maxZoom > 1f ? 1f : 0.45f);
-            if (maxZoom > 1f) {
-                zoomBar.setProgress(
-                        Math.round((zoom - 1f) / (maxZoom - 1f) * 100));
-            }
+            zoomBar.setEnabled(maxZoom > minZoom);
+            zoomBar.setAlpha(maxZoom > minZoom ? 1f : 0.45f);
         }
-        if (zoomLabel != null) {
-            zoomLabel.setText(maxZoom > 1f
-                    ? String.format(java.util.Locale.US, "Zoom %.1f×", zoom)
-                    : "Zoom n/a");
-        }
+        updateZoomUi();
+        rebuildLensPill();
         updateStatusText();
     }
 
@@ -1123,9 +1634,35 @@ public class CameraActivity extends Activity {
     }
 
     /**
-     * Preview size matching the capture aspect ratio (within the
-     * 1080p bound), so what is framed is what is captured instead
-     * of a 16:9 preview hiding the edges of a 4:3 photo.
+     * Capture size at the sensor's native aspect ratio (full
+     * field of view), largest up to ~12MP. Picking an arbitrary
+     * largest size can select a cropped sensor mode; matching
+     * the active-array aspect keeps the whole scene.
+     */
+    private static Size chooseCaptureSize(Size[] sizes, Rect sensorArray) {
+        if (sizes == null || sizes.length == 0) return new Size(1920, 1440);
+        double sensorAspect = sensorArray == null ? 4.0 / 3.0
+                : (double) sensorArray.width() / sensorArray.height();
+        Size best = null;
+        long bestArea = -1;
+        for (Size size : sizes) {
+            long area = (long) size.getWidth() * size.getHeight();
+            if (area > 12_500_000L) continue;
+            double aspect = (double) size.getWidth() / size.getHeight();
+            if (Math.abs(aspect - sensorAspect) > 0.02) continue;
+            if (area > bestArea) {
+                bestArea = area;
+                best = size;
+            }
+        }
+        return best != null ? best : chooseSize(sizes, 4032, 3024);
+    }
+
+    /**
+     * Preview size matching the capture aspect ratio, so what is
+     * framed is what is captured. Bound is by area/long side so
+     * 4:3 previews (1920x1440) are not excluded by a 1080p
+     * short-side cap.
      */
     private static Size choosePreviewSize(Size[] sizes, Size capture) {
         if (sizes == null || sizes.length == 0) return new Size(1280, 720);
@@ -1134,7 +1671,8 @@ public class CameraActivity extends Activity {
         long bestArea = -1;
         for (Size size : sizes) {
             if (Math.max(size.getWidth(), size.getHeight()) > 1920
-                    || Math.min(size.getWidth(), size.getHeight()) > 1080) {
+                    || (long) size.getWidth() * size.getHeight()
+                            > 1920L * 1440L) {
                 continue;
             }
             double aspect = (double) size.getWidth() / size.getHeight();
@@ -1190,7 +1728,7 @@ public class CameraActivity extends Activity {
                         @Override
                         public void onConfigureFailed(CameraCaptureSession failed) {
                             if (gen == generation) {
-                                fail("Camera preview could not start.");
+                                failOrRetry("Camera preview could not start.");
                             }
                         }
                     }, handler);
@@ -1223,16 +1761,27 @@ public class CameraActivity extends Activity {
                     ? CaptureRequest.FLASH_MODE_TORCH
                     : CaptureRequest.FLASH_MODE_OFF);
         }
-        Rect crop = cropRegion();
-        if (crop != null) {
-            builder.set(CaptureRequest.SCALER_CROP_REGION, crop);
+        if (useZoomRatio && android.os.Build.VERSION.SDK_INT >= 30) {
+            // Logical multi-camera: HAL switches physical lenses
+            // (ultra-wide/main/tele) as the ratio crosses them.
+            builder.set(CaptureRequest.CONTROL_ZOOM_RATIO,
+                    Math.max(zoomRatioMin, Math.min(zoomRatioMax, zoom)));
+        } else {
+            Rect crop = cropRegion();
+            if (crop != null) {
+                builder.set(CaptureRequest.SCALER_CROP_REGION, crop);
+            }
         }
     }
 
     private Rect cropRegion() {
-        if (sensorArray == null || zoom <= 1.01f) return null;
-        int width = (int) (sensorArray.width() / zoom);
-        int height = (int) (sensorArray.height() / zoom);
+        // Digital crop relative to the physically open lens: at
+        // its native ratio (0.5x ultra-wide, 3x tele) there is no
+        // crop at all — full field of view of that lens.
+        float factor = currentLensBase > 0f ? zoom / currentLensBase : zoom;
+        if (sensorArray == null || factor <= 1.01f) return null;
+        int width = (int) (sensorArray.width() / factor);
+        int height = (int) (sensorArray.height() / factor);
         int left = sensorArray.left + (sensorArray.width() - width) / 2;
         int top = sensorArray.top + (sensorArray.height() - height) / 2;
         return new Rect(left, top, left + width, top + height);
@@ -1246,7 +1795,7 @@ public class CameraActivity extends Activity {
             session.setRepeatingRequest(
                     previewBuilder(previewSurface).build(), null, handler);
             runOnUiThread(() -> {
-                shutterButton.setEnabled(true);
+                retryAttempts = 0;
                 shutterButton.setAlpha(1f);
                 updateStatusText();
             });
@@ -1312,7 +1861,6 @@ public class CameraActivity extends Activity {
         } catch (Exception ignored) {
         }
         if (shutterButton != null && !recording) {
-            shutterButton.setEnabled(false);
             shutterButton.setAlpha(0.45f);
         }
     }
@@ -1357,8 +1905,11 @@ public class CameraActivity extends Activity {
             torchButton.setContentDescription("Torch off");
         }
         zoom = 1f;
-        zoomBar.setProgress(0);
-        if (zoomLabel != null) zoomLabel.setText("Zoom 1.0×");
+        minZoom = 1f;
+        forcedCameraId = null;
+        currentLensBase = 1f;
+        updateZoomUi();
+        rebuildLensPill();
         updateIntentExtras();
         closeCamera();
         statusView.setText(frontFacing
@@ -1367,17 +1918,50 @@ public class CameraActivity extends Activity {
     }
 
     private void setZoom(float wanted) {
-        float clamped = Math.max(1f, Math.min(maxZoom, wanted));
-        if (Math.abs(clamped - zoom) < 0.01f) return;
-        zoom = clamped;
-        if (maxZoom > 1f) {
-            zoomBar.setProgress(Math.round((zoom - 1f) / (maxZoom - 1f) * 100));
+        float clamped = Math.max(minZoom, Math.min(maxZoom, wanted));
+        if (Math.abs(clamped - zoom) < 0.01f && camera != null) {
+            styleLensSegments();
+            return;
         }
-        if (zoomLabel != null) {
-            zoomLabel.setText(String.format(java.util.Locale.US,
-                    "Zoom %.1f×", zoom));
+        zoom = clamped;
+        updateZoomUi();
+        styleLensSegments();
+        if (frontFacing || recording) {
+            refreshPreview();
+            return;
+        }
+        // Crossing to a lens that needs a different camera id
+        // (standalone ultra-wide/tele) reopens that camera;
+        // logical-camera lenses switch via zoom ratio in place.
+        LensOption target = lensForZoom(zoom);
+        if (target != null && cameraId != null
+                && !target.openId.equals(cameraId) && !capturing) {
+            forcedCameraId = target.openId;
+            currentLensBase = target.viaZoomRatio ? 1f : target.ratio;
+            closeCamera();
+            statusView.setText("Switching lens "
+                    + formatZoom(target.ratio) + "…");
+            openCamera();
+            return;
+        }
+        if (target != null) {
+            currentLensBase = target.viaZoomRatio ? 1f : target.ratio;
         }
         refreshPreview();
+    }
+
+    private void updateZoomUi() {
+        if (zoomBar != null && maxZoom > minZoom) {
+            // Log scale: equal travel per doubling, like stock.
+            double fraction = Math.log(zoom / minZoom)
+                    / Math.log(maxZoom / minZoom);
+            zoomBar.setProgress((int) Math.round(
+                    Math.max(0, Math.min(1, fraction)) * 100));
+        }
+        if (zoomLabel != null) {
+            zoomLabel.setText(maxZoom > minZoom
+                    ? "Zoom " + formatZoom(zoom) : "Zoom n/a");
+        }
     }
 
     private void tapToFocus(float x, float y, int viewWidth, int viewHeight) {
@@ -1392,11 +1976,15 @@ public class CameraActivity extends Activity {
             // metering regions are forgiving.
             float fractionX = Math.max(0f, Math.min(1f, x / viewWidth));
             float fractionY = Math.max(0f, Math.min(1f, y / viewHeight));
-            int centreX = sensorArray.left
-                    + (int) (fractionY * sensorArray.width());
-            int centreY = sensorArray.top
+            // Map through the current crop/zoom region so taps
+            // focus where the user actually tapped at any lens.
+            Rect visible = cropRegion();
+            if (visible == null) visible = sensorArray;
+            int centreX = visible.left
+                    + (int) (fractionY * visible.width());
+            int centreY = visible.top
                     + (int) ((frontFacing ? fractionX : 1f - fractionX)
-                            * sensorArray.height());
+                            * visible.height());
             int half = Math.max(40, sensorArray.width() / 20);
             Rect region = new Rect(
                     Math.max(sensorArray.left, centreX - half),
@@ -1448,7 +2036,7 @@ public class CameraActivity extends Activity {
         capturing = true;
         capturingGeneration = generation;
         capturingFileName = fileName;
-        shutterButton.setEnabled(false);
+        captureTakenAt = System.currentTimeMillis() / 1000;
         shutterButton.setAlpha(0.45f);
         setModeSwitchEnabled(false);
         statusView.setText("Capturing…");
@@ -1459,7 +2047,8 @@ public class CameraActivity extends Activity {
             builder.addTarget(imageReader.getSurface());
             applyCommonSettings(builder);
             builder.set(CaptureRequest.JPEG_ORIENTATION, jpegOrientation());
-            session.stopRepeating();
+            // No stopRepeating: preview keeps running so the next
+            // shot can be framed immediately (stay-in-camera).
             session.capture(builder.build(),
                     new CameraCaptureSession.CaptureCallback() {
                         @Override
@@ -1489,8 +2078,8 @@ public class CameraActivity extends Activity {
         capturing = false;
         capturingGeneration = -1; // a late image is discarded
         if (finished) return;
-        shutterButton.setEnabled(camera != null && session != null);
-        shutterButton.setAlpha(shutterButton.isEnabled() ? 1f : 0.45f);
+        shutterButton.setAlpha(
+                camera != null && session != null ? 1f : 0.45f);
         setModeSwitchEnabled(true);
         Toast.makeText(this, message, Toast.LENGTH_LONG).show();
         updateStatusText();
@@ -1519,7 +2108,7 @@ public class CameraActivity extends Activity {
         if (capturingGeneration != generation || capturingFileName == null
                 || !capturingFileName.equals(fileName)) {
             try {
-                image = reader.acquireLatestImage();
+                image = reader.acquireNextImage();
             } catch (Exception ignored) {
             } finally {
                 if (image != null) image.close();
@@ -1528,7 +2117,7 @@ public class CameraActivity extends Activity {
         }
         File out = outputFile();
         try {
-            image = reader.acquireLatestImage();
+            image = reader.acquireNextImage();
             if (image == null || image.getPlanes().length == 0) {
                 throw new IllegalStateException("no image");
             }
@@ -1542,7 +2131,17 @@ public class CameraActivity extends Activity {
             if (out.length() == 0) throw new IllegalStateException("empty file");
             mainHandler.removeCallbacks(captureWatchdog);
             capturing = false;
-            runOnUiThread(this::succeed);
+            String savedName = capturingFileName;
+            long takenAt = captureTakenAt;
+            runOnUiThread(() -> {
+                if (!allowModeSwitch) {
+                    // Document capture returns for the document screen.
+                    sessionCount++;
+                    succeed();
+                } else {
+                    onCaptureSaved(savedName, false, takenAt);
+                }
+            });
         } catch (Exception e) {
             // Storage failure etc.: remove any partial file and let
             // the user retry from the same framing.
@@ -1565,6 +2164,7 @@ public class CameraActivity extends Activity {
             return;
         }
         final int gen = generation;
+        captureTakenAt = System.currentTimeMillis() / 1000;
         try {
             recorder = new MediaRecorder();
             boolean withAudio = audioGranted();
@@ -1656,23 +2256,33 @@ public class CameraActivity extends Activity {
     }
 
     /**
-     * Stop and hand the file to MainActivity's pipeline. A
-     * too-short/corrupt recording (stop() throws, no moov, zero
-     * duration) is deleted: from the shutter the user stays in the
-     * camera to retry; from Back they leave as a plain cancel.
+     * Stop recording. Valid video is finalised in the background
+     * and the camera stays open (1.4.0), unless exitAfterSave
+     * (Back/close) asks to leave once saved. Too-short/corrupt
+     * recordings are deleted and the user stays to retry.
      */
-    private void stopRecordingAndFinish(boolean exitIfInvalid) {
+    private void stopRecordingAndFinish(boolean exitAfterSave) {
         if (!recording) return;
         mainHandler.removeCallbacks(recordingTick);
         stopRecorderQuietly();
         File out = outputFile();
+        String savedName = fileName;
+        long takenAt = captureTakenAt;
         if (out.exists() && out.length() > 0
                 && PhotoFiles.videoDurationMs(out) > 0) {
-            succeed();
+            onCaptureSaved(savedName, true, takenAt);
+            if (exitAfterSave) {
+                cancelFinish();
+            } else {
+                // Recorder session is spent; reopen for preview,
+                // preserving lens/zoom/mode.
+                closeCamera();
+                openCamera();
+            }
             return;
         }
         out.delete();
-        if (exitIfInvalid) {
+        if (exitAfterSave) {
             cancelFinish();
             return;
         }
@@ -1682,9 +2292,168 @@ public class CameraActivity extends Activity {
         setModeSwitchEnabled(true);
         updateModeUi();
         updateControlAvailability();
-        // The recorder session is spent; reopen for a live preview.
         closeCamera();
         openCamera();
+    }
+
+    /**
+     * A capture file is safely on disk: stay in the camera, mint
+     * the next pending name, update thumbnail/badge/note chip,
+     * and finalise (stamp/GPS/hash/upload) in the background.
+     * The unfinalised file is recorded in a persistent queue so
+     * process death before finalisation recovers it next launch
+     * instead of orphaning it.
+     */
+    private void onCaptureSaved(String savedName, boolean isVideo) {
+        onCaptureSaved(savedName, isVideo,
+                System.currentTimeMillis() / 1000);
+    }
+
+    private void onCaptureSaved(String savedName, boolean isVideo,
+                                long takenAt) {
+        sessionCount++;
+        lastCaptureName = savedName;
+        lastCaptureVideo = isVideo;
+        Location loc = locationSnapshot();
+        queueForFinalise(savedName, isVideo, takenAt, loc);
+        // Mint the next pending file so the next shutter press
+        // never overwrites this capture.
+        fileName = uniqueCaptureName(isVideo ? "VID_" : "IMG_",
+                isVideo ? ".mp4" : ".jpg");
+        getSharedPreferences("pending_capture", MODE_PRIVATE).edit()
+                .putString("project_id", projectId)
+                .putString("file_name", fileName)
+                .putBoolean("is_video", isVideo)
+                .putBoolean("is_document", false)
+                .putLong("taken_at", System.currentTimeMillis() / 1000)
+                .putLong("started_at", System.currentTimeMillis())
+                .commit();
+        updateIntentExtras();
+        updateGalleryThumb(savedName, isVideo);
+        if (noteChip != null) noteChip.setVisibility(View.VISIBLE);
+        setModeSwitchEnabled(true);
+        updateModeUi();
+        statusView.setText("Saved ✓ · ready for the next shot");
+        // Resume the repeating preview stopped for still capture.
+        if (!isVideo) refreshPreview();
+        if (shutterButton != null && camera != null && session != null) {
+            shutterButton.setAlpha(1f);
+        }
+        finaliseAsync(savedName, isVideo, takenAt, loc);
+    }
+
+    private void queueForFinalise(String name, boolean isVideo,
+                                  long takenAt, Location loc) {
+        try {
+            org.json.JSONArray queue = new org.json.JSONArray(
+                    getSharedPreferences("camera_queue", MODE_PRIVATE)
+                            .getString("queue", "[]"));
+            JSONObject entry = new JSONObject();
+            entry.put("project_id", projectId);
+            entry.put("file_name", name);
+            entry.put("is_video", isVideo);
+            entry.put("taken_at", takenAt);
+            if (loc != null) {
+                entry.put("latitude", loc.getLatitude());
+                entry.put("longitude", loc.getLongitude());
+                if (loc.hasAccuracy()) {
+                    entry.put("accuracy", (double) loc.getAccuracy());
+                }
+            }
+            queue.put(entry);
+            getSharedPreferences("camera_queue", MODE_PRIVATE).edit()
+                    .putString("queue", queue.toString()).commit();
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void dequeueFinalised(String name) {
+        try {
+            org.json.JSONArray queue = new org.json.JSONArray(
+                    getSharedPreferences("camera_queue", MODE_PRIVATE)
+                            .getString("queue", "[]"));
+            org.json.JSONArray kept = new org.json.JSONArray();
+            for (int i = 0; i < queue.length(); i++) {
+                JSONObject entry = queue.optJSONObject(i);
+                if (entry != null && !name.equals(
+                        entry.optString("file_name"))) {
+                    kept.put(entry);
+                }
+            }
+            getSharedPreferences("camera_queue", MODE_PRIVATE).edit()
+                    .putString("queue", kept.toString()).commit();
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void finaliseAsync(String name, boolean isVideo,
+                               long takenAt, Location loc) {
+        Context appContext = getApplicationContext();
+        FINALISE_POOL.execute(() -> {
+            String[] noteTags = sessionNotes.get(name);
+            CaptureFinaliser.Result result = CaptureFinaliser.finalise(
+                    appContext, projectId, name,
+                    noteTags == null ? "" : noteTags[0],
+                    noteTags == null ? "" : noteTags[1],
+                    takenAt, loc, isVideo);
+            if (result.ok) {
+                dequeueFinalised(name);
+                // Note added while finalising: apply it now.
+                String[] late = sessionNotes.get(name);
+                if (late != null && noteTags == null) {
+                    CaptureFinaliser.updateNoteTags(appContext,
+                            projectId, name, late[0], late[1]);
+                }
+            }
+            runOnUiThread(() -> {
+                if (!finished && !result.ok) {
+                    Toast.makeText(this, result.message,
+                            Toast.LENGTH_LONG).show();
+                }
+            });
+        });
+    }
+
+    /**
+     * Optional note/tags for the last capture, in a dialog over
+     * the camera — never a forced prompt that kicks the user out
+     * of the camera page (the 1.3.0 behaviour John rejected).
+     */
+    private void promptSessionNote() {
+        if (lastCaptureName == null) return;
+        String target = lastCaptureName;
+        LinearLayout form = new LinearLayout(this);
+        form.setOrientation(LinearLayout.VERTICAL);
+        form.setPadding(Ui.dp(this, 8), Ui.dp(this, 8),
+                Ui.dp(this, 8), Ui.dp(this, 8));
+        android.widget.EditText note =
+                new android.widget.EditText(this);
+        note.setHint("Note (e.g. Before: old boiler still in)");
+        android.widget.EditText tags =
+                new android.widget.EditText(this);
+        tags.setHint("Tags, comma separated (e.g. before, boiler)");
+        form.addView(note);
+        form.addView(tags);
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("Note for last capture")
+                .setView(form)
+                .setPositiveButton("Save note", (d, w) -> {
+                    String noteText = note.getText().toString().trim();
+                    String tagsText = tags.getText().toString();
+                    sessionNotes.put(target,
+                            new String[]{noteText, tagsText});
+                    Context appContext = getApplicationContext();
+                    FINALISE_POOL.execute(() ->
+                            CaptureFinaliser.updateNoteTags(appContext,
+                                    projectId, target, noteText, tagsText));
+                    if (noteChip != null) {
+                        noteChip.setVisibility(View.GONE);
+                    }
+                    Toast.makeText(this, "Note saved.",
+                            Toast.LENGTH_SHORT).show();
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
     }
 
     /** Returns true if the recorder stopped cleanly. */
@@ -1723,6 +2492,29 @@ public class CameraActivity extends Activity {
         finish();
     }
 
+    /**
+     * Transient camera failure: retry in place twice before
+     * giving up to the system-camera fallback. A HAL hiccup must
+     * not eject the user from the camera page.
+     */
+    private void failOrRetry(String message) {
+        if (finished) return;
+        if (retryAttempts < 2 && resumed
+                && checkSelfPermission(Manifest.permission.CAMERA)
+                        == PackageManager.PERMISSION_GRANTED) {
+            retryAttempts++;
+            runOnUiThread(() -> {
+                statusView.setText(message + " Retrying…");
+                closeCamera();
+                mainHandler.postDelayed(() -> {
+                    if (resumed && !finished) openCamera();
+                }, 600);
+            });
+            return;
+        }
+        fail(message);
+    }
+
     /** Finish with an error flag so MainActivity uses the system camera. */
     private void fail(String message) {
         if (finished) return;
@@ -1739,22 +2531,57 @@ public class CameraActivity extends Activity {
         });
     }
 
-    // ---------- preview transform (portrait activity) ----------
+    // ---------- preview layout (full FOV, letterboxed) ----------
+
+    /**
+     * Size the preview (and grid) to the capture aspect ratio,
+     * fitted inside the screen and centred — never fill-cropped.
+     * 1.3.0 used ScaleToFit.FILL + a max() post-scale, which
+     * zoomed the 4:3 preview to fill a tall phone screen and cut
+     * the field of view versus the stock camera. Letterbox bars
+     * top/bottom are the honest full-FOV view; controls overlay
+     * the bottom bar.
+     */
+    private void layoutPreview() {
+        if (rootFrame == null || previewView == null) return;
+        int frameW = rootFrame.getWidth();
+        int frameH = rootFrame.getHeight();
+        if (frameW <= 0 || frameH <= 0) return;
+        // Displayed preview aspect: buffer is landscape, activity
+        // is portrait, so width/height swap.
+        double aspect = (double) previewSize.getHeight()
+                / previewSize.getWidth();
+        int topInset = topBarView != null && topBarView.getHeight() > 0
+                ? topBarView.getHeight() : Ui.dp(this, 72);
+        int bottomInset = controlsView != null
+                && controlsView.getHeight() > 0
+                ? controlsView.getHeight() : Ui.dp(this, 270);
+        int availH = Math.max(Ui.dp(this, 200),
+                frameH - topInset - bottomInset);
+        int width = frameW;
+        int height = (int) Math.round(width / aspect);
+        if (height > availH) {
+            height = availH;
+            width = (int) Math.round(height * aspect);
+        }
+        int topMargin = topInset + Math.max(0, (availH - height) / 2);
+        for (View view : new View[]{previewView, gridView}) {
+            if (view == null) continue;
+            FrameLayout.LayoutParams lp =
+                    (FrameLayout.LayoutParams) view.getLayoutParams();
+            if (lp.width != width || lp.height != height
+                    || lp.topMargin != topMargin) {
+                lp.width = width;
+                lp.height = height;
+                lp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
+                lp.topMargin = topMargin;
+                view.setLayoutParams(lp);
+            }
+        }
+        previewView.setTransform(new Matrix());
+    }
 
     private void configureTransform(int viewWidth, int viewHeight) {
-        if (previewView == null || viewWidth == 0 || viewHeight == 0) return;
-        Matrix matrix = new Matrix();
-        RectF viewRect = new RectF(0, 0, viewWidth, viewHeight);
-        // Preview buffer is landscape; in portrait the displayed
-        // buffer dimensions swap.
-        RectF bufferRect = new RectF(0, 0,
-                previewSize.getHeight(), previewSize.getWidth());
-        bufferRect.offset(viewRect.centerX() - bufferRect.centerX(),
-                viewRect.centerY() - bufferRect.centerY());
-        matrix.setRectToRect(viewRect, bufferRect, Matrix.ScaleToFit.FILL);
-        float scale = Math.max((float) viewHeight / previewSize.getHeight(),
-                (float) viewWidth / previewSize.getWidth());
-        matrix.postScale(scale, scale, viewRect.centerX(), viewRect.centerY());
-        previewView.setTransform(matrix);
+        layoutPreview();
     }
 }

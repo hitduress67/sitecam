@@ -10,6 +10,9 @@ public final class Native {
 
     public static native String version();
 
+    /** Snap a lens focal ratio to a stock-camera step (0.5/1/3). */
+    public static native double snapZoomRatio(double ratio);
+
     /** Stamp line for a capture: UTC date/time + coordinates (or "no GPS"). */
     public static native String stamp(long takenAtSeconds, double lat, double lon, boolean hasGps);
 
