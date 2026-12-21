@@ -36,6 +36,32 @@ import java.util.UUID;
 public class InvoicesActivity extends Activity {
     public static final String EXTRA_PROJECT_ID = "project_id";
 
+    /** Stored status values (core-validated) and the plain
+     *  English shown for them. Order is load-bearing: drafts
+     *  persist the selected index. */
+    private static final String[] STATUS_VALUES =
+            {"draft", "sent", "paid", "accepted"};
+    private static final String[] STATUS_LABELS = {
+            "Draft — not sent yet",
+            "Sent — waiting for payment / acceptance",
+            "Paid",
+            "Accepted (estimate agreed)"};
+
+    /** Plain-English status for list rows. */
+    private static String statusLabel(String status, String kind) {
+        String value = status == null ? ""
+                : status.trim().toLowerCase(java.util.Locale.US);
+        boolean estimate = "estimate".equals(kind);
+        switch (value) {
+            case "sent":
+                return estimate ? "Sent — awaiting acceptance"
+                        : "Sent — awaiting payment";
+            case "paid": return "Paid";
+            case "accepted": return "Accepted";
+            default: return "Draft — not sent yet";
+        }
+    }
+
     private LinearLayout root;
     private String projectId;
     private String openInvoiceId;   // null = list; "" = new unsaved
@@ -199,10 +225,9 @@ public class InvoicesActivity extends Activity {
             invoice.put("client", draft.optString("client"));
             invoice.put("issue_date", draft.optString("issue_date"));
             invoice.put("due_date", draft.optString("due_date"));
-            String[] statuses = {"draft", "sent", "paid", "accepted"};
             int statusIndex = draft.optInt("status_index");
-            invoice.put("status", statuses[
-                    Math.max(0, Math.min(statuses.length - 1,
+            invoice.put("status", STATUS_VALUES[
+                    Math.max(0, Math.min(STATUS_VALUES.length - 1,
                             statusIndex))]);
             invoice.put("currency", draft.optString("currency", "£"));
             invoice.put("items", new JSONArray());
@@ -334,6 +359,17 @@ public class InvoicesActivity extends Activity {
                             + "tax/VAT and discounts for you.",
                     CrewStore.canWrite(this) ? "+ New invoice" : null,
                     v -> newDocument("invoice")));
+            if (CrewStore.canWrite(this)) {
+                root.addView(Ui.button(this, "+ New estimate",
+                        v -> newDocument("estimate")));
+                root.addView(Ui.text(this,
+                        "Tip: inside a new document, \u201cUse a "
+                                + "starting template\u201d fills in "
+                                + "common line items (labour + "
+                                + "materials, call-out, day rate…) "
+                                + "so you only type the amounts.",
+                        13, Ui.MUTED));
+            }
         } else {
             for (int i = invoices.length() - 1; i >= 0; i--) {
                 JSONObject invoice = invoices.optJSONObject(i);
@@ -344,7 +380,11 @@ public class InvoicesActivity extends Activity {
                         ("estimate".equals(invoice.optString("kind"))
                                 ? "Estimate " : "Invoice ")
                                 + invoice.optString("number") + " · "
-                                + invoice.optString("status", "draft") + "\n"
+                                + statusLabel(
+                                        invoice.optString("status",
+                                                "draft"),
+                                        invoice.optString("kind"))
+                                + "\n"
                                 + Native.formatMoney(
                                         totals(invoice).optLong("total_minor"),
                                         currency)
@@ -375,11 +415,38 @@ public class InvoicesActivity extends Activity {
         }
         JSONObject project = loadProject();
         if (project == null) return;
-        JSONArray invoices = project.optJSONArray("invoices");
-        // Next number from the highest existing suffix, so deleting
-        // a document does not make the next one reuse its number.
+        try {
+            JSONObject invoice = new JSONObject();
+            invoice.put("id", "");
+            invoice.put("kind", kind);
+            invoice.put("number", nextNumber(project, kind));
+            invoice.put("client", project.optString("client"));
+            invoice.put("issue_date", LocalDate.now().toString());
+            invoice.put("due_date", LocalDate.now().plusDays(14).toString());
+            invoice.put("status", "draft");
+            invoice.put("currency", "£");
+            invoice.put("items", new JSONArray());
+            invoice.put("tax_rate_bps", 2000);
+            invoice.put("discount_minor", 0);
+            invoice.put("bank_details", "");
+            invoice.put("notes", "");
+            invoice.put("signoff_id", "");
+            invoice.put("created_at", System.currentTimeMillis() / 1000);
+            openInvoiceId = "";
+            buildEditor(invoice);
+        } catch (Exception e) {
+            toast("Could not start document.");
+        }
+    }
+
+    /** Next document number for a kind: highest existing
+     *  suffix + 1, so deleting a document does not make the
+     *  next one reuse its number. */
+    private String nextNumber(JSONObject project, String kind) {
         String prefix = "estimate".equals(kind) ? "EST-" : "INV-";
         int count = 0;
+        JSONArray invoices = project == null
+                ? null : project.optJSONArray("invoices");
         if (invoices != null) {
             for (int i = 0; i < invoices.length(); i++) {
                 JSONObject inv = invoices.optJSONObject(i);
@@ -402,29 +469,197 @@ public class InvoicesActivity extends Activity {
                 }
             }
         }
-        try {
-            JSONObject invoice = new JSONObject();
-            invoice.put("id", "");
-            invoice.put("kind", kind);
-            invoice.put("number", ("estimate".equals(kind) ? "EST-" : "INV-")
-                    + String.format(java.util.Locale.ROOT, "%03d", count + 1));
-            invoice.put("client", project.optString("client"));
-            invoice.put("issue_date", LocalDate.now().toString());
-            invoice.put("due_date", LocalDate.now().plusDays(14).toString());
-            invoice.put("status", "draft");
-            invoice.put("currency", "£");
-            invoice.put("items", new JSONArray());
-            invoice.put("tax_rate_bps", 2000);
-            invoice.put("discount_minor", 0);
-            invoice.put("bank_details", "");
-            invoice.put("notes", "");
-            invoice.put("signoff_id", "");
-            invoice.put("created_at", System.currentTimeMillis() / 1000);
-            openInvoiceId = "";
-            buildEditor(invoice);
-        } catch (Exception e) {
-            toast("Could not start document.");
+        return prefix + String.format(java.util.Locale.ROOT,
+                "%03d", count + 1);
+    }
+
+    /**
+     * Copy the open (saved) document as a new draft: new id and
+     * number, today's dates, sign-off and author cleared, the
+     * original untouched. With targetKind "invoice" on an
+     * estimate this is the estimate-to-invoice conversion.
+     * Unsaved edits are saved first so the copy includes them.
+     */
+    private void duplicateDocument(String targetKind) {
+        if (!CrewStore.canWrite(this)) {
+            toast("Client viewer is read-only.");
+            return;
         }
+        if (openInvoiceId == null || openInvoiceId.isEmpty()) {
+            toast("Save this document first, then duplicate it.");
+            return;
+        }
+        if (!saveEditor(false)) return;
+        String sourceId = openInvoiceId;
+        JSONObject project = loadProject();
+        JSONObject source = findInvoice(project, sourceId);
+        if (project == null || source == null) {
+            toast("Document not found.");
+            return;
+        }
+        try {
+            JSONObject copy = new JSONObject(source.toString());
+            copy.put("id", UUID.randomUUID().toString());
+            copy.put("kind", targetKind);
+            copy.put("number", nextNumber(project, targetKind));
+            copy.put("status", "draft");
+            copy.put("issue_date", LocalDate.now().toString());
+            copy.put("due_date",
+                    LocalDate.now().plusDays(14).toString());
+            copy.put("signoff_id", "");
+            copy.remove("author_id");
+            copy.remove("author_name");
+            copy.put("created_at",
+                    System.currentTimeMillis() / 1000);
+            CrewStore.stampAuthor(this, copy);
+            JSONArray invoices = project.optJSONArray("invoices");
+            if (invoices == null) {
+                invoices = new JSONArray();
+                project.put("invoices", invoices);
+            }
+            invoices.put(copy);
+            boolean converted = !targetKind.equals(
+                    source.optString("kind"));
+            ActivityLog.append(this, project, "invoice",
+                    (converted
+                            ? "Created invoice "
+                                    + copy.optString("number")
+                                    + " from estimate "
+                                    + source.optString("number")
+                            : "Duplicated " + targetKind + " "
+                                    + source.optString("number")
+                                    + " as "
+                                    + copy.optString("number")),
+                    "");
+            ProjectStore.save(this, project);
+            clearDraft();
+            toast((converted ? "Invoice " : "Copy ")
+                    + copy.optString("number")
+                    + " created as a draft — the original is "
+                    + "unchanged. Check the amounts, then send it.");
+            showEditor(copy.optString("id"));
+        } catch (Exception e) {
+            toast("Could not copy document: " + e.getMessage());
+        }
+    }
+
+    // ---------- starting templates (line-item presets) ----------
+
+    /** {name, description, notes, lines as "desc\tqty"} — unit
+     *  prices are deliberately left blank: amounts are the one
+     *  thing a template must never guess. */
+    private static final String[][] DOCUMENT_PRESETS = {
+            {"Labour + materials",
+             "The usual job: your time, then parts/materials.",
+             "Payment due within 14 days of the issue date. "
+                     + "Thank you for your business.",
+             "Labour	1", "Materials / parts	1"},
+            {"Call-out / fixed price",
+             "Attendance and diagnosis, then the agreed repair.",
+             "Payment due on completion unless agreed "
+                     + "otherwise in writing.",
+             "Call-out & diagnosis	1",
+             "Repair (fixed price as agreed)	1"},
+            {"Day rate",
+             "Whole days on site plus anything supplied.",
+             "Payment due within 14 days of the issue date.",
+             "Labour — day rate	1", "Materials / parts	1"},
+            {"Deposit + balance",
+             "Part payment up front, the rest on completion. "
+                     + "Suits larger estimates.",
+             "Deposit due on acceptance to book the work in; "
+                     + "balance due on completion.",
+             "Deposit (due on acceptance)	1",
+             "Balance (due on completion)	1"},
+            {"Supply only",
+             "Goods supplied, no labour — delivery optional.",
+             "Payment due within 14 days of the issue date.",
+             "Goods supplied	1", "Delivery	1"},
+    };
+
+    private void documentPresetDialog() {
+        if (!CrewStore.canWrite(this)) {
+            toast("Client viewer is read-only.");
+            return;
+        }
+        String[] labels = new String[DOCUMENT_PRESETS.length];
+        for (int i = 0; i < DOCUMENT_PRESETS.length; i++) {
+            labels[i] = DOCUMENT_PRESETS[i][0] + "\n"
+                    + DOCUMENT_PRESETS[i][1];
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("Use a starting template")
+                .setMessage("Fills in common line items and "
+                        + "payment wording. Amounts stay blank "
+                        + "for you to type — a template never "
+                        + "guesses your prices.")
+                .setItems(labels, (d, which) ->
+                        applyDocumentPreset(which))
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private boolean hasTypedLines() {
+        for (EditText[] fields : lineFields) {
+            for (EditText field : fields) {
+                if (!field.getText().toString().trim().isEmpty()) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private void applyDocumentPreset(int presetIndex) {
+        if (!hasTypedLines()) {
+            fillPresetLines(presetIndex, true);
+            return;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle(DOCUMENT_PRESETS[presetIndex][0])
+                .setMessage("You already have line items typed. "
+                        + "Add the template lines underneath "
+                        + "them, or replace them?")
+                .setPositiveButton("Add lines",
+                        (d, w) -> fillPresetLines(presetIndex,
+                                false))
+                .setNeutralButton("Replace lines",
+                        (d, w) -> fillPresetLines(presetIndex,
+                                true))
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void fillPresetLines(int presetIndex, boolean replace) {
+        String[] preset = DOCUMENT_PRESETS[presetIndex];
+        int lineCount = preset.length - 3;
+        if (!replace
+                && lineFields.size() + lineCount > 500) {
+            toast("500 line items is the limit for one document.");
+            return;
+        }
+        if (replace) {
+            linesBox.removeAllViews();
+            lineFields.clear();
+        }
+        for (int i = 3; i < preset.length; i++) {
+            String[] parts = preset[i].split("\t", -1);
+            addLineRow(parts[0],
+                    parts.length > 1 ? parts[1] : "1", "");
+        }
+        // Payment wording: append once, never duplicate it on a
+        // second application, never overwrite the user's notes.
+        String presetNotes = preset[2];
+        String currentNotes = notesField.getText().toString();
+        if (!currentNotes.contains(presetNotes)) {
+            notesField.setText(currentNotes.trim().isEmpty()
+                    ? presetNotes
+                    : currentNotes.trim() + "\n\n" + presetNotes);
+        }
+        editorDirty = true;
+        refreshTotals();
+        toast(preset[0] + " template added — type the amounts "
+                + "and check the quantities.");
     }
 
     // ---------- editor ----------
@@ -461,14 +696,19 @@ public class InvoicesActivity extends Activity {
                 invoice.optString("client"));
         issueField = Ui.field(this, root, "Issue date (YYYY-MM-DD)",
                 invoice.optString("issue_date"));
-        dueField = Ui.field(this, root, "Due date (YYYY-MM-DD, optional)",
+        dueField = Ui.field(this, root,
+                "estimate".equals(editorKind)
+                        ? "Valid until (YYYY-MM-DD, optional)"
+                        : "Payment due date (YYYY-MM-DD, optional)",
                 invoice.optString("due_date"));
-        String[] statuses = {"draft", "sent", "paid", "accepted"};
         int statusIndex = 0;
-        for (int i = 0; i < statuses.length; i++) {
-            if (statuses[i].equals(invoice.optString("status"))) statusIndex = i;
+        for (int i = 0; i < STATUS_VALUES.length; i++) {
+            if (STATUS_VALUES[i].equals(
+                    invoice.optString("status"))) {
+                statusIndex = i;
+            }
         }
-        statusSpinner = spinner(statuses, statusIndex);
+        statusSpinner = spinner(STATUS_LABELS, statusIndex);
         root.addView(Ui.text(this, "Status", 13, Ui.MUTED));
         root.addView(statusSpinner);
         currencyField = Ui.field(this, root, "Currency symbol (e.g. £, $, €)",
@@ -485,6 +725,11 @@ public class InvoicesActivity extends Activity {
         discountField.setInputType(InputType.TYPE_CLASS_NUMBER
                 | InputType.TYPE_NUMBER_FLAG_DECIMAL);
 
+        if (CrewStore.canWrite(this)) {
+            root.addView(Ui.button(this,
+                    "Use a starting template…",
+                    v -> documentPresetDialog()));
+        }
         root.addView(Ui.sectionTitle(this, "Line items"));
         linesBox = new LinearLayout(this);
         linesBox.setOrientation(LinearLayout.VERTICAL);
@@ -539,6 +784,15 @@ public class InvoicesActivity extends Activity {
         if (openInvoiceId != null && !openInvoiceId.isEmpty()
                 && CrewStore.canWrite(this)) {
             String invoiceId = openInvoiceId;
+            root.addView(Ui.sectionTitle(this, "Copy this document"));
+            if ("estimate".equals(editorKind)) {
+                root.addView(Ui.primaryButton(this,
+                        "Create invoice from this estimate",
+                        v -> duplicateDocument("invoice")));
+            }
+            root.addView(Ui.button(this,
+                    "Duplicate as a new draft",
+                    v -> duplicateDocument(editorKind)));
             root.addView(Ui.sectionTitle(this, "Share / upload"));
             root.addView(Ui.primaryButton(this, "Share PDF (best for clients)",
                     v -> exportDocument(invoiceId, true, false)));
@@ -715,12 +969,23 @@ public class InvoicesActivity extends Activity {
             invoice.put("client", clientField.getText().toString().trim());
             invoice.put("issue_date", issueField.getText().toString().trim());
             invoice.put("due_date", dueField.getText().toString().trim());
-            invoice.put("status",
-                    statusSpinner.getSelectedItem().toString());
+            int statusPosition =
+                    statusSpinner.getSelectedItemPosition();
+            invoice.put("status", STATUS_VALUES[
+                    Math.max(0, Math.min(STATUS_VALUES.length - 1,
+                            statusPosition))]);
             // Whitespace/newlines in the symbol break the PDF
             // table layout; core validation caps it at 8 chars.
             String currency = currencyField.getText().toString()
                     .replaceAll("\\s+", "");
+            if (currency.length() > 8) {
+                if (reportErrors) {
+                    toast("Currency symbol is too long — use a "
+                            + "symbol like £, $ or € (8 characters "
+                            + "at most).");
+                }
+                return null;
+            }
             invoice.put("currency", currency.isEmpty() ? "£" : currency);
             long taxBps = Native.parsePercentBps(
                     taxField.getText().toString().trim().isEmpty()

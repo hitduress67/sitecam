@@ -39,6 +39,10 @@ import java.util.UUID;
 public class FormsActivity extends Activity {
     public static final String EXTRA_PROJECT_ID = "project_id";
     private static final int REQ_CAMERA = 1;
+    private static final int REQ_IMPORT_TEMPLATES = 2;
+    /** True while the template gallery is the visible screen
+     *  (Back returns to the form list, not out of the screen). */
+    private boolean showingGallery;
 
     private LinearLayout root;
     private String projectId;
@@ -100,7 +104,7 @@ public class FormsActivity extends Activity {
 
     @Override
     public void onBackPressed() {
-        if (openFormId != null) showList();
+        if (openFormId != null || showingGallery) showList();
         else super.onBackPressed();
     }
 
@@ -152,6 +156,7 @@ public class FormsActivity extends Activity {
 
     private void showList() {
         openFormId = null;
+        showingGallery = false;
         JSONObject project = loadProject();
         root.removeAllViews();
         Ui.screenHeader(this, root, "Forms & checklists", v -> finish());
@@ -195,20 +200,10 @@ public class FormsActivity extends Activity {
             }
             root.addView(Ui.button(this, "+ New custom template",
                     v -> customTemplateDialog()));
-            // Custom templates could be created but never
-            // removed; they piled up in the picker forever.
-            java.util.List<JSONObject> customTemplates =
-                    new ArrayList<>();
-            for (JSONObject t : FormTemplates.all(this)) {
-                if (FormTemplates.isCustom(this, t.optString("id"))) {
-                    customTemplates.add(t);
-                }
-            }
-            if (!customTemplates.isEmpty()) {
-                root.addView(Ui.button(this,
-                        "Delete a custom template…",
-                        v -> deleteTemplateDialog(customTemplates)));
-            }
+            root.addView(Ui.button(this,
+                    "Template gallery — preview, duplicate, "
+                            + "import & export",
+                    v -> showTemplateGallery()));
         }
         JSONArray checklist = project.optJSONArray("checklist");
         if (CrewStore.canWrite(this) && checklist != null
@@ -219,58 +214,363 @@ public class FormsActivity extends Activity {
         root.addView(Ui.button(this, "← Back to project", v -> finish()));
     }
 
+    /** Starting a form goes through the gallery: names alone
+     *  ("First fix (6 items)") told the user nothing about what
+     *  a template asks for. */
     private void pickTemplate() {
+        showTemplateGallery();
+    }
+
+    /**
+     * Template gallery: ready-made templates first, then the
+     * user's own, each with a plain-English description and an
+     * item summary. Tapping one previews its items before
+     * anything is started; duplicate / export / delete live in
+     * the preview. Import and export-all sit at the top.
+     */
+    private void showTemplateGallery() {
+        openFormId = null;
+        showingGallery = true;
+        root.removeAllViews();
+        Ui.screenHeader(this, root, "Template gallery",
+                v -> showList());
+        root.addView(Ui.text(this,
+                "Pick a template to see exactly what it asks, "
+                        + "then start a form from it. Duplicate a "
+                        + "ready-made template to make your own "
+                        + "version of it.",
+                14, Ui.MUTED));
+        boolean canWrite = CrewStore.canWrite(this);
+        if (!canWrite) {
+            root.addView(Ui.text(this,
+                    "Client viewer is read-only — templates "
+                            + "cannot be changed or started.",
+                    14, Ui.ACCENT));
+        }
         List<JSONObject> templates = FormTemplates.all(this);
-        if (templates.isEmpty()) {
-            toast("No templates yet — make a custom one below.");
-            return;
+        List<JSONObject> builtin = new ArrayList<>();
+        List<JSONObject> custom = new ArrayList<>();
+        for (JSONObject t : templates) {
+            if (FormTemplates.isCustom(this, t.optString("id"))) {
+                custom.add(t);
+            } else {
+                builtin.add(t);
+            }
         }
-        String[] labels = new String[templates.size()];
-        for (int i = 0; i < templates.size(); i++) {
-            JSONObject t = templates.get(i);
-            int count = t.optJSONArray("items") == null
-                    ? 0 : t.optJSONArray("items").length();
-            labels[i] = t.optString("name") + " (" + count + " items)";
+        if (canWrite) {
+            root.addView(Ui.button(this, "+ New custom template",
+                    v -> customTemplateDialog()));
+            root.addView(Ui.button(this,
+                    "Import templates from a JSON file…",
+                    v -> importTemplatesDialog()));
+            if (!custom.isEmpty()) {
+                root.addView(Ui.button(this,
+                        "Export my templates as JSON…",
+                        v -> exportTemplates(custom,
+                                "My SiteCam form templates")));
+            }
         }
+        if (!builtin.isEmpty()) {
+            root.addView(Ui.sectionTitle(this,
+                    "Ready-made templates"));
+            for (JSONObject t : builtin) addTemplateRow(t, false);
+        }
+        root.addView(Ui.sectionTitle(this, "Your templates"));
+        if (custom.isEmpty()) {
+            root.addView(Ui.text(this,
+                    "None yet. Make one with \u201c+ New custom "
+                            + "template\u201d, duplicate a ready-made "
+                            + "one, save a finished form as a "
+                            + "template, or import a JSON file "
+                            + "someone shared with you.",
+                    14, Ui.MUTED));
+        } else {
+            for (JSONObject t : custom) addTemplateRow(t, true);
+        }
+        root.addView(Ui.button(this, "← All forms",
+                v -> showList()));
+    }
+
+    private void addTemplateRow(JSONObject template, boolean custom) {
+        String description = FormTemplates.descriptionOf(template);
+        String subtitle = (description.isEmpty() ? ""
+                : description + "\n")
+                + FormTemplates.summaryLine(template)
+                + (custom ? " · your template" : " · ready-made");
+        root.addView(Ui.listRow(this, custom ? "★" : "☑",
+                template.optString("name"), subtitle,
+                v -> previewTemplate(template, custom)));
+    }
+
+    /** Preview: every item in plain English, then the actions. */
+    private void previewTemplate(JSONObject template,
+                                 boolean custom) {
+        StringBuilder sb = new StringBuilder();
+        String description = FormTemplates.descriptionOf(template);
+        if (!description.isEmpty()) {
+            sb.append(description).append("\n\n");
+        }
+        sb.append(FormTemplates.summaryLine(template))
+                .append(custom ? " · your template"
+                        : " · ready-made template")
+                .append("\n");
+        JSONArray items = template.optJSONArray("items");
+        if (items != null) {
+            for (int i = 0; i < items.length(); i++) {
+                JSONObject item = items.optJSONObject(i);
+                if (item == null) continue;
+                sb.append("\n• ").append(item.optString("label"))
+                        .append(" — ")
+                        .append(FormTemplates.kindLabel(
+                                item.optString("kind")));
+                if (item.optBoolean("required")) {
+                    sb.append(", required");
+                }
+                if (item.optBoolean("required_photo")) {
+                    sb.append(", photo required");
+                }
+            }
+        }
+        boolean canWrite = CrewStore.canWrite(this);
+        AlertDialog.Builder dialog = new AlertDialog.Builder(this)
+                .setTitle(template.optString("name"))
+                .setMessage(sb.toString())
+                .setNegativeButton("Back", null);
+        if (canWrite) {
+            dialog.setPositiveButton("Start form",
+                    (d, w) -> createForm(template));
+            dialog.setNeutralButton("More…",
+                    (d, w) -> templateActions(template, custom));
+        }
+        dialog.show();
+    }
+
+    private void templateActions(JSONObject template,
+                                 boolean custom) {
+        List<String> actions = new ArrayList<>();
+        actions.add("Duplicate template");
+        actions.add("Export as JSON…");
+        if (custom) actions.add("Delete template");
         new AlertDialog.Builder(this)
-                .setTitle("Choose a template")
-                .setItems(labels, (d, which) -> createForm(templates.get(which)))
+                .setTitle(template.optString("name"))
+                .setItems(actions.toArray(new String[0]),
+                        (d, which) -> {
+                            String action = actions.get(which);
+                            if (action.startsWith("Duplicate")) {
+                                duplicateTemplate(template);
+                            } else if (action.startsWith("Export")) {
+                                List<JSONObject> one =
+                                        new ArrayList<>();
+                                one.add(template);
+                                exportTemplates(one,
+                                        "SiteCam form template: "
+                                                + template
+                                                        .optString(
+                                                                "name"));
+                            } else {
+                                confirmDeleteTemplate(template);
+                            }
+                        })
                 .setNegativeButton("Cancel", null)
                 .show();
     }
 
-    private void deleteTemplateDialog(
-            java.util.List<JSONObject> customTemplates) {
+    private void duplicateTemplate(JSONObject template) {
         if (!CrewStore.canWrite(this)) {
             toast("Client viewer is read-only.");
             return;
         }
-        String[] labels = new String[customTemplates.size()];
-        for (int i = 0; i < customTemplates.size(); i++) {
-            labels[i] = customTemplates.get(i).optString("name");
+        JSONObject copy = FormTemplates.duplicate(this, template);
+        if (copy == null) {
+            toast("That template has nothing usable to copy.");
+            return;
         }
+        if (FormTemplates.saveCustom(this, copy)) {
+            toast("Copied as \u201c" + copy.optString("name")
+                    + "\u201d — it is in Your templates.");
+        } else {
+            toast("Could not save the copy. You may have reached "
+                    + "the saved-template limit; delete one "
+                    + "you no longer need.");
+        }
+        showTemplateGallery();
+    }
+
+    private void confirmDeleteTemplate(JSONObject template) {
         new AlertDialog.Builder(this)
-                .setTitle("Delete which template?")
-                .setItems(labels, (d, which) -> {
-                    JSONObject template = customTemplates.get(which);
-                    new AlertDialog.Builder(this)
-                            .setTitle("Delete template?")
-                            .setMessage("\u201c"
-                                    + template.optString("name")
-                                    + "\u201d will be removed. Forms "
-                                    + "already started from it are "
-                                    + "not affected.")
-                            .setPositiveButton("Delete", (d2, w) -> {
-                                toast(FormTemplates.deleteCustom(
-                                        this, template.optString("id"))
-                                        ? "Template deleted."
-                                        : "Could not delete template.");
-                                showList();
-                            })
-                            .setNegativeButton("Cancel", null)
-                            .show();
+                .setTitle("Delete template?")
+                .setMessage("\u201c" + template.optString("name")
+                        + "\u201d will be removed. Forms already "
+                        + "started from it are not affected.")
+                .setPositiveButton("Delete", (d, w) -> {
+                    toast(FormTemplates.deleteCustom(this,
+                            template.optString("id"))
+                            ? "Template deleted."
+                            : "Could not delete template.");
+                    showTemplateGallery();
                 })
                 .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    /** Share templates as JSON text (any app that takes text:
+     *  mail, messages, files). Import accepts this exact text
+     *  pasted back or saved as a .json file. */
+    private void exportTemplates(List<JSONObject> templates,
+                                 String subject) {
+        String json = FormTemplates.exportJson(templates);
+        if (json.isEmpty()) {
+            toast("Nothing usable to export.");
+            return;
+        }
+        if (json.length() > 400_000) {
+            // ACTION_SEND text rides the Binder transaction
+            // (~1 MB shared limit); a huge export would fail
+            // with a misleading "no app found".
+            toast("That export is too large to share as text "
+                    + "(" + (json.length() / 1024) + " KB). "
+                    + "Export templates one at a time from "
+                    + "their preview instead.");
+            return;
+        }
+        Intent send = new Intent(Intent.ACTION_SEND);
+        send.setType("text/plain");
+        send.putExtra(Intent.EXTRA_SUBJECT, subject);
+        send.putExtra(Intent.EXTRA_TEXT, json);
+        try {
+            AppLock.beginExternalActivity();
+            startActivity(Intent.createChooser(send,
+                    "Export templates as JSON"));
+        } catch (Exception e) {
+            toast("No app found to share with.");
+        }
+    }
+
+    private void importTemplatesDialog() {
+        if (!CrewStore.canWrite(this)) {
+            toast("Client viewer is read-only.");
+            return;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("Import templates")
+                .setMessage("Templates are JSON exported from "
+                        + "SiteCam (Template gallery → Export). "
+                        + "Imported templates are added alongside "
+                        + "yours — nothing existing is replaced.")
+                .setPositiveButton("Choose JSON file…",
+                        (d, w) -> pickImportFile())
+                .setNeutralButton("Paste JSON…",
+                        (d, w) -> pasteImportDialog())
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void pickImportFile() {
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        // Exported files arrive as .json, .txt, or whatever the
+        // sharing app called them; accept any file and let the
+        // JSON validation in FormTemplates judge it.
+        intent.setType("*/*");
+        try {
+            AppLock.beginExternalActivity();
+            startActivityForResult(intent, REQ_IMPORT_TEMPLATES);
+        } catch (Exception e) {
+            toast("No file picker found — use Paste JSON instead.");
+        }
+    }
+
+    private void pasteImportDialog() {
+        EditText input = new EditText(this);
+        input.setHint("Paste exported template JSON here");
+        input.setMinLines(6);
+        input.setGravity(android.view.Gravity.TOP);
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(input);
+        new AlertDialog.Builder(this)
+                .setTitle("Paste template JSON")
+                .setView(scroll)
+                .setPositiveButton("Import",
+                        (d, w) -> runImport(
+                                input.getText().toString()))
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    /** Read a picked file (size-capped) and import it. */
+    private void importFromUri(Uri uri) {
+        new Thread(() -> {
+            String text = null;
+            String failure = null;
+            try (java.io.InputStream in =
+                    getContentResolver().openInputStream(uri)) {
+                if (in == null) throw new java.io.IOException(
+                        "could not open that file");
+                java.io.ByteArrayOutputStream buffer =
+                        new java.io.ByteArrayOutputStream();
+                byte[] chunk = new byte[8192];
+                int read;
+                while ((read = in.read(chunk)) != -1) {
+                    buffer.write(chunk, 0, read);
+                    if (buffer.size()
+                            > FormTemplates.MAX_IMPORT_CHARS) {
+                        throw new java.io.IOException(
+                                "that file is too large to be a "
+                                        + "template export");
+                    }
+                }
+                text = buffer.toString(
+                        java.nio.charset.StandardCharsets.UTF_8
+                                .name());
+            } catch (Exception e) {
+                failure = e.getMessage();
+            }
+            final String importText = text;
+            final String importFailure = failure;
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                if (importText == null) {
+                    toast("Could not read that file"
+                            + (importFailure == null ? "."
+                                    : ": " + importFailure));
+                    return;
+                }
+                runImport(importText);
+            });
+        }).start();
+    }
+
+    private void runImport(String text) {
+        JSONObject result = FormTemplates.importJson(this, text);
+        int imported = result.optInt("imported");
+        JSONArray errors = result.optJSONArray("errors");
+        StringBuilder sb = new StringBuilder();
+        if (imported > 0) {
+            sb.append("Imported ").append(imported)
+                    .append(imported == 1 ? " template: "
+                            : " templates: ");
+            JSONArray names = result.optJSONArray("names");
+            if (names != null) {
+                for (int i = 0; i < names.length(); i++) {
+                    if (i > 0) sb.append(", ");
+                    sb.append(names.optString(i));
+                }
+            }
+            sb.append(". Find them under Your templates.");
+        } else {
+            sb.append("No templates were imported.");
+        }
+        if (errors != null) {
+            for (int i = 0; i < errors.length(); i++) {
+                sb.append("\n• ").append(errors.optString(i));
+            }
+        }
+        new AlertDialog.Builder(this)
+                .setTitle(imported > 0 ? "Import done"
+                        : "Import problem")
+                .setMessage(sb.toString())
+                .setPositiveButton("OK",
+                        (d, w) -> showTemplateGallery())
                 .show();
     }
 
@@ -281,6 +581,13 @@ public class FormsActivity extends Activity {
         }
         JSONObject project = loadProject();
         if (project == null) return;
+        JSONArray templateItems = template == null
+                ? null : template.optJSONArray("items");
+        if (templateItems == null || templateItems.length() == 0) {
+            toast("That template has no items — pick another, "
+                    + "or delete it from the gallery.");
+            return;
+        }
         try {
             JSONObject form = FormTemplates.instantiate(template);
             JSONArray forms = project.optJSONArray("forms");
@@ -304,9 +611,19 @@ public class FormsActivity extends Activity {
         LinearLayout form = new LinearLayout(this);
         form.setOrientation(LinearLayout.VERTICAL);
         EditText name = Ui.field(this, form, "Template name (e.g. Boiler swap)", "");
+        EditText description = Ui.field(this, form,
+                "What is it for? (optional, shown in the gallery)",
+                "");
+        form.addView(Ui.text(this,
+                "One item per line. After the item name you can "
+                        + "add: the answer type (check = tick box, "
+                        + "text, number, yesno, date), then "
+                        + "\u201crequired\u201d if it must be answered, then "
+                        + "\u201cphoto\u201d if a photo must be attached. "
+                        + "Separate each part with | .",
+                13, Ui.MUTED));
         EditText lines = new EditText(this);
-        lines.setHint("One item per line:\n"
-                + "Old boiler removed | check | required | photo\n"
+        lines.setHint("Old boiler removed | check | required | photo\n"
                 + "Serial number | text | required\n"
                 + "Pressure (bar) | number\n"
                 + "Customer happy | yesno | required\n"
@@ -328,6 +645,12 @@ public class FormsActivity extends Activity {
                         if (!template.optString("error").isEmpty()) {
                             toast(template.optString("error"));
                             return;
+                        }
+                        String descriptionText = description
+                                .getText().toString().trim();
+                        if (!descriptionText.isEmpty()) {
+                            template.put("description",
+                                    descriptionText);
                         }
                         if (FormTemplates.saveCustom(this, template)) {
                             toast("Template saved: "
@@ -410,6 +733,7 @@ public class FormsActivity extends Activity {
             return;
         }
         openFormId = formId;
+        showingGallery = false;
         root.removeAllViews();
         root.addView(Ui.text(this, form.optString("name"), 24, Ui.TEXT));
         JSONObject v = validation(form);
@@ -426,7 +750,14 @@ public class FormsActivity extends Activity {
         }
 
         JSONArray items = form.optJSONArray("items");
-        if (items != null) {
+        if (items == null || items.length() == 0) {
+            root.addView(Ui.text(this,
+                    "This form has no items. It may have been "
+                            + "started from a damaged template — "
+                            + "delete it and start again from the "
+                            + "template gallery.",
+                    14, Ui.ACCENT));
+        } else {
             for (int i = 0; i < items.length(); i++) {
                 JSONObject item = items.optJSONObject(i);
                 if (item != null) addItemView(project, formId, item);
@@ -492,8 +823,8 @@ public class FormsActivity extends Activity {
         boolean required = item.optBoolean("required");
         boolean requiredPhoto = item.optBoolean("required_photo");
         String label = item.optString("label")
-                + (required ? " *" : "")
-                + (requiredPhoto ? " 📷" : "");
+                + (required ? " (required)" : "")
+                + (requiredPhoto ? " 📷 photo required" : "");
 
         if ("check".equals(kind)) {
             CheckBox box = new CheckBox(this);
@@ -526,7 +857,9 @@ public class FormsActivity extends Activity {
             root.addView(Ui.text(this, label, 16, Ui.TEXT));
             if ("yesno".equals(kind)) {
                 Spinner spinner = new Spinner(this);
-                String[] options = {"", "Yes", "No"};
+                // Display labels; position 0 still means "no
+                // answer yet" and is saved as "".
+                String[] options = {"Not answered yet", "Yes", "No"};
                 spinner.setAdapter(new ArrayAdapter<>(this,
                         android.R.layout.simple_spinner_dropdown_item, options));
                 String value = drafts.containsKey(formId + "\u0001" + itemId)
@@ -552,7 +885,9 @@ public class FormsActivity extends Activity {
                                     firstSelection[0] = false;
                                     return;
                                 }
-                                drafts.put(formId + "\u0001" + itemId, options[position]);
+                                drafts.put(formId + "\u0001" + itemId,
+                                        position == 0 ? ""
+                                                : options[position]);
                             }
 
                             @Override
@@ -563,8 +898,10 @@ public class FormsActivity extends Activity {
                 root.addView(spinner);
                 if (CrewStore.canWrite(this)) {
                     root.addView(Ui.button(this, "Save answer", view -> {
-                        String chosen = options[
-                                spinner.getSelectedItemPosition()];
+                        int chosenPosition =
+                                spinner.getSelectedItemPosition();
+                        String chosen = chosenPosition == 0 ? ""
+                                : options[chosenPosition];
                         drafts.remove(formId + "\u0001" + itemId);
                         mutateItem(formId, itemId,
                                 fresh -> fresh.put("value", chosen));
@@ -596,8 +933,11 @@ public class FormsActivity extends Activity {
                             }
                         });
                 input.setTextColor(Ui.TEXT);
-                input.setHint("number".equals(kind) ? "Number"
-                        : "date".equals(kind) ? "YYYY-MM-DD" : "Text");
+                input.setHint("number".equals(kind)
+                        ? "Type a number (e.g. 2.5)"
+                        : "date".equals(kind)
+                        ? "Date as YYYY-MM-DD (e.g. 2026-12-21)"
+                        : "Type your answer");
                 if ("number".equals(kind)) {
                     input.setInputType(InputType.TYPE_CLASS_NUMBER
                             | InputType.TYPE_NUMBER_FLAG_DECIMAL
@@ -605,7 +945,7 @@ public class FormsActivity extends Activity {
                 }
                 root.addView(input);
                 if (CrewStore.canWrite(this)) root.addView(
-                        Ui.button(this, "Save value", view -> {
+                        Ui.button(this, "Save answer", view -> {
                     String value = input.getText().toString().trim();
                     // Refuse a malformed number/date here and keep
                     // the draft for fixing, instead of saving it
@@ -849,6 +1189,13 @@ public class FormsActivity extends Activity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQ_IMPORT_TEMPLATES) {
+            if (resultCode == RESULT_OK && data != null
+                    && data.getData() != null) {
+                importFromUri(data.getData());
+            }
+            return;
+        }
         if (requestCode != REQ_CAMERA || pendingFormId == null) return;
         String formId = pendingFormId;
         String itemId = pendingItemId;

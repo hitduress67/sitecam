@@ -320,7 +320,17 @@ final class SyncEngine {
                                    Map<String, RemoteFile> out,
                                    int depth, Set<String> visited)
             throws Exception {
-        if (depth > 6 || !visited.add(folder)) return;
+        if (!visited.add(folder)) return;
+        if (depth > 6) {
+            // Acting on a silently partial listing could treat
+            // present files as deleted. Project layout is two
+            // levels deep; deeper means something is wrong.
+            throw new java.io.IOException("Server folder tree is "
+                    + "unexpectedly deep under " + segment
+                    + " — sync stopped rather than act on a "
+                    + "partial listing. Check the folder on "
+                    + "your server.");
+        }
         JSONArray entries;
         try {
             entries = Uploader.list(settings, folder, true);
@@ -626,8 +636,18 @@ final class SyncEngine {
         return uploaded;
     }
 
-    /** 0 = local preservation failed, 1 = local only, 2 = local + server. */
-    private static int preserveConflictCopy(Context context,
+    /** Preserved conflict copy: file name + where it landed. */
+    private static final class Preserved {
+        final String name;
+        /** 0 = local save failed, 1 = local only, 2 = local + server. */
+        final int where;
+        Preserved(String name, int where) {
+            this.name = name;
+            this.where = where;
+        }
+    }
+
+    private static Preserved preserveConflictCopy(Context context,
             ServerSettings settings, String projectId, String projectName,
             byte[] loserBytes, String loserLabel) {
         String name = Native.conflictFileName("project.json",
@@ -652,15 +672,15 @@ final class SyncEngine {
         } catch (Exception e) {
             android.util.Log.e("SiteCam",
                     "conflict copy local save failed", e);
-            return 0;
+            return new Preserved(name, 0);
         }
         try {
             Uploader.putBytes(settings,
                     projectSegment(projectName) + "/conflicts/" + name,
                     loserBytes, context.getCacheDir());
-            return 2;
+            return new Preserved(name, 2);
         } catch (Exception e) {
-            return 1;
+            return new Preserved(name, 1);
         }
     }
 
@@ -727,6 +747,48 @@ final class SyncEngine {
             }
         }
         return new int[]{deleted, failed};
+    }
+
+    /**
+     * Conflict outcome in plain English: who won, by what times,
+     * exactly where the losing copy is, and how to get it back.
+     * "Preserved as a conflict file" alone left users unable to
+     * find or use the copy that held their work.
+     */
+    private static String conflictText(String winner, String loser,
+                                       long winnerAt, long loserAt,
+                                       Preserved preserved) {
+        java.text.SimpleDateFormat format =
+                new java.text.SimpleDateFormat(
+                        "yyyy-MM-dd HH:mm", java.util.Locale.US);
+        StringBuilder out = new StringBuilder();
+        out.append("Conflict: both sides changed since the last "
+                + "sync, so the newer copy won — ")
+                .append(winner).append(" (edited ")
+                .append(winnerAt > 0 ? format.format(
+                        new java.util.Date(winnerAt * 1000))
+                        : "time unknown")
+                .append(") replaced ").append(loser)
+                .append(" (edited ")
+                .append(loserAt > 0 ? format.format(
+                        new java.util.Date(loserAt * 1000))
+                        : "time unknown")
+                .append("). Times come from the phones that saved "
+                        + "them, so a wrong clock can pick the "
+                        + "wrong winner. Nothing was merged "
+                        + "automatically. The losing copy is kept "
+                        + "as ").append(preserved.name)
+                .append(" in this project's folder on this phone")
+                .append(preserved.where == 2
+                        ? " and in conflicts/ on your server"
+                        : " (uploading it to conflicts/ on the "
+                                + "server failed — it is only on "
+                                + "this phone)")
+                .append(". To recover work from it, open that file "
+                        + "from the server folder and re-apply the "
+                        + "changes, or ask whoever edited the "
+                        + "losing copy what they changed. ");
+        return out.toString();
     }
 
     // ---------- sync one project (blocking) ----------
@@ -837,23 +899,20 @@ final class SyncEngine {
             if ("pull".equals(decision)
                     || "conflict_pull_wins".equals(decision)) {
                 if (conflict) {
-                    int preserved = preserveConflictCopy(context,
+                    Preserved preserved = preserveConflictCopy(context,
                             settings, projectId, projectName,
                             localBytes, "local");
-                    if (preserved == 0) {
+                    if (preserved.where == 0) {
                         return new Result(false, true,
                                 "Sync conflict, but your local copy "
                                         + "could not be preserved, so "
                                         + "nothing was overwritten. "
                                         + "Check storage and sync again.");
                     }
-                    message.append("Conflict: the server copy was newer, "
-                            + "so it won. Your local copy was preserved "
-                            + "as a conflict file in the project"
-                            + (preserved == 2
-                                    ? " and in conflicts/ on the server. "
-                                    : " (the server copy of it could "
-                                            + "not be uploaded). "));
+                    message.append(conflictText(
+                            "the server copy", "this phone's copy",
+                            remoteUpdated,
+                            project.optLong("updated_at"), preserved));
                 }
                 remoteProject.put("id", projectId);
                 if (localChanged.getAsBoolean()) {
@@ -899,10 +958,10 @@ final class SyncEngine {
             } else if ("push".equals(decision)
                     || "conflict_push_wins".equals(decision)) {
                 if (conflict && remoteBytes != null) {
-                    int preserved = preserveConflictCopy(context,
+                    Preserved preserved = preserveConflictCopy(context,
                             settings, projectId, projectName,
                             remoteBytes, "server");
-                    if (preserved == 0) {
+                    if (preserved.where == 0) {
                         return new Result(false, true,
                                 "Sync conflict, but the server copy "
                                         + "could not be preserved "
@@ -910,13 +969,10 @@ final class SyncEngine {
                                         + "overwritten. Check storage "
                                         + "and sync again.");
                     }
-                    message.append("Conflict: your copy was newer, so it "
-                            + "won. The server copy was preserved as a "
-                            + "conflict file in the project"
-                            + (preserved == 2
-                                    ? " and in conflicts/ on the server. "
-                                    : " (the server copy of it could "
-                                            + "not be uploaded). "));
+                    message.append(conflictText(
+                            "this phone's copy", "the server copy",
+                            project.optLong("updated_at"),
+                            remoteUpdated, preserved));
                 }
                 if (localChanged.getAsBoolean()) {
                     // Re-read the fresh local copy so the push
@@ -1039,8 +1095,18 @@ final class SyncEngine {
                     result.message, conflict);
             return result;
         } catch (Exception e) {
+            String reason = Uploader.friendly(e);
             return new Result(false, false,
-                    "Sync failed: " + Uploader.friendly(e));
+                    "Sync failed: " + reason
+                            + (reason.contains("left untouched")
+                                    || reason.contains("sync stopped")
+                                    ? ""
+                                    : " Nothing was marked synced; "
+                                            + "sync again when the "
+                                            + "server is reachable, "
+                                            + "or check More > "
+                                            + "Server settings > "
+                                            + "Test connection."));
         }
     }
 
@@ -1112,6 +1178,7 @@ final class SyncEngine {
             int alreadyHere = 0;
             List<String> names = new ArrayList<>();
             int failed = 0;
+            String firstFailure = "";
             for (String folder : folders) {
               try {
                 byte[] bytes = Uploader.getBytes(
@@ -1159,6 +1226,10 @@ final class SyncEngine {
                 // One unreadable folder must not sink discovery
                 // of the rest.
                 failed++;
+                if (firstFailure.isEmpty()) {
+                    firstFailure = folder + ": "
+                            + Uploader.friendly(e);
+                }
               }
             }
             String message = imported == 0
@@ -1171,14 +1242,18 @@ final class SyncEngine {
                             + String.join(", ", names);
             if (failed > 0) {
                 message += " (" + failed
-                        + " folder(s) could not be read.)";
+                        + " folder(s) could not be read — first: "
+                        + firstFailure + ". Check those folders' "
+                        + "permissions on your server.)";
             }
             Notifications.syncResult(context, "Shared projects",
                     message, false);
             return new Result(true, false, message);
         } catch (Exception e) {
             return new Result(false, false,
-                    "Discovery failed: " + Uploader.friendly(e));
+                    "Discovery failed: " + Uploader.friendly(e)
+                            + " Check More > Server settings > "
+                            + "Test connection, then try again.");
         }
     }
 
@@ -1263,10 +1338,16 @@ final class SyncEngine {
             return new Result(true, false,
                     "Re-downloaded " + restored + " original(s)"
                             + (missing > 0 ? "; " + missing
-                                    + " not found on the server." : "."));
+                                    + " not found on the server — "
+                                    + "they may have been deleted "
+                                    + "there or never uploaded; "
+                                    + "check the project folder on "
+                                    + "your server." : "."));
         } catch (Exception e) {
             return new Result(false, false,
-                    "Restore failed: " + Uploader.friendly(e));
+                    "Restore failed: " + Uploader.friendly(e)
+                            + " Originals already on this phone "
+                            + "were left as they were.");
         }
     }
 

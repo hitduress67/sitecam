@@ -176,3 +176,7 @@ targeted) · **Equivalent** (different mechanism, same job) ·
   MainActivity, crew/security, capture/feed bulk actions, data
   store durability, build/size (R8, ~17% smaller APK, cleartext
   LAN fix), docs accuracy. 113 Rust tests.
+- **1.7.0 "Harbour"** (shipped 2026-12-21): swarm wave 3 —
+  template gallery/import-export, report presets, invoice
+  templates, client-share GPS toggle + honesty, S3 multipart
+  from 128MB, server error guidance. 113 Rust tests.

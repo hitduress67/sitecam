@@ -4317,6 +4317,16 @@ public class MainActivity extends Activity {
         autoSync.setMinHeight(dp(48));
         autoSync.setChecked(current.autoSync);
         form.addView(autoSync);
+        CheckBox shareGps = new CheckBox(this);
+        shareGps.setText("Show exact GPS coordinates on client "
+                + "share pages");
+        shareGps.setTextColor(TEXT);
+        shareGps.setMinHeight(dp(48));
+        shareGps.setChecked(current.shareGps());
+        form.addView(shareGps);
+        form.addView(text("Off hides coordinates from client page "
+                + "captions. Stamped photos may still show them "
+                + "burned into the image.", 13, MUTED));
         form.addView(text("Syncing swaps project changes and "
                 + "capture files through your server folder, so "
                 + "teammates see each other's work. If both sides "
@@ -4337,7 +4347,7 @@ public class MainActivity extends Activity {
         testButton.setOnClickListener(v -> {
             ServerSettings probe = collectSettings(types, typeSpinner, endpoint,
                     username, secret, bucket, region, autoUpload, wifiOnly,
-                    autoSync);
+                    autoSync, shareGps);
             // Same inheritance as Save, or Test rejected the
             // unreadable-saved-password case Save accepts.
             probe.inheritStoredSecret(current);
@@ -4377,7 +4387,7 @@ public class MainActivity extends Activity {
                 AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
             ServerSettings settings = collectSettings(types, typeSpinner,
                     endpoint, username, secret, bucket, region,
-                    autoUpload, wifiOnly, autoSync);
+                    autoUpload, wifiOnly, autoSync, shareGps);
             settings.inheritStoredSecret(current);
             String problem = validateServerSettings(settings);
             if (problem != null) {
@@ -4497,7 +4507,8 @@ public class MainActivity extends Activity {
     private ServerSettings collectSettings(String[] types, Spinner typeSpinner,
             EditText endpoint, EditText username, EditText secret,
             EditText bucket, EditText region,
-            CheckBox autoUpload, CheckBox wifiOnly, CheckBox autoSync) {
+            CheckBox autoUpload, CheckBox wifiOnly, CheckBox autoSync,
+            CheckBox shareGps) {
         ServerSettings settings = new ServerSettings();
         settings.type = types[typeSpinner.getSelectedItemPosition()];
         settings.endpoint = ServerSettings.normaliseEndpoint(
@@ -4509,6 +4520,7 @@ public class MainActivity extends Activity {
         settings.autoUpload = autoUpload.isChecked();
         settings.wifiOnly = wifiOnly.isChecked();
         settings.autoSync = autoSync.isChecked();
+        settings.shareIncludeGps = shareGps.isChecked();
         return settings;
     }
 
@@ -5108,8 +5120,16 @@ public class MainActivity extends Activity {
         LinearLayout form = new LinearLayout(this);
         form.setOrientation(LinearLayout.VERTICAL);
         form.setPadding(dp(8), dp(8), dp(8), dp(8));
-        String[] templateLabels = {"Standard", "Client update", "Detailed"};
-        String[] templateValues = {"standard", "client", "detailed"};
+        org.json.JSONArray presets = PdfReports.reportPresets();
+        String[] templateLabels = new String[presets.length()];
+        String[] templateValues = new String[presets.length()];
+        for (int i = 0; i < presets.length(); i++) {
+            JSONObject preset = presets.optJSONObject(i);
+            templateLabels[i] = preset == null ? "Standard"
+                    : preset.optString("name", "Standard");
+            templateValues[i] = preset == null ? "standard-record"
+                    : preset.optString("id", "standard-record");
+        }
         Spinner templateSpinner = new Spinner(this);
         templateSpinner.setAdapter(new ArrayAdapter<>(this,
                 android.R.layout.simple_spinner_dropdown_item, templateLabels));
@@ -5119,10 +5139,8 @@ public class MainActivity extends Activity {
         form.addView(boldText("Report style", 14, NAVY));
         form.addView(templateSpinner);
         templateSpinner.setContentDescription("Report style");
-        form.addView(text("Standard: everything ticked below. "
-                + "Client update: a short summary for the client. "
-                + "Detailed: everything, with full capture details.",
-                13, MUTED));
+        TextView presetDescription = text("", 13, MUTED);
+        form.addView(presetDescription);
         EditText from = field(form,
                 "From date (optional, e.g. 2026-12-01)", "", false);
         EditText to = field(form,
@@ -5139,6 +5157,42 @@ public class MainActivity extends Activity {
         CheckBox comments = checkBox(form, "Include comments", true);
         CheckBox activity = checkBox(form,
                 "Include activity (not in client update)", true);
+        android.widget.AdapterView.OnItemSelectedListener presetPick =
+                new android.widget.AdapterView.OnItemSelectedListener() {
+                    @Override
+                    public void onItemSelected(
+                            android.widget.AdapterView<?> parent,
+                            View view, int position, long id) {
+                        JSONObject preset = PdfReports.reportPreset(
+                                templateValues[position]);
+                        if (preset == null) return;
+                        presetDescription.setText(
+                                preset.optString("description"));
+                        JSONObject o = preset.optJSONObject("options");
+                        if (o == null) return;
+                        checklist.setChecked(o.optBoolean(
+                                "include_checklist", true));
+                        pairs.setChecked(o.optBoolean(
+                                "include_pairs", true));
+                        transcripts.setChecked(o.optBoolean(
+                                "include_transcripts", true));
+                        forms.setChecked(o.optBoolean(
+                                "include_forms", true));
+                        signoff.setChecked(o.optBoolean(
+                                "include_signoff", true));
+                        comments.setChecked(o.optBoolean(
+                                "include_comments", true));
+                        activity.setChecked(o.optBoolean(
+                                "include_activity", true));
+                    }
+
+                    @Override
+                    public void onNothingSelected(
+                            android.widget.AdapterView<?> parent) {}
+                };
+        templateSpinner.setOnItemSelectedListener(presetPick);
+        presetPick.onItemSelected(null, null,
+                templateSpinner.getSelectedItemPosition(), 0);
         form.addView(text("HTML reports need the capture files "
                 + "alongside them for photos to show — PDF does not.",
                 13, MUTED));
@@ -5211,8 +5265,9 @@ public class MainActivity extends Activity {
             CheckBox activity, boolean embedLogo) {
         try {
             JSONObject options = new JSONObject();
-            options.put("template",
-                    templateValues[templateSpinner.getSelectedItemPosition()]);
+            PdfReports.applyPreset(options,
+                    templateValues[templateSpinner
+                            .getSelectedItemPosition()]);
             String fromText = from.getText().toString().trim();
             String toText = to.getText().toString().trim();
             // Dates are the user's local days, not UTC days.

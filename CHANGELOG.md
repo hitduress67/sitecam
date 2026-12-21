@@ -8,6 +8,33 @@ going forward (the initial 0.1.0 build used versionCode 1).
 
 ## [Unreleased]
 
+## [1.7.0 "Harbour"] - 2026-12-21
+
+Swarm loop wave 3 (server/share + templates workers completed;
+photo-editing and regression workers were interrupted by a
+service restart and are deferred, not claimed).
+
+### Added
+- **Template gallery**: form templates with descriptions,
+  preview, duplicate, import/export JSON with fresh ids and
+  skip reasons; report preset gallery (Client progress update,
+  Standard site record, Detailed evidence pack, Photos only,
+  Forms & sign-off pack, Before/after showcase) wired into the
+  report dialog; invoice starting templates, duplicate-as-draft,
+  estimate-to-invoice.
+- **Client share honesty**: links do not expire or revoke —
+  stated plainly with how to cut access; client pages get
+  noindex/referrer protection, lazy photos, no video preload;
+  exact GPS on client pages is now a server-settings toggle
+  (stamped photos may still show burned-in coordinates).
+
+### Fixed
+- Large S3 videos use multipart from 128MB with single-PUT
+  fallback; large-upload timeout scales with size; plain-English
+  server errors with next actions (Nextcloud/MinIO/B2 quirks,
+  endpoint hints); dead folder share links checked first;
+  crew sync conflict message names winner/loser/times/recovery.
+
 ## [1.6.0 "Anvil"] - 2026-12-21
 
 Swarm loop wave 2: six parallel workstreams (MainActivity,

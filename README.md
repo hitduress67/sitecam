@@ -50,7 +50,7 @@ under [Signing](#signing) first (backup, uninstall, install,
 restore), or Android will refuse the update. Common install and
 update problems are covered in [docs/FAQ.md](docs/FAQ.md).
 
-Honest status: 1.6.0 is verified by 113 Rust core tests, Java compile
+Honest status: 1.7.0 is verified by 113 Rust core tests, Java compile
 checks, a clean APK build and CI, plus repeated fault-hunt audits.
 The camera was reworked in 1.4.0 from real Galaxy S23 FE testing of
 1.3.0, but 1.5.0 itself has **not yet had a full real-device pass**
@@ -58,7 +58,7 @@ The camera was reworked in 1.4.0 from real Galaxy S23 FE testing of
 uploads, notifications, biometric unlock). Screenshots will be added
 once that pass is done; placeholder images would not be honest.
 
-## What it does (1.6.0)
+## What it does (1.7.0)
 
 - **Stay-in-camera capture** (1.4.0, hardened 1.5.0): shoot photo
   after photo without leaving the camera — captures finalise

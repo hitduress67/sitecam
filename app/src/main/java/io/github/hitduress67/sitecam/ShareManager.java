@@ -25,7 +25,14 @@ final class ShareManager {
             "This link points at your own server. It will only open "
                     + "for the recipient if your server lets them in "
                     + "(public/shared folder or their own login) — "
-                    + "SiteCam has no cloud to host it for you.";
+                    + "SiteCam has no cloud to host it for you. "
+                    + "The link does not expire and SiteCam cannot "
+                    + "revoke it: anyone who has it can keep opening "
+                    + "it while your server allows. To cut access, "
+                    + "remove or rename the file/folder on your "
+                    + "server, or change its sharing there — "
+                    + "sharing the same file again reuses the same "
+                    + "link.";
 
     private static ServerSettings requireServer(Context context)
             throws Exception {
@@ -72,8 +79,28 @@ final class ShareManager {
         options.put("include_transcripts", false);
         options.put("branding",
                 BrandingSettings.load(context).toJson(context, true));
-        String html = Native.reportHtmlOptions(project.toString(),
-                options.toString());
+        // GPS disclosure control: with share GPS off, hand the
+        // renderer a copy with coordinates removed so captions
+        // show date/time only. The stored project is untouched.
+        // Honest limit: a stamped photo may still show coordinates
+        // burned into the image; that is the stamp-format choice,
+        // and the activity log records which mode was shared.
+        JSONObject renderProject = project;
+        if (!settings.shareGps()) {
+            renderProject = new JSONObject(project.toString());
+            JSONArray caps = renderProject.optJSONArray("captures");
+            if (caps != null) {
+                for (int i = 0; i < caps.length(); i++) {
+                    JSONObject c = caps.optJSONObject(i);
+                    if (c != null) {
+                        c.put("latitude", JSONObject.NULL);
+                        c.put("longitude", JSONObject.NULL);
+                    }
+                }
+            }
+        }
+        String html = Native.reportHtmlOptions(
+                renderProject.toString(), options.toString());
         requireHtml(html, "client update");
         // Upload ONLY the files the page actually references
         // (display file per capture + signoff signatures).
@@ -157,18 +184,68 @@ final class ShareManager {
                     + "restore the project first.");
         }
         for (String[] upload : toUpload) {
-            Uploader.putKey(settings, upload[0],
-                    ProjectStore.childFile(dir, upload[1]));
+            try {
+                Uploader.putKey(settings, upload[0],
+                        ProjectStore.childFile(dir, upload[1]));
+            } catch (Exception e) {
+                throw new Exception("Uploading " + upload[1]
+                        + " for the client page failed: "
+                        + Uploader.friendly(e)
+                        + " The page was not shared; files already "
+                        + "uploaded stay on your server. Fix the "
+                        + "problem and share again.");
+            }
         }
-        html = rewriteSrcs(html, rewrites);
+        html = polishClientPage(rewriteSrcs(html, rewrites));
         File page = new File(dir, "client-update.html");
         ProjectStore.writeText(page, html);
         String key = SyncEngine.projectSegment(projectName)
                 + "/client-update.html";
-        Uploader.putKey(settings, key, page);
+        try {
+            Uploader.putKey(settings, key, page);
+        } catch (Exception e) {
+            throw new Exception("Uploading the client page failed: "
+                    + Uploader.friendly(e)
+                    + " Nothing was shared yet — fix the problem "
+                    + "and share again.");
+        }
         ActivityLog.log(context, projectId, "share",
-                "Client update page uploaded to your server", "");
+                "Client update page uploaded to your server"
+                        + (settings.shareGps()
+                                ? " (GPS coordinates included)"
+                                : " (GPS coordinates left out of "
+                                        + "captions)"), "");
         return url(settings, key);
+    }
+
+    /**
+     * Client-page polish applied to the generated HTML only:
+     * keep the page out of search indexes, do not leak its URL
+     * as a referrer, lazy-load photos, and do not make the
+     * client's phone fetch metadata for every (possibly huge)
+     * video before they tap play. A footer states the
+     * no-expiry reality on the page itself.
+     */
+    private static String polishClientPage(String html) {
+        String out = html.replaceFirst("(?i)<head>",
+                "<head><meta name=\"robots\" "
+                        + "content=\"noindex,nofollow\">"
+                        + "<meta name=\"referrer\" "
+                        + "content=\"no-referrer\">");
+        out = out.replace("<img src=",
+                "<img loading=\"lazy\" decoding=\"async\" src=");
+        out = out.replace("preload=\"metadata\"",
+                "preload=\"none\" playsinline");
+        String footer = "<p class=\"meta\">Shared from the "
+                + "owner's own server via SiteCam. This link does "
+                + "not expire automatically — ask the sender if "
+                + "you need it taken down.</p>";
+        int bodyEnd = out.lastIndexOf("</body>");
+        if (bodyEnd >= 0) {
+            out = out.substring(0, bodyEnd) + footer
+                    + out.substring(bodyEnd);
+        }
+        return out;
     }
 
     /** Basename of a stored name, matching the Rust report refs. */
@@ -270,7 +347,15 @@ final class ShareManager {
                         display.getName(), display)
                 || Boolean.FALSE.equals(
                         Uploader.existsKey(settings, key))) {
-            Uploader.putKey(settings, key, display);
+            try {
+                Uploader.putKey(settings, key, display);
+            } catch (Exception e) {
+                throw new Exception("Uploading " + display.getName()
+                        + " for sharing failed: "
+                        + Uploader.friendly(e)
+                        + " No link was shared — fix the problem "
+                        + "and try again.");
+            }
         }
         ActivityLog.log(context, projectId, "share",
                 "Shared a link to " + display.getName(),
@@ -300,7 +385,14 @@ final class ShareManager {
         }
         String key = SyncEngine.projectSegment(project.optString("name"))
                 + "/" + file.getName();
-        Uploader.putKey(settings, key, file);
+        try {
+            Uploader.putKey(settings, key, file);
+        } catch (Exception e) {
+            throw new Exception("Uploading " + file.getName()
+                    + " for sharing failed: " + Uploader.friendly(e)
+                    + " No link was shared — fix the problem and "
+                    + "try again.");
+        }
         ActivityLog.log(context, projectId, "share",
                 "Shared a link to " + file.getName(), "");
         return url(settings, key);
@@ -312,18 +404,51 @@ final class ShareManager {
         ServerSettings settings = requireServer(context);
         JSONObject project = ProjectStore.load(context, projectId);
         if (project == null) throw new Exception("Project not found.");
-        return url(settings,
-                SyncEngine.projectSegment(project.optString("name")) + "/");
+        String segment = SyncEngine.projectSegment(
+                project.optString("name"));
+        // Do not hand out a link to a folder that is not on the
+        // server yet (never uploaded/synced): the recipient gets
+        // a 404 and the sender hears about it from the client.
+        // HTTPS-PUT endpoints cannot be listed, and an
+        // inconclusive check (server refuses listing) still
+        // returns the link rather than blocking the share.
+        if (!ServerSettings.TYPE_HTTPS.equals(settings.type)) {
+            boolean missing = false;
+            try {
+                JSONArray entries = Uploader.list(settings,
+                        segment + "/", true);
+                // Any entry counts, including date subfolders:
+                // auto-upload puts captures in <Project>/<date>/,
+                // so the root may hold only folders.
+                missing = entries.length() == 0
+                        && ServerSettings.TYPE_S3.equals(settings.type);
+            } catch (Uploader.HttpException e) {
+                missing = e.code == 404;
+            } catch (Exception e) {
+                // Offline / listing refused: inconclusive, share
+                // the link rather than block on the check itself.
+            }
+            if (missing) {
+                throw new Exception("Nothing for this project is "
+                        + "on your server yet, so a folder link "
+                        + "would not open. Upload or sync the "
+                        + "project first, then share.");
+            }
+        }
+        return url(settings, segment + "/");
     }
 
-    /** Share-sheet intent carrying the link plus the honesty note. */
+    /** Share-sheet intent carrying title + link for the recipient. */
     static Intent shareIntent(String title, String link) {
         Intent send = new Intent(Intent.ACTION_SEND);
         send.setType("text/plain");
         send.putExtra(Intent.EXTRA_SUBJECT, title);
         send.putExtra(Intent.EXTRA_TITLE, title);
-        send.putExtra(Intent.EXTRA_TEXT,
-                title + "\n" + link + "\n\n" + HONESTY);
+        // The recipient gets the title and link only. HONESTY is
+        // for the sender (shown in the dialog before sharing);
+        // sending the server-configuration lecture to the client
+        // was confusing and disclosed how the sender hosts files.
+        send.putExtra(Intent.EXTRA_TEXT, title + "\n" + link);
         // Some targets read the shared text from ClipData when
         // EXTRA_TEXT is present but empty-looking; provide both.
         send.setClipData(android.content.ClipData.newPlainText(

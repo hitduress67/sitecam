@@ -42,6 +42,20 @@ final class ServerSettings {
     boolean wifiOnly = true;
     /** Two-way sync a project when it is opened (0.5.0). */
     boolean autoSync;
+    /**
+     * Include exact GPS coordinates in client-facing share pages
+     * (captions). Null = untouched by the caller: collectSettings
+     * in the UI builds a fresh object, so save() must preserve the
+     * stored value instead of resetting it. Default (never set)
+     * is true, matching pre-control behaviour. Note the stamped
+     * copy of a photo may still show coordinates burned into the
+     * image itself; ShareManager says so where it applies this.
+     */
+    Boolean shareIncludeGps;
+
+    boolean shareGps() {
+        return shareIncludeGps == null || shareIncludeGps;
+    }
 
     /** True when the stored secret could not be decrypted (e.g.
      *  the KeyStore key was invalidated). Saving must then not
@@ -70,6 +84,13 @@ final class ServerSettings {
                 || username.contains("\n")
                 || username.contains("\r")) {
             return false;
+        }
+        // Whitespace/control characters in the endpoint (a pasted
+        // address with a stray space) parse as a "host" yet fail
+        // every request with a malformed-URL error.
+        for (int i = 0; i < endpoint.length(); i++) {
+            char c = endpoint.charAt(i);
+            if (c <= ' ' || c == 0x7f) return false;
         }
         try {
             // URL, not URI: URI.getHost() is null for underscore
@@ -269,10 +290,75 @@ final class ServerSettings {
         if (!isConfigured()) return "No server configured — captures stay on this phone.";
         String kind = TYPE_S3.equals(type) ? "S3-compatible"
                 : TYPE_HTTPS.equals(type) ? "HTTPS PUT" : "WebDAV";
+        String hint = endpointHint();
         return kind + " · " + endpoint + (TYPE_S3.equals(type) ? "/" + bucket : "")
                 + (autoUpload ? " · auto-upload on" + (wifiOnly ? " (Wi-Fi only)" : "")
                               : " · auto-upload off")
-                + (autoSync ? " · auto-sync on" : "");
+                + (autoSync ? " · auto-sync on" : "")
+                + (hint.isEmpty() ? "" : " — check: " + hint);
+    }
+
+    /**
+     * Plain-English warning for endpoint shapes that are almost
+     * certainly a paste mistake, or "" when nothing looks off.
+     * These configurations "save" fine and then fail every upload
+     * with a bare HTTP code; naming the likely mistake where the
+     * settings are shown (describe/test) is the next action.
+     */
+    String endpointHint() {
+        if (endpoint.isEmpty()) return "";
+        String lower = endpoint.toLowerCase(java.util.Locale.US);
+        String path = "";
+        int schemeAt = lower.indexOf("://");
+        if (schemeAt >= 0) {
+            int slash = lower.indexOf('/', schemeAt + 3);
+            if (slash >= 0) path = lower.substring(slash);
+        }
+        if (TYPE_WEBDAV.equals(type)) {
+            if (!path.contains("/dav/")
+                    && (path.contains("/s/")
+                            || path.endsWith("/login")
+                            || path.contains("/index.php/apps/")
+                            || path.contains("/apps/files"))) {
+                return "this looks like a Nextcloud web/share "
+                        + "address, not WebDAV. Use "
+                        + "https://your-server/remote.php/dav/files/"
+                        + "YOUR-USERNAME instead.";
+            }
+            if (path.isEmpty() && (lower.contains("nextcloud")
+                    || lower.contains("owncloud"))) {
+                return "Nextcloud needs the WebDAV path: add "
+                        + "/remote.php/dav/files/YOUR-USERNAME "
+                        + "to the address.";
+            }
+        }
+        if (TYPE_S3.equals(type)) {
+            if (lower.contains(":9001")) {
+                return "port 9001 is usually the MinIO web "
+                        + "console; the S3 API is normally port "
+                        + "9000.";
+            }
+            if (!bucket.isEmpty() && !s3VirtualHost()
+                    && path.endsWith("/" + bucket.toLowerCase(
+                            java.util.Locale.US))) {
+                return "the address already ends with the bucket "
+                        + "name, so uploads would go to "
+                        + bucket + "/" + bucket + "/… — remove "
+                        + "it from the address or the bucket field.";
+            }
+            // Backblaze B2 region is in the host name and must
+            // match the region field or signing fails.
+            java.util.regex.Matcher b2 = java.util.regex.Pattern
+                    .compile("s3\\.([a-z0-9-]+)\\.backblazeb2\\.com")
+                    .matcher(lower);
+            if (b2.find() && !b2.group(1).equals(
+                    region.toLowerCase(java.util.Locale.US))) {
+                return "the Backblaze address says region "
+                        + b2.group(1) + " but the region field "
+                        + "says " + region + " — make them match.";
+            }
+        }
+        return "";
     }
 
     /**
@@ -299,6 +385,7 @@ final class ServerSettings {
         s.autoUpload = prefs.getBoolean("auto_upload", false);
         s.wifiOnly = prefs.getBoolean("wifi_only", true);
         s.autoSync = prefs.getBoolean("auto_sync", false);
+        s.shareIncludeGps = prefs.getBoolean("share_include_gps", true);
         s.storedSecretEnc = prefs.getString("secret_enc", "");
         s.secret = decrypt(s.storedSecretEnc);
         s.secretUnreadable = !s.storedSecretEnc.isEmpty()
@@ -324,7 +411,8 @@ final class ServerSettings {
         // can never be sent in a header. Only the ends are
         // stripped: spaces inside a password are the user's.
         if (secret != null) {
-            secret = secret.replaceAll("[\\r\\n]+$", "");
+            secret = secret.replaceAll("^[\\r\\n]+", "")
+                    .replaceAll("[\\r\\n]+$", "");
         }
         String secretEnc;
         if (secret == null || secret.isEmpty()) {
@@ -335,6 +423,12 @@ final class ServerSettings {
             secretEnc = encrypt(secret);
             if (secretEnc.isEmpty()) return false;
         }
+        // Preserve the GPS-share choice when the caller did not
+        // touch it (fresh settings object from the UI form).
+        boolean gps = shareIncludeGps != null ? shareIncludeGps
+                : context.getSharedPreferences(PREFS,
+                        Context.MODE_PRIVATE)
+                        .getBoolean("share_include_gps", true);
         boolean ok = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
                 .putString("type", type)
                 .putString("endpoint", endpoint)
@@ -344,6 +438,7 @@ final class ServerSettings {
                 .putBoolean("auto_upload", autoUpload)
                 .putBoolean("wifi_only", wifiOnly)
                 .putBoolean("auto_sync", autoSync)
+                .putBoolean("share_include_gps", gps)
                 .putString("secret_enc", secretEnc)
                 .commit();
         if (ok) {

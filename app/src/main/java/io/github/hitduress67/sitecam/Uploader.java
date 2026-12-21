@@ -135,6 +135,7 @@ final class Uploader {
             boolean removed = deleteKey(settings, key);
             String kind = ServerSettings.TYPE_S3.equals(settings.type)
                     ? "bucket" : "folder";
+            String hint = settings.endpointHint();
             return "Connected — test file written to your " + kind
                     + (removed ? " and removed again."
                             : ", but it could not be deleted; "
@@ -144,7 +145,8 @@ final class Uploader {
                             ? " Warning: this endpoint is plain http, so "
                                     + "credentials and photos travel "
                                     + "unencrypted."
-                            : "");
+                            : "")
+                    + (hint.isEmpty() ? "" : " Check: " + hint);
         } catch (HttpException e) {
             if (e.code == 401 || e.code == 403) {
                 return "Server reached, but access was denied (HTTP "
@@ -161,12 +163,28 @@ final class Uploader {
                         + (ServerSettings.TYPE_S3.equals(settings.type)
                                 ? " and bucket name." : " path.");
             }
-            return "Server answered: " + e.getMessage();
+            if (e.code == 405 || e.code == 501) {
+                return "Server reached, but it refused the upload "
+                        + "(HTTP " + e.code + ") — this address "
+                        + "probably is not a WebDAV/S3 upload "
+                        + "address. For Nextcloud use "
+                        + "…/remote.php/dav/files/YOUR-USERNAME; "
+                        + "check the server type matches too."
+                        + hintSuffix(settings);
+            }
+            return "Server reached but refused the test file: "
+                    + e.getMessage() + hintSuffix(settings);
         } catch (Exception e) {
-            return "Could not reach server: " + friendly(e);
+            return "Could not reach server: " + friendly(e)
+                    + hintSuffix(settings);
         } finally {
             if (probe != null) probe.delete();
         }
+    }
+
+    private static String hintSuffix(ServerSettings settings) {
+        String hint = settings.endpointHint();
+        return hint.isEmpty() ? "" : " Check: " + hint;
     }
 
     // ---------- request plumbing (redirects, auth, errors) ----------
@@ -209,6 +227,22 @@ final class Uploader {
         URL origin = new URL(url);
         for (int hop = 0; ; hop++) {
             HttpURLConnection conn = open(currentUrl, currentMethod);
+            if (currentBody != null && currentBody.length > 0) {
+                // The read timeout also bounds waiting for the
+                // response AFTER the body is sent. Servers do
+                // real work then (Nextcloud checksum/preview/
+                // locking, S3 multipart assembly): 60 s was too
+                // short for a large video, so the upload timed
+                // out, retried from zero, and could duplicate.
+                // Scale with size, capped at 15 minutes. The
+                // write-stall watchdog still bounds a dead
+                // connection during the body itself.
+                long scaled = 60_000L
+                        + currentBody.length / (2L * 1024 * 1024)
+                                * 1000L;
+                conn.setReadTimeout((int) Math.min(
+                        15L * 60 * 1000, scaled));
+            }
             if (headers != null) {
                 for (java.util.Map.Entry<String, String> h
                         : headers.entrySet()) {
@@ -367,10 +401,12 @@ final class Uploader {
         // multipart below. Upgrade if a generic DAV chunking
         // standard appears.
         if (ServerSettings.TYPE_S3.equals(settings.type)
-                && file.length() > MULTIPART_THRESHOLD_BYTES) {
-            putKeyS3Multipart(settings, key, file);
+                && file.length() > MULTIPART_THRESHOLD_BYTES
+                && putKeyS3Multipart(settings, key, file)) {
             return;
         }
+        // Multipart not offered by this provider: fall through to
+        // a single PUT (still valid up to the 5 GB object cap).
         String payloadHash = null;
         if (ServerSettings.TYPE_S3.equals(settings.type)) {
             try {
@@ -410,21 +446,38 @@ final class Uploader {
         }
     }
 
-    // Single-PUT S3 objects cap at 5 GB; multipart is only used
-    // above a threshold single PUT cannot cross, so ordinary
-    // captures keep the well-tested single-request path.
+    // Single-PUT S3 objects cap at 5 GB. Multipart above 128 MB
+    // (a long video) so a dropped connection retries one 16 MB
+    // part instead of restarting the whole file from zero on
+    // site Wi-Fi; ordinary captures keep the single-request path.
+    // Providers that refuse multipart initiation fall back to a
+    // single PUT. shortcut: the upload id is not persisted, so
+    // process death mid-multipart orphans parts server-side
+    // (bucket lifecycle rules can reap them) and restarts.
     private static final long MULTIPART_THRESHOLD_BYTES =
-            4_500_000_000L;
+            128L * 1024 * 1024;
     private static final long MULTIPART_PART_BYTES =
-            64L * 1024 * 1024;
+            16L * 1024 * 1024;
 
-    private static void putKeyS3Multipart(ServerSettings settings,
+    /** False only when the provider refuses multipart outright. */
+    private static boolean putKeyS3Multipart(ServerSettings settings,
                                           String key, File file)
             throws IOException {
         String base = urlForKey(settings, key);
         String emptyHash = Native.sha256Hex(new byte[0]);
+        // The object's Content-Type is fixed at initiation;
+        // without it a shared video downloads instead of playing
+        // in the client's browser.
+        java.util.Map<String, String> initHeaders =
+                new java.util.HashMap<>();
+        initHeaders.put("Content-Type", contentType(file.getName()));
         Response init = request(settings, "POST", base + "?uploads=",
-                (Body) null, emptyHash, "uploads=", null);
+                (Body) null, emptyHash, "uploads=", initHeaders);
+        if (init.code == 400 || init.code == 405
+                || init.code == 501) {
+            init.conn.disconnect();
+            return false;
+        }
         if (init.code < 200 || init.code >= 300) {
             throw httpError(init, "S3 multipart start", settings);
         }
@@ -473,8 +526,12 @@ final class Uploader {
             if (doneXml.contains("<Error>")) {
                 String code = xmlTag(doneXml, "Code");
                 throw new IOException("S3 multipart complete failed"
-                        + (code == null ? "" : ": " + code));
+                        + (code == null ? "" : ": " + code)
+                        + " — it will retry; if it keeps failing, "
+                        + "check the bucket permissions for "
+                        + "multipart uploads.");
             }
+            return true;
         } catch (IOException e) {
             // Best-effort abort so orphaned parts do not bill /
             // fill the bucket; the original error is the report.
@@ -1136,12 +1193,27 @@ final class Uploader {
             try {
                 retryAfterMs = Long.parseLong(retryAfter.trim()) * 1000L;
             } catch (Exception ignored) {
-                // HTTP-date form: the queue's own backoff applies.
+                // HTTP-date form (some Nextcloud/proxy setups):
+                // parse it instead of ignoring the server's ask.
+                try {
+                    SimpleDateFormat httpDate = new SimpleDateFormat(
+                            "EEE, dd MMM yyyy HH:mm:ss 'GMT'",
+                            Locale.US);
+                    httpDate.setTimeZone(
+                            TimeZone.getTimeZone("GMT"));
+                    long at = httpDate.parse(retryAfter.trim())
+                            .getTime();
+                    retryAfterMs = Math.max(0,
+                            at - System.currentTimeMillis());
+                } catch (Exception ignoredToo) {
+                    // Queue's own backoff applies.
+                }
             }
         }
         response.conn.disconnect();
         String text = what + " failed: HTTP " + response.code
-                + authHint(response.code) + detail;
+                + authHint(response.code) + detail
+                + serverCodeHint(detail);
         if (settings != null && settings.secret != null
                 && settings.secret.length() >= 4) {
             // (A 1-3 character "secret" would redact half the
@@ -1167,16 +1239,92 @@ final class Uploader {
         return new HttpException(text, response.code, retryAfterMs);
     }
 
+    /** Plain-English next action for an HTTP status. */
     private static String authHint(int code) {
-        if (code == 401 || code == 403) return " — check credentials";
-        if (code == 404) return " — check endpoint/bucket";
-        if (code == 409) return " — parent folder missing on the server";
-        if (code == 413) return " — file too large for this server";
-        if (code == 423) return " — file is locked on the server";
-        if (code == 429 || code == 503) {
-            return " — server busy, will retry";
+        switch (code) {
+            case 400:
+                return " — the server rejected the request; check "
+                        + "the endpoint address and server type";
+            case 401:
+                return " — sign-in was refused; check the username "
+                        + "and password/access key (Nextcloud: use "
+                        + "an app password if two-factor is on)";
+            case 403:
+                return " — access denied; check the credentials "
+                        + "and that this account may write there "
+                        + "(bucket policy / folder permissions)";
+            case 404:
+                return " — not found; check the endpoint address "
+                        + "and bucket/folder name";
+            case 405:
+            case 501:
+                return " — this address does not accept uploads; "
+                        + "check it is a WebDAV/S3 address, not a "
+                        + "web page or share link";
+            case 409:
+                return " — parent folder missing on the server; "
+                        + "it will be recreated on retry";
+            case 411:
+            case 412:
+                return " — the server refused the upload format; "
+                        + "check any proxy in front of it";
+            case 413:
+                return " — file too large for this server; raise "
+                        + "its upload limit (Nextcloud/PHP "
+                        + "upload_max_filesize, proxy "
+                        + "client_max_body_size) or shorten the video";
+            case 423:
+                return " — file is locked on the server (another "
+                        + "upload or the Nextcloud desktop client); "
+                        + "it will retry";
+            case 429:
+            case 503:
+                return " — server busy; it will retry";
+            case 500:
+            case 502:
+            case 504:
+                return " — server error; check the server is "
+                        + "running and its logs, it will retry";
+            case 507:
+                return " — server storage/quota full; free space "
+                        + "on the server";
+            default:
+                return "";
         }
-        if (code == 507) return " — server storage full";
+    }
+
+    /** Next action for well-known S3/MinIO error codes. */
+    private static String serverCodeHint(String detail) {
+        if (detail == null) return "";
+        if (detail.contains("SignatureDoesNotMatch")) {
+            return " — usually a wrong secret key, wrong region, "
+                    + "or this phone's clock is wrong; check all "
+                    + "three";
+        }
+        if (detail.contains("RequestTimeTooSkewed")) {
+            return " — this phone's clock disagrees with the "
+                    + "server; set date/time to automatic";
+        }
+        if (detail.contains("InvalidAccessKeyId")
+                || detail.contains("InvalidClientTokenId")) {
+            return " — the access key was not recognised; check "
+                    + "it was copied whole";
+        }
+        if (detail.contains("NoSuchBucket")) {
+            return " — that bucket does not exist; create it on "
+                    + "the server or fix the bucket name";
+        }
+        if (detail.contains("EntityTooLarge")) {
+            return " — the file exceeds this server's object "
+                    + "size limit";
+        }
+        if (detail.contains("SlowDown")) {
+            return " — the server is throttling; it will retry";
+        }
+        if (detail.contains("AccessDenied")) {
+            return " — the key is valid but not allowed here; "
+                    + "check the bucket policy/permissions";
+        }
         return "";
     }
 
@@ -1196,11 +1344,25 @@ final class Uploader {
                     + "that you are on the right network";
         }
         if (e instanceof java.net.SocketTimeoutException) {
-            return "server did not answer in time — it will retry";
+            return "server did not answer in time — check it is "
+                    + "running and reachable; it will retry";
+        }
+        if (e instanceof javax.net.ssl.SSLHandshakeException) {
+            return "the server's TLS certificate was not accepted "
+                    + "(expired, self-signed, or for another name) "
+                    + "— fix the certificate; SiteCam will not "
+                    + "send credentials to an unverified server";
         }
         if (e instanceof javax.net.ssl.SSLException) {
             return "TLS/certificate problem — check the endpoint is "
                     + "https with a valid certificate";
+        }
+        if (e instanceof java.net.SocketException) {
+            return "connection dropped mid-transfer — check "
+                    + "Wi-Fi/the server; it will retry";
+        }
+        if (e instanceof java.io.InterruptedIOException) {
+            return "transfer timed out — it will retry";
         }
         if (e instanceof java.net.MalformedURLException) {
             return "the endpoint address is not a valid URL — it "

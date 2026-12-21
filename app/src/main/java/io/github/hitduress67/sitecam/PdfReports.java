@@ -27,6 +27,13 @@ import java.util.Set;
  * (A4, paginated, branded header, downsampled images embedded).
  * Capture filtering is decided by the Rust core
  * (Native.reportCaptureIds) so PDF and HTML agree.
+ *
+ * Report presets (below) are the gallery the report dialog
+ * should offer: each preset is a plain-English name and
+ * description over the core's three templates
+ * (standard/client/detailed) plus section choices, expressed as
+ * the same options JSON the core already understands — so a
+ * preset works identically for PDF and HTML with no core change.
  */
 final class PdfReports {
     private static final int PAGE_W = 595;   // A4 at 72dpi
@@ -66,6 +73,161 @@ final class PdfReports {
     }
 
     private PdfReports() {}
+
+    // ---------- report template presets (gallery) ----------
+
+    /**
+     * Built-in report presets for a gallery picker. Each entry:
+     * {id, name, description, options:{template, include_*}}.
+     * The options object is ready to merge into a report run
+     * (see applyPreset); date/tag/branding stay the caller's.
+     * Order is the order a gallery should show them: the common
+     * client-facing one first.
+     */
+    static JSONArray reportPresets() {
+        JSONArray presets = new JSONArray();
+        try {
+            presets.put(preset("client-progress",
+                    "Client progress update",
+                    "Short, friendly summary for the client: "
+                            + "photos, checklist and forms. No "
+                            + "hashes, codes, transcripts or "
+                            + "activity log.",
+                    "client", true, true, false, true, true,
+                    true, false));
+            presets.put(preset("standard-record",
+                    "Standard site record",
+                    "The everyday record: everything ticked in "
+                            + "the report options, with capture "
+                            + "details but no file hashes.",
+                    "standard", true, true, true, true, true,
+                    true, true));
+            presets.put(preset("detailed-evidence",
+                    "Detailed evidence pack",
+                    "Everything, plus walkthroughs, document "
+                            + "text and SHA-256 hashes — for "
+                            + "disputes, handovers and audits.",
+                    "detailed", true, true, true, true, true,
+                    true, true));
+            presets.put(preset("photos-only",
+                    "Photos only",
+                    "Just the captures and their notes/tags — "
+                            + "no checklist, forms or sign-off. "
+                            + "Good for a quick visual update.",
+                    "standard", false, false, false, false,
+                    false, false, false));
+            presets.put(preset("forms-signoff",
+                    "Forms & sign-off pack",
+                    "Checklist, completed forms and signatures "
+                            + "with the photos. No transcripts or "
+                            + "activity log.",
+                    "standard", true, false, false, true, true,
+                    false, false));
+            presets.put(preset("before-after",
+                    "Before / after showcase",
+                    "Before-and-after pairs front and centre "
+                            + "with the captures; no forms, "
+                            + "transcripts or activity log.",
+                    "client", false, true, false, false, false,
+                    true, false));
+        } catch (Exception ignored) {
+            // Static data; cannot fail in practice.
+        }
+        return presets;
+    }
+
+    private static JSONObject preset(String id, String name,
+            String description, String template,
+            boolean checklist, boolean pairs, boolean transcripts,
+            boolean forms, boolean signoff, boolean comments,
+            boolean activity) throws Exception {
+        JSONObject options = new JSONObject();
+        options.put("template", template);
+        options.put("include_checklist", checklist);
+        options.put("include_pairs", pairs);
+        options.put("include_transcripts", transcripts);
+        options.put("include_forms", forms);
+        options.put("include_signoff", signoff);
+        options.put("include_comments", comments);
+        options.put("include_activity", activity);
+        JSONObject preset = new JSONObject();
+        preset.put("id", id);
+        preset.put("name", name);
+        preset.put("description", description);
+        preset.put("options", options);
+        return preset;
+    }
+
+    /** One preset by id, or null. */
+    static JSONObject reportPreset(String presetId) {
+        if (presetId == null) return null;
+        JSONArray presets = reportPresets();
+        for (int i = 0; i < presets.length(); i++) {
+            JSONObject preset = presets.optJSONObject(i);
+            if (preset != null && presetId.equals(
+                    preset.optString("id"))) {
+                return preset;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Apply a preset to report options being built: sets the
+     * core template + section toggles and records preset_id /
+     * preset_name so the finished document can say which style
+     * was used in plain English. Date/tag/branding already in
+     * the options are left alone. Unknown id = options returned
+     * unchanged (never a half-applied preset).
+     */
+    static JSONObject applyPreset(JSONObject options,
+                                  String presetId) {
+        JSONObject preset = reportPreset(presetId);
+        if (preset == null || options == null) return options;
+        try {
+            JSONObject presetOptions =
+                    preset.optJSONObject("options");
+            java.util.Iterator<String> keys =
+                    presetOptions.keys();
+            while (keys.hasNext()) {
+                String key = keys.next();
+                options.put(key, presetOptions.opt(key));
+            }
+            options.put("preset_id", preset.optString("id"));
+            options.put("preset_name", preset.optString("name"));
+        } catch (Exception ignored) {
+            // Options object is caller-owned JSON; a put failure
+            // here leaves the previous values, still valid.
+        }
+        return options;
+    }
+
+    /** Plain-English name for a core report template value. */
+    static String reportTemplateLabel(String template) {
+        String t = template == null ? ""
+                : template.trim().toLowerCase(java.util.Locale.US);
+        switch (t) {
+            case "client": return "Client progress update";
+            case "detailed": return "Detailed evidence pack";
+            default: return "Standard site record";
+        }
+    }
+
+    /** Style line for a finished report: the preset's name when
+     *  one was applied, else the plain template name. Never the
+     *  raw core value ("standard template" meant nothing). */
+    private static String reportStyleLabel(JSONObject options,
+                                           String template) {
+        String presetName = options == null ? ""
+                : options.optString("preset_name")
+                        .replaceAll("[\\u0000-\\u001F\\u007F]+",
+                                " ").trim();
+        if (presetName.length() > 80) {
+            presetName = presetName.substring(0, 80).trim();
+        }
+        return presetName.isEmpty()
+                ? reportTemplateLabel(template) : presetName;
+    }
 
     // ---------- paginated canvas ----------
 
@@ -384,6 +546,11 @@ final class PdfReports {
             JSONObject project, JSONObject options, Progress progress,
             java.util.concurrent.atomic.AtomicBoolean cancel)
             throws Exception {
+        if (project == null) {
+            throw new Exception("Project not found — the report "
+                    + "was not created.");
+        }
+        if (options == null) options = new JSONObject();
         String projectId = project.optString("id");
         String template = options.optString("template", "standard")
                 .trim().toLowerCase(java.util.Locale.US);
@@ -445,7 +612,7 @@ final class PdfReports {
         pager.small("Created " + dateOf(project.optLong("created_at"))
                 + " · " + captures.size() + " of "
                 + (all == null ? 0 : all.length()) + " capture(s) · "
-                + template + " template");
+                + reportStyleLabel(options, template));
         int omittedCaptures = Math.max(0,
                 captures.size() - MAX_CAPTURES_RENDERED);
         // Summary first: a client/standard reader gets the state
@@ -869,6 +1036,10 @@ final class PdfReports {
             JSONObject project, JSONObject invoice,
             java.util.concurrent.atomic.AtomicBoolean cancel)
             throws Exception {
+        if (project == null || invoice == null) {
+            throw new Exception("Document not found — the PDF "
+                    + "was not created.");
+        }
         String projectId = project.optString("id");
         BrandingSettings branding = BrandingSettings.load(context);
         String title = ("estimate".equals(invoice.optString("kind"))
@@ -887,20 +1058,37 @@ final class PdfReports {
         Pager pager = new Pager(context, branding, title, cancel);
         try {
         checkCancelled(cancel);
-        String currency = invoice.optString("currency", "£").trim();
+        // Whitespace/newlines or a long "symbol" from an imported
+        // document would wreck the table's right-aligned money
+        // columns; core validation caps it at 8 chars, mirror
+        // that here so rendering is safe even if called direct.
+        String currency = invoice.optString("currency", "£")
+                .replaceAll("\\s+", "");
         if (currency.isEmpty()) currency = "£";
+        if (currency.length() > 8) {
+            currency = currency.substring(0, 8);
+        }
+        boolean estimate =
+                "estimate".equals(invoice.optString("kind"));
+        String status = invoice.optString("status", "draft")
+                .trim().toLowerCase(java.util.Locale.US);
 
         pager.para("Project: " + project.optString("name")
-                + " · Status: " + invoice.optString("status", "draft"));
+                + " · Status: " + invoiceStatusLabel(status,
+                        estimate));
         if (!invoice.optString("client").trim().isEmpty()) {
             pager.para("Client: " + invoice.optString("client").trim());
         }
         if (!project.optString("address").trim().isEmpty()) {
             pager.small(project.optString("address").trim());
         }
+        String dueDate = invoice.optString("due_date").trim();
         pager.small("Issued: " + invoice.optString("issue_date")
-                + (invoice.optString("due_date").trim().isEmpty() ? ""
-                        : " · Due: " + invoice.optString("due_date")));
+                + (dueDate.isEmpty() ? ""
+                        : " · " + (estimate ? "Valid until: "
+                                : "Payment due: ") + dueDate
+                                + overdueNote(status, estimate,
+                                        dueDate)));
         pager.y += 8;
 
         // Table: description | qty | unit | amount (right aligned).
@@ -952,7 +1140,8 @@ final class PdfReports {
                                 .valueOf(Long.MIN_VALUE)) < 0
                         ? Long.MIN_VALUE : lineTotalBig.longValue();
                 Paint p = Pager.paint(12, false, Color.rgb(0x22, 0x22, 0x22));
-                String desc = item.optString("description");
+                String desc = item.optString("description").trim();
+                if (desc.isEmpty()) desc = "(no description)";
                 List<String> lines = wrap(p, desc, 290);
                 float top = -1;
                 for (String line : lines) {
@@ -1010,8 +1199,22 @@ final class PdfReports {
         totalLine(pager, "Total",
                 Native.formatMoney(totals.optLong("total_minor"), currency), true);
 
+        // The one number the reader came for, in words, with
+        // what happens next — a bare totals table left clients
+        // guessing whether anything was owed yet.
+        pager.y += 6;
+        pager.ensure(30);
+        Paint duePaint = Pager.paint(14, true, Color.BLACK);
+        String dueLine = amountDueLine(status, estimate,
+                Native.formatMoney(totals.optLong("total_minor"),
+                        currency), dueDate);
+        pager.canvas.drawText(
+                Pager.ellipsize(duePaint, dueLine, CONTENT_W),
+                MARGIN, pager.y, duePaint);
+        pager.y += 22;
+
         if (!invoice.optString("notes").trim().isEmpty()) {
-            pager.y += 8;
+            pager.heading("Notes");
             pager.para(invoice.optString("notes").trim());
         }
         if (!invoice.optString("bank_details").trim().isEmpty()) {
@@ -1036,6 +1239,66 @@ final class PdfReports {
         return file;
         } finally {
             pager.close();
+        }
+    }
+
+    /** Plain-English document status for the PDF. Estimates
+     *  are "accepted", invoices are "paid" — say which. */
+    static String invoiceStatusLabel(String status,
+                                     boolean estimate) {
+        String s = status == null ? ""
+                : status.trim().toLowerCase(java.util.Locale.US);
+        switch (s) {
+            case "sent":
+                return estimate ? "Sent — awaiting acceptance"
+                        : "Sent — awaiting payment";
+            case "paid": return "Paid";
+            case "accepted": return "Accepted";
+            default: return "Draft — not sent yet";
+        }
+    }
+
+    /** " (overdue)" when a sent invoice's due date has passed.
+     *  Drafts/paid/estimates are never called overdue. */
+    private static String overdueNote(String status,
+                                      boolean estimate,
+                                      String dueDate) {
+        if (estimate || !"sent".equals(status)) return "";
+        try {
+            java.time.LocalDate due =
+                    java.time.LocalDate.parse(dueDate);
+            return due.isBefore(java.time.LocalDate.now())
+                    ? " (overdue)" : "";
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    /** The amount-due sentence under the totals table. */
+    private static String amountDueLine(String status,
+            boolean estimate, String total, String dueDate) {
+        if (estimate) {
+            return "Estimated total: " + total
+                    + (dueDate.isEmpty() ? ""
+                            : " · valid until " + dueDate);
+        }
+        switch (status) {
+            case "paid":
+                return "Total: " + total + " — paid in full. "
+                        + "Thank you.";
+            case "sent":
+                return "Amount due: " + total
+                        + (dueDate.isEmpty() ? ""
+                                : " by " + dueDate)
+                        + overdueNote(status, false, dueDate)
+                        + ".";
+            case "accepted":
+                return "Amount due: " + total
+                        + (dueDate.isEmpty() ? ""
+                                : " by " + dueDate) + ".";
+            default:
+                return "Draft total: " + total
+                        + " — not sent yet, nothing to pay.";
         }
     }
 
