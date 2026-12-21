@@ -43,18 +43,73 @@ final class CrewStore {
         return new File(context.getFilesDir(), "crew.json");
     }
 
-    /** {members: [...], current_id: "..."}; creates a default admin
-     *  profile ("Me") on first use so author stamping always works. */
+    /** A load-modify-save step run under the crew lock. Return
+     *  false to abort without writing (validation failed). */
+    interface Mutation {
+        boolean apply(JSONObject root) throws Exception;
+    }
+
+    /**
+     * Transactional load-modify-save under one lock: the mutation
+     * sees the stored state as it is now (not a stale dialog
+     * snapshot), and no merge/save from another thread can slip
+     * between the read and the write and be overwritten.
+     */
+    static boolean mutate(Context context, Mutation mutation) {
+        synchronized (LOCK) {
+            try {
+                JSONObject root = loadLocked(context);
+                if (!mutation.apply(root)) return false;
+                return saveLocked(context, root);
+            } catch (Exception e) {
+                android.util.Log.e("SiteCam", "crew mutation failed", e);
+                return false;
+            }
+        }
+    }
+
+    /**
+     * {members: [...], current_id: "..."}. First run (no crew
+     * file, backup or quarantined copy has ever existed) creates
+     * a default admin profile ("Me") so author stamping works.
+     * A crew file that exists but is unusable is NOT first run:
+     * it is quarantined and the fallback is a read-only viewer
+     * profile flagged {@code recovered_from_corrupt}, so corrupt
+     * or tampered data can never silently mint an admin. Admin
+     * access is restored from the crew screen after proving
+     * control of the phone (device credential / biometrics).
+     */
     static JSONObject load(Context context) {
         synchronized (LOCK) {
             return loadLocked(context);
         }
     }
 
+    private static boolean hadCrewData(Context context) {
+        File f = file(context);
+        if (f.exists()
+                || new File(f.getParentFile(), "crew.json.bak").exists()) {
+            return true;
+        }
+        File[] siblings = f.getParentFile() == null
+                ? null : f.getParentFile().listFiles();
+        if (siblings != null) {
+            for (File sibling : siblings) {
+                if (sibling.getName().startsWith("crew.json.corrupt-")) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     private static JSONObject loadLocked(Context context) {
+        boolean hadData = hadCrewData(context);
         try {
             File f = file(context);
-            if (f.exists()) {
+            if (f.exists() || hadData) {
+                // readJsonObject heals from crew.json.bak and
+                // quarantines a corrupt main file itself.
                 JSONObject root = ProjectStore.readJsonObject(f);
                 if (root != null && root.optJSONArray("members") != null) {
                     JSONArray clean = sanitiseMembers(
@@ -64,33 +119,115 @@ final class CrewStore {
                         return root;
                     }
                 }
+                // Valid JSON with no usable members, or nothing
+                // readable at all: quarantine whatever is left
+                // rather than overwriting it with a fresh admin.
+                if (f.exists()) ProjectStore.quarantine(f);
             }
         } catch (Exception ignored) {
-            // Fall through to a fresh default profile.
+            // Fall through to the fallback profile below.
         }
         JSONObject root = new JSONObject();
         try {
-            JSONObject me = newMember("Me", ROLE_ADMIN, COLOURS[0]);
+            JSONObject me = hadData
+                    ? newMember("Recovered profile", ROLE_VIEWER,
+                            COLOURS[1])
+                    : newMember("Me", ROLE_ADMIN, COLOURS[0]);
             JSONArray members = new JSONArray();
             members.put(me);
             root.put("members", members);
             root.put("current_id", me.getString("id"));
-            save(context, root);
+            if (hadData) root.put("recovered_from_corrupt", true);
+            saveLocked(context, root);
         } catch (Exception ignored) {
         }
         return root;
     }
 
+    /** True when crew data was corrupt and the fallback viewer
+     *  profile is in use pending an authenticated recovery. */
+    static boolean recoveredFromCorrupt(Context context) {
+        return load(context).optBoolean("recovered_from_corrupt", false);
+    }
+
+    /**
+     * Restore admin access after a corrupt-crew fallback or a
+     * profile downgrade trap. Only called after the user proved
+     * control of the phone (device credential / biometrics):
+     * switches to an existing admin profile when one survives,
+     * otherwise promotes the current profile. Returns the name
+     * of the admin profile now current, or "" on failure.
+     */
+    static String recoverAdmin(Context context) {
+        String[] recovered = {""};
+        boolean ok = mutate(context, root -> {
+            JSONArray members = sanitiseMembers(
+                    root.optJSONArray("members"));
+            if (members.length() == 0) return false;
+            JSONObject admin = null;
+            for (int i = 0; i < members.length(); i++) {
+                JSONObject m = members.optJSONObject(i);
+                if (m != null && ROLE_ADMIN.equals(
+                        normaliseRole(m.optString("role")))) {
+                    admin = m;
+                    break;
+                }
+            }
+            if (admin == null) {
+                admin = find(members, root.optString("current_id"));
+                if (admin == null) admin = members.optJSONObject(0);
+                if (admin == null) return false;
+                admin.put("role", ROLE_ADMIN);
+                if ("Recovered profile".equals(admin.optString("name"))) {
+                    admin.put("name", "Me");
+                }
+            }
+            root.put("members", members);
+            root.put("current_id", admin.optString("id"));
+            root.remove("recovered_from_corrupt");
+            recovered[0] = admin.optString("name");
+            return true;
+        });
+        return ok ? recovered[0] : "";
+    }
+
     /** False when the write failed (callers should say so). */
     static boolean save(Context context, JSONObject root) {
         synchronized (LOCK) {
-            try {
-                ProjectStore.writeText(file(context), root.toString(2));
-                return true;
-            } catch (Exception e) {
-                android.util.Log.e("SiteCam", "crew save failed", e);
+            return saveLocked(context, root);
+        }
+    }
+
+    private static boolean saveLocked(Context context, JSONObject root) {
+        try {
+            // Never persist a crew with nobody in it, or with no
+            // admin at all (outside the corrupt-data fallback):
+            // either would trap the phone with no way back in.
+            JSONArray clean = sanitiseMembers(
+                    root.optJSONArray("members"));
+            if (clean.length() == 0) return false;
+            boolean hasAdmin = false;
+            for (int i = 0; i < clean.length(); i++) {
+                JSONObject m = clean.optJSONObject(i);
+                if (m != null && ROLE_ADMIN.equals(
+                        normaliseRole(m.optString("role")))) {
+                    hasAdmin = true;
+                }
+            }
+            if (!hasAdmin
+                    && !root.optBoolean("recovered_from_corrupt", false)) {
                 return false;
             }
+            root.put("members", clean);
+            if (find(clean, root.optString("current_id")) == null) {
+                root.put("current_id",
+                        clean.getJSONObject(0).optString("id"));
+            }
+            ProjectStore.writeText(file(context), root.toString(2));
+            return true;
+        } catch (Exception e) {
+            android.util.Log.e("SiteCam", "crew save failed", e);
+            return false;
         }
     }
 
@@ -109,24 +246,85 @@ final class CrewStore {
             JSONObject m = members.optJSONObject(i);
             if (m == null) continue;
             String id = m.optString("id").trim();
-            if (id.isEmpty() || !seen.add(id)) continue;
+            // Ids are UUIDs this app minted; anything with
+            // whitespace/controls or absurd length is imported
+            // junk that would break lookups and mentions.
+            if (id.isEmpty() || id.length() > 128
+                    || !id.equals(cleanText(id, 128).replace(" ", ""))
+                    || !seen.add(id)) {
+                continue;
+            }
             try {
                 JSONObject clean = new JSONObject();
                 clean.put("id", id);
-                String name = m.optString("name").trim();
-                clean.put("name", name.isEmpty() ? "Crew member"
-                        : truncate(name, 80));
+                String name = cleanText(m.optString("name"), 80);
+                clean.put("name", name.isEmpty() ? "Crew member" : name);
                 clean.put("role", normaliseRole(m.optString("role")));
-                String colour = m.optString("colour", COLOURS[0]).trim();
-                clean.put("colour",
-                        colour.matches("#[0-9A-Fa-f]{6}")
-                                ? colour : COLOURS[0]);
+                clean.put("colour", paletteColour(
+                        m.optString("colour", COLOURS[0])));
                 clean.put("created_at", m.optLong("created_at"));
                 out.put(clean);
             } catch (Exception ignored) {
             }
         }
         return out;
+    }
+
+    /**
+     * Display text from any source (typed, imported, synced):
+     * strips control and bidi-override characters that can spoof
+     * names/labels, collapses whitespace runs, and truncates
+     * code-point-safely. Zero-width joiner/non-joiner are kept so
+     * legitimate names/emoji sequences survive.
+     */
+    static String cleanText(String text, int maxCodePoints) {
+        if (text == null) return "";
+        StringBuilder out = new StringBuilder();
+        boolean pendingSpace = false;
+        for (int i = 0; i < text.length();) {
+            int cp = text.codePointAt(i);
+            i += Character.charCount(cp);
+            if (cp == 0x200D || cp == 0x200C) {
+                out.appendCodePoint(cp);
+                continue;
+            }
+            int type = Character.getType(cp);
+            if (type == Character.CONTROL
+                    || type == Character.FORMAT
+                    || cp == 0x2028 || cp == 0x2029
+                    || cp == 0xFEFF) {
+                // Controls, bidi overrides/isolates, zero-width
+                // and BOM characters: drop (whitespace controls
+                // become a single space below).
+                if (Character.isWhitespace(cp)) pendingSpace = true;
+                continue;
+            }
+            if (Character.isWhitespace(cp)) {
+                pendingSpace = true;
+                continue;
+            }
+            if (pendingSpace && out.length() > 0) out.append(' ');
+            pendingSpace = false;
+            out.appendCodePoint(cp);
+        }
+        return truncate(out.toString(), maxCodePoints);
+    }
+
+    /**
+     * Only palette colours survive sanitising: an imported
+     * arbitrary hex (white, near-background) would make the
+     * initials chip unreadable. Palette colours are checked for
+     * chip contrast in the crew screen.
+     */
+    static String paletteColour(String colour) {
+        if (colour != null) {
+            for (String allowed : COLOURS) {
+                if (allowed.equalsIgnoreCase(colour.trim())) {
+                    return allowed;
+                }
+            }
+        }
+        return COLOURS[0];
     }
 
     /** Code-point-safe truncation (never splits a surrogate pair). */
@@ -143,13 +341,10 @@ final class CrewStore {
             throws Exception {
         JSONObject member = new JSONObject();
         member.put("id", UUID.randomUUID().toString());
-        String cleanName = name == null ? "" : name.trim();
-        member.put("name", cleanName.isEmpty() ? "Crew member"
-                : truncate(cleanName, 80));
+        String cleanName = cleanText(name, 80);
+        member.put("name", cleanName.isEmpty() ? "Crew member" : cleanName);
         member.put("role", normaliseRole(role));
-        member.put("colour", colour != null
-                && colour.trim().matches("#[0-9A-Fa-f]{6}")
-                ? colour.trim() : COLOURS[0]);
+        member.put("colour", paletteColour(colour));
         member.put("created_at", System.currentTimeMillis() / 1000);
         return member;
     }
@@ -278,7 +473,7 @@ final class CrewStore {
         if (project == null) return;
         synchronized (LOCK) {
             try {
-                JSONObject root = load(context);
+                JSONObject root = loadLocked(context);
                 JSONArray local = sanitiseMembers(
                         root.optJSONArray("members"));
                 String currentId = root.optString("current_id");
@@ -295,26 +490,38 @@ final class CrewStore {
                     }
                 }
                 // An imported/synced snapshot must never delete
-                // this phone's current user or its last admin —
+                // this phone's current user or every local admin —
                 // that would silently hand the phone to whoever
                 // wrote the snapshot (their profile would become
-                // current). Local deletions already removed the
-                // member locally, so protecting these two loses
-                // nothing legitimate.
+                // current, with nobody able to administer crew).
+                // Local deletions already removed the member
+                // locally, so protecting these loses nothing
+                // legitimate. Note the count must include admins
+                // the snapshot wants tombstoned: with two admins
+                // both tombstoned, "surviving admins" is zero and
+                // protecting only a survivor protects nobody.
                 tombstones.remove(currentId);
-                int localAdmins = 0;
-                String lastAdminId = "";
+                java.util.List<String> localAdminIds =
+                        new ArrayList<>();
                 for (int i = 0; i < local.length(); i++) {
                     JSONObject m = local.optJSONObject(i);
                     if (m != null && ROLE_ADMIN.equals(
-                            normaliseRole(m.optString("role")))
-                            && !tombstones.contains(m.optString("id"))) {
-                        localAdmins++;
-                        lastAdminId = m.optString("id");
+                            normaliseRole(m.optString("role")))) {
+                        localAdminIds.add(m.optString("id"));
                     }
                 }
-                if (localAdmins <= 1 && !lastAdminId.isEmpty()) {
-                    tombstones.remove(lastAdminId);
+                boolean anyAdminSurvives = false;
+                for (String adminId : localAdminIds) {
+                    if (!tombstones.contains(adminId)) {
+                        anyAdminSurvives = true;
+                    }
+                }
+                if (!localAdminIds.isEmpty() && !anyAdminSurvives) {
+                    // Keep one local admin: the current user if
+                    // they are an admin, else the first local one.
+                    String keep = localAdminIds.contains(currentId)
+                            ? currentId : localAdminIds.get(0);
+                    tombstones.remove(keep);
                 }
                 JSONArray snapshot = sanitiseMembers(
                         project.optJSONArray("crew"));
@@ -374,7 +581,11 @@ final class CrewStore {
                     }
                     root.put("current_id", fallback);
                 }
-                save(context, root);
+                // saveLocked refuses a no-admin crew outside the
+                // corrupt fallback; a snapshot that would leave
+                // this phone admin-less must not be persisted or
+                // echoed back into the project.
+                if (!saveLocked(context, root)) return;
                 project.put("crew", new JSONArray(merged.toString()));
                 project.put("crew_deleted", deleted);
             } catch (Exception ignored) {
@@ -403,11 +614,31 @@ final class CrewStore {
         return ids;
     }
 
-    /** Record a deleted profile id so snapshots cannot revive it. */
+    /** Record a deleted profile id so snapshots cannot revive it.
+     *  Refuses to tombstone the current user or the last admin:
+     *  a tombstone for either would be honoured by the next merge
+     *  on another phone and could strand it admin-less. */
     static void tombstone(Context context, String memberId) {
         if (memberId == null || memberId.isEmpty()) return;
-        JSONObject root = load(context);
-        try {
+        mutate(context, root -> {
+            JSONArray members = sanitiseMembers(
+                    root.optJSONArray("members"));
+            if (memberId.equals(root.optString("current_id"))) {
+                return false;
+            }
+            JSONObject target = find(members, memberId);
+            if (target != null && ROLE_ADMIN.equals(
+                    normaliseRole(target.optString("role")))) {
+                int admins = 0;
+                for (int i = 0; i < members.length(); i++) {
+                    JSONObject m = members.optJSONObject(i);
+                    if (m != null && ROLE_ADMIN.equals(
+                            normaliseRole(m.optString("role")))) {
+                        admins++;
+                    }
+                }
+                if (admins <= 1) return false;
+            }
             JSONArray deleted = root.optJSONArray("deleted_ids");
             if (deleted == null) deleted = new JSONArray();
             boolean present = false;
@@ -419,9 +650,8 @@ final class CrewStore {
                 deleted.put(memberId);
             }
             root.put("deleted_ids", deleted);
-            save(context, root);
-        } catch (Exception ignored) {
-        }
+            return true;
+        });
     }
 
     static JSONObject find(JSONArray members, String id) {
@@ -433,7 +663,14 @@ final class CrewStore {
         return null;
     }
 
-    /** Crew JSON array for mention resolution (local + project). */
+    /**
+     * Crew JSON array for mention resolution (local + project).
+     * Both sources are sanitised (names stripped of controls/bidi
+     * spoofing, roles/colours normalised, ids validated) and the
+     * union is capped, so a synced snapshot cannot feed the
+     * mention resolver unbounded or spoofed entries. Only the
+     * fields mention resolution needs are passed on.
+     */
     static JSONArray crewJsonForMentions(Context context, JSONObject project) {
         JSONArray out = new JSONArray();
         java.util.Set<String> seen = new java.util.HashSet<>();
@@ -442,10 +679,19 @@ final class CrewStore {
                 : project.optJSONArray("crew");
         for (JSONArray source : new JSONArray[]{local, snapshot}) {
             if (source == null) continue;
-            for (int i = 0; i < source.length(); i++) {
-                JSONObject m = source.optJSONObject(i);
+            JSONArray clean = sanitiseMembers(source);
+            for (int i = 0; i < clean.length()
+                    && out.length() < MAX_MEMBERS; i++) {
+                JSONObject m = clean.optJSONObject(i);
                 if (m != null && seen.add(m.optString("id"))) {
-                    out.put(m);
+                    try {
+                        JSONObject slim = new JSONObject();
+                        slim.put("id", m.optString("id"));
+                        slim.put("name", m.optString("name"));
+                        slim.put("role", m.optString("role"));
+                        out.put(slim);
+                    } catch (Exception ignored) {
+                    }
                 }
             }
         }

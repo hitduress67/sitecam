@@ -23,8 +23,42 @@ final class AppSettings {
         return context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
     }
 
+    // Type-tolerant getters: a value stored under the wrong type
+    // (older version, restored/hand-edited prefs) made every
+    // getBoolean/getString throw ClassCastException — including
+    // onboardingDone() on the startup path, i.e. a crash loop
+    // with no way into settings to fix it. Wrong type = default;
+    // the next setter overwrites it with the right type.
+    private static boolean getBool(Context context, String key,
+                                   boolean fallback) {
+        if (context == null) return fallback;
+        try {
+            return prefs(context).getBoolean(key, fallback);
+        } catch (ClassCastException e) {
+            return fallback;
+        }
+    }
+
+    private static boolean putBool(Context context, String key,
+                                   boolean value) {
+        if (context == null) return false;
+        try {
+            return prefs(context).edit()
+                    .putBoolean(key, value).commit();
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
     static String stampFormat(Context context) {
-        String format = prefs(context).getString("stamp_format", "datetime_gps");
+        if (context == null) return "datetime_gps";
+        String format;
+        try {
+            format = prefs(context).getString("stamp_format",
+                    "datetime_gps");
+        } catch (ClassCastException e) {
+            return "datetime_gps";
+        }
         for (String known : STAMP_FORMATS) {
             if (known.equals(format)) return format;
         }
@@ -36,15 +70,20 @@ final class AppSettings {
         for (String candidate : STAMP_FORMATS) {
             if (candidate.equals(format)) known = true;
         }
-        if (!known) return false;
-        return prefs(context).edit()
-                .putString("stamp_format", format).commit();
+        if (!known || context == null) return false;
+        try {
+            return prefs(context).edit()
+                    .putString("stamp_format", format).commit();
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     /** Stamp text in the user's chosen format (Rust core formats it). */
     static String stamp(Context context, long takenAt, double lat, double lon,
                         boolean hasGps) {
-        return Native.stampFormat(takenAt, lat, lon, hasGps, stampFormat(context));
+        return stampWithFormat(stampFormat(context), takenAt, lat, lon,
+                hasGps);
     }
 
     /**
@@ -54,54 +93,110 @@ final class AppSettings {
      */
     static String stampWithFormat(String format, long takenAt, double lat,
                                   double lon, boolean hasGps) {
-        return Native.stampFormat(takenAt, lat, lon, hasGps, format);
+        String known = "datetime_gps";
+        for (String candidate : STAMP_FORMATS) {
+            if (candidate.equals(format)) known = candidate;
+        }
+        boolean gps = hasGps && Double.isFinite(lat)
+                && Double.isFinite(lon)
+                && Math.abs(lat) <= 90 && Math.abs(lon) <= 180;
+        try {
+            String stamped = Native.stampFormat(takenAt, lat, lon,
+                    gps, known);
+            if (stamped != null && !stamped.isEmpty()) return stamped;
+        } catch (Throwable ignored) {
+            // Native library unavailable/failed: a plain Java stamp
+            // beats crashing the grid/camera that asked for one.
+        }
+        return fallbackStamp(known, takenAt, lat, lon, gps);
+    }
+
+    private static String fallbackStamp(String format, long takenAt,
+                                        double lat, double lon,
+                                        boolean hasGps) {
+        java.text.SimpleDateFormat date =
+                new java.text.SimpleDateFormat("yyyy-MM-dd",
+                        java.util.Locale.US);
+        java.text.SimpleDateFormat dateTime =
+                new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss",
+                        java.util.Locale.US);
+        java.util.Date when = new java.util.Date(
+                Math.max(0, takenAt) * 1000L);
+        String gps = hasGps ? String.format(java.util.Locale.US,
+                "%.6f, %.6f", lat, lon) : "";
+        switch (format) {
+            case "date_gps":
+                return gps.isEmpty() ? date.format(when)
+                        : date.format(when) + " " + gps;
+            case "datetime":
+                return dateTime.format(when);
+            case "date":
+                return date.format(when);
+            case "gps":
+                return gps.isEmpty() ? dateTime.format(when) : gps;
+            default:
+                return gps.isEmpty() ? dateTime.format(when)
+                        : dateTime.format(when) + " " + gps;
+        }
     }
 
     static boolean imperial(Context context) {
-        return prefs(context).getBoolean("imperial", false);
+        return getBool(context, "imperial", false);
     }
 
     static boolean setImperial(Context context, boolean imperial) {
-        return prefs(context).edit()
-                .putBoolean("imperial", imperial).commit();
+        return putBool(context, "imperial", imperial);
     }
 
     /** True = SiteCam's own Camera2 screen; false = system camera app. */
     static boolean inAppCamera(Context context) {
-        return prefs(context).getBoolean("in_app_camera", true);
+        return getBool(context, "in_app_camera", true);
     }
 
     static boolean setInAppCamera(Context context, boolean inApp) {
-        return prefs(context).edit()
-                .putBoolean("in_app_camera", inApp).commit();
+        return putBool(context, "in_app_camera", inApp);
     }
 
     static boolean cameraGrid(Context context) {
-        return prefs(context).getBoolean("camera_grid", true);
+        return getBool(context, "camera_grid", true);
     }
 
     static boolean setCameraGrid(Context context, boolean grid) {
-        return prefs(context).edit()
-                .putBoolean("camera_grid", grid).commit();
+        return putBool(context, "camera_grid", grid);
     }
 
     static boolean onboardingDone(Context context) {
-        return prefs(context).getBoolean("onboarding_done", false);
+        return getBool(context, "onboarding_done", false);
     }
 
     static boolean setOnboardingDone(Context context) {
-        return prefs(context).edit()
-                .putBoolean("onboarding_done", true)
-                .remove("onboarding_page").commit();
+        if (context == null) return false;
+        try {
+            return prefs(context).edit()
+                    .putBoolean("onboarding_done", true)
+                    .remove("onboarding_page").commit();
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     /** Tour page to resume on after process death (first run only). */
     static int onboardingPage(Context context) {
-        return prefs(context).getInt("onboarding_page", 0);
+        if (context == null) return 0;
+        try {
+            int page = prefs(context).getInt("onboarding_page", 0);
+            return Math.max(0, Math.min(100, page));
+        } catch (ClassCastException e) {
+            return 0;
+        }
     }
 
     static void setOnboardingPage(Context context, int page) {
+        if (context == null) return;
+        // apply(), not commit(): this runs on every tour swipe on
+        // the UI thread and only resumes a first-run tour; the
+        // durable choices above keep commit() + honest failure.
         prefs(context).edit().putInt("onboarding_page",
-                Math.max(0, page)).commit();
+                Math.max(0, Math.min(100, page))).apply();
     }
 }

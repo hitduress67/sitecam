@@ -10,7 +10,11 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 # Syntax-gate the checkers themselves first (a broken checker
 # that exits 0 would silently pass everything below).
-python3 -c 'import glob,sys; [compile(open(f).read(), f, "exec") for f in sorted(glob.glob("scripts/*.py"))]' 
+python3 -c 'import glob,sys; [compile(open(f).read(), f, "exec") for f in sorted(glob.glob("scripts/*.py"))]'
+# Shell syntax gate for the build pipeline itself, and the R8
+# keep rules build.sh depends on must exist and be non-empty.
+bash -n build.sh scripts/verify.sh
+test -s scripts/r8-keep.pro || { echo "verify: scripts/r8-keep.pro missing/empty" >&2; exit 1; }
 python3 scripts/check_manifest.py
 python3 scripts/check_features.py
 python3 scripts/check_versions.py

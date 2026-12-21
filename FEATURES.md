@@ -21,7 +21,7 @@ targeted) · **Equivalent** (different mechanism, same job) ·
 | Timestamp/GPS stamp in metadata + report | Done 0.1.0 |
 | Stamp burned into a copy of the photo | Done 0.2.0 |
 | Live GPS fix at capture | Done 0.2.0 |
-| In-app camera (torch, zoom, front/back, grid overlay) | Done 0.6.0 (Camera2 photo/video, pinch+slider zoom, tap-to-focus; system camera remains a settings choice and the automatic fallback on any camera error; not yet device-verified) |
+| In-app camera (torch, zoom, front/back, grid overlay) | Done 0.6.0, reworked 1.4.0–1.5.0 (Camera2 photo/video, stay-in-camera rapid capture with background finalisation, full-FOV letterboxed preview, 0.5x/1x/3x lens pills where exposed, pinch+slider zoom, tap-to-focus; system camera remains a settings choice and fallback; 1.4.0 came from Galaxy S23 FE testing of 1.3.0, 1.5.0 not yet fully device-verified) |
 | Before/after pairing + side-by-side compare | Done 0.3.0 (manual pairing or before/after tags; synced pinch zoom; report section) |
 | Markup/annotation (pen, arrows/shapes, text, colours, undo) | Done 0.3.0 (pen, arrow, rectangle, circle, text, colours, stroke width, undo/redo, clear; `<name>_markup.jpg` copy) |
 | Voice notes + speech-to-text | Done 0.3.0 as Equivalent: voice notes recorded/played in-app; transcript via Android speech recogniser with offline recognition requested — availability and on-device processing depend on the device's recogniser service, no cloud AI from SiteCam |
@@ -86,7 +86,7 @@ targeted) · **Equivalent** (different mechanism, same job) ·
 | Persistent offline queue, retry/backoff, Wi-Fi-only | Done 0.2.0 |
 | Encrypted credentials (AndroidKeyStore) | Done 0.2.0 |
 | Background upload service (app closed) | Done 0.5.0 (foreground service, dataSync type, ongoing notification, in-process fallback) |
-| Two-way sync / download shared projects | Done 0.5.0 (WebDAV PROPFIND + S3 ListObjectsV2, discover/import shared projects, pull/push project.json + capture files, manual + auto-on-open, per-project status; HTTPS PUT is write-only, documented) |
+| Two-way sync / download shared projects | Done 0.5.0 (WebDAV PROPFIND + S3 ListObjectsV2, discover/import shared projects, pull/push project.json + capture files, manual + auto-on-open, per-project status; deleted captures propagate to the server on a winning push since 1.5.0; HTTPS PUT is write-only, documented) |
 | Conflict handling | Done 0.5.0: hash-detected change, last-write-wins by updated_at, losing copy preserved locally + `<Project>/conflicts/` on server, UI notice + notification |
 | Storage cleanup after confirmed upload (optional) | Done 0.5.0 (usage per project, delete confirmed-uploaded originals with warning, metadata/thumbnail kept, explicit re-download) |
 | Export/import project zip, backup/restore | Done 0.5.0 (SAF zips, core zip validation, collision imports as copy, credentials excluded as device-bound) |
@@ -103,7 +103,7 @@ targeted) · **Equivalent** (different mechanism, same job) ·
 | Accessibility pass | Done 0.6.0: 48dp targets, content descriptions, empty states, thumbnail LRU cache. A real-device accessibility pass is still outstanding (see 1.0 notes) |
 | Rotation / process-death restore | Done 1.0.0: rotation via configChanges on every activity; pending capture persisted before the camera opens and restored on recreation, with a recovery offer for a completed file stranded by process death (duplicate-guarded); open project restored from instance state; markup shapes autosaved as a draft after every change; unsaved invoice/estimate editor autosaved on pause with resume/discard offer; forms/checklists already save every change. Not yet device-verified |
 | Corrupt/empty data resilience | Done 1.0.0: all JSON writes atomic (temp file + fsync + rename) with the previous good copy kept as `.bak`; corrupt/empty project/crew/queue/template/draft JSON falls back to the backup and heals, or is quarantined as `.corrupt-<millis>` instead of being overwritten; core JSON entry points tested against empty/truncated/wrong-shape input |
-| Large-file streaming | Done 1.0.0: S3 uploads hash then stream the body in 64 KiB chunks (WebDAV/HTTPS already streamed); capture hashing streamed; downloads to file streamed. `project.json` sync still moves as bytes (small by design) |
+| Large-file streaming | Done 1.0.0, multipart 1.5.0: S3 uploads hash then stream the body (WebDAV/HTTPS already streamed), files over 4.5 GB use S3 multipart in 64 MiB parts with abort-on-failure; capture hashing streamed; downloads to file streamed. WebDAV has no chunked/resume upload, so an interrupted huge PUT restarts. `project.json` sync still moves as bytes (small by design) |
 | Integrity verify (re-hash vs sidecars) | Done 0.5.0 (streaming re-hash vs capture-time hash, core statuses) — pulled forward from 0.6 |
 | App lock (biometric/PIN) | Done 0.6.0 (PIN salted/iterated hash encrypted under AndroidKeyStore; framework BiometricPrompt API 28+ when available, PIN fallback; re-lock timeout; privacy screen, not device encryption) |
 
@@ -152,15 +152,6 @@ targeted) · **Equivalent** (different mechanism, same job) ·
   performance (grid pagination, single-parse JSON, upload
   batching), 93 Rust tests + verification scripts/CI, server
   setup/FAQ/privacy docs. Not yet verified on a real device.
-- Every row above is Done, Equivalent or honestly Not-equivalent
-  (65 rows at 1.3.0: 55 Done, 8 Done as Equivalent, 2 Not
-  equivalent). The non-equivalents are bundled OCR and card
-  payments; the equivalents carry their own stated limits
-  (barcode via scanner app, map without bundled tiles, voice
-  transcription via the device recogniser, crew/share/client
-  updates via your server instead of accounts/cloud).
-
-
 - **1.4.0 "Camera"** (shipped 2026-12-21): stay-in-camera rapid
   capture with background finalisation, full-FOV letterboxed
   preview, 0.5x/1x/3x lens pills via logical multi-camera /
@@ -171,3 +162,17 @@ targeted) · **Equivalent** (different mechanism, same job) ·
   hardening, performance/memory, 113 Rust tests (incl.
   property/fuzz-style parser, money, stamp, search, XML, zip
   and SigV4 cases).
+- Every row above is Done, Equivalent or honestly Not-equivalent
+  (65 rows at 1.5.0: 55 Done outright, 8 Done as Equivalent —
+  63 Done in total — and 2 Not equivalent; enforced by
+  `scripts/check_features.py`). The non-equivalents are bundled
+  OCR and card payments; the equivalents carry their own stated
+  limits (barcode via scanner app, map without bundled tiles,
+  voice transcription via the device recogniser, integrations/AI
+  via open exports, your-server webhook and on-device analysis,
+  crew/share/client updates via your server instead of
+  accounts/cloud).
+- **1.6.0 "Anvil"** (shipped 2026-12-21): swarm loop wave 2 —
+  MainActivity, crew/security, capture/feed bulk actions, data
+  store durability, build/size (R8, ~17% smaller APK, cleartext
+  LAN fix), docs accuracy. 113 Rust tests.

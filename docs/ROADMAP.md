@@ -19,7 +19,7 @@ Codenames are assigned when a release is cut.
 - [x] Stream large files on the S3 path instead of loading them in
       memory (shipped in 1.0.0).
 - [ ] Real-device pass over camera intents, GPS and server types —
-      still outstanding (see Post-1.0).
+      still outstanding (see Next).
 
 ## 0.3 — Markup ✓ done (0.3.0, 2026-12-20)
 - [x] Markup/annotation: pen, arrow, rectangle, circle, text,
@@ -82,8 +82,8 @@ Codenames are assigned when a release is cut.
 
 ## 1.0 — Site Ready ✓ done (1.0.0, 2026-12-20)
 - [x] Every FEATURES.md row Done or honestly
-      Equivalent/Not-equivalent (65 rows: 55 Done, 6 Equivalent,
-      4 Not equivalent).
+      Equivalent/Not-equivalent (65 rows; at 1.5.0: 55 Done
+      outright, 8 Done as Equivalent, 2 Not equivalent).
 - [x] Rotation/process-death hardening (pending-capture
       recovery, markup/invoice drafts), atomic JSON writes with
       backup/quarantine, streaming S3 uploads and hashing,
@@ -102,9 +102,30 @@ Codenames are assigned when a release is cut.
       one backup/uninstall/restore transition from 1.1.0 and
       earlier, in-place updates after that).
 
-## Post-1.0 — candidates, in rough order
-- Real-device pass and fixes from it (the 1.0 release checklist
-  is the test plan); screenshots once it passes.
+## 1.3 — Hive ✓ done (1.3.0, 2026-12-20)
+- [x] Second fault hunt (~60 faults), plain-English UX pass,
+      CSV/JSON/.ics export + signed webhook + due dates, on-device
+      blur/near-duplicate/auto-tag/smart-summary, large-project
+      performance, server-setup/FAQ/privacy docs, verification
+      scripts in CI. 93 Rust tests.
+
+## 1.4 — Camera ✓ done (1.4.0, 2026-12-21)
+- [x] Stay-in-camera rapid capture (background finalisation),
+      full-FOV letterboxed preview, 0.5x/1x/3x lens pills,
+      gallery-thumbnail clipping fix — from Galaxy S23 FE testing
+      of 1.3.0.
+
+## 1.5 — Forge ✓ done (1.5.0, 2026-12-21)
+- [x] Swarm loop: camera deep QA, UX polish, sync/upload fault
+      hunt (incl. deletion propagation, S3 multipart over 4.5 GB),
+      reports/data hardening, performance/memory, 113 Rust tests.
+
+## Next — candidates, in rough order
+- Full real-device pass at 1.5.0 and fixes from it (camera
+  lenses, GPS, sync against real Nextcloud/MinIO servers,
+  background uploads, notifications, biometric unlock);
+  screenshots once it passes. This is the top item: CI-green is
+  not device-proven.
 - Bundled barcode engine and/or OCR if a licence-compatible,
   size-sane engine can be shipped and device-tested — the two
   documented equivalents most worth closing.

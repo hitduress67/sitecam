@@ -15,6 +15,10 @@ Pick whichever of these you already have, or can set up cheapest:
 | MinIO, Backblaze B2, AWS S3, other S3-compatible storage | **S3-compatible (MinIO / Backblaze / AWS)** | Yes |
 | A web endpoint you wrote yourself | **HTTPS PUT (bearer token)** | No — write-only |
 
+Separately, an optional [webhook](#webhook-optional) can POST a
+small signed notification to a URL on your server when an upload
+completes or a report is generated. It is off until you set it.
+
 You need an **admin** crew profile to change server settings (the
 default profile is admin). Open **More → Server settings** (also
 reachable from **More → Settings → ⚙ Server settings (upload &
@@ -91,7 +95,11 @@ data with Wi-Fi-only on, or the server errors, entries wait and retry
 with backoff (30 seconds, doubling, capped at 30 minutes, honouring
 the server's `Retry-After`). A manual **upload now** / retry ignores
 the Wi-Fi-only gate. The queue drains in a background foreground
-service, so leaving the app does not stop it.
+service, so leaving the app does not stop it. Errors that cannot
+succeed by retrying (for example a permanent 4xx) are parked rather
+than retried forever, and a stalled upload is abandoned by a
+watchdog instead of blocking the queue — fix the cause, then retry
+manually.
 
 ---
 
@@ -140,12 +148,21 @@ and pick up projects the first phone synced.
   two-way sync and downloading shared projects. A write-only DAV
   drop-box still works for uploads; sync will report that it cannot
   read the folder back.
+- WebDAV has no generic chunked/resume upload: a huge video
+  interrupted mid-PUT restarts from zero and may hit your server's
+  PHP/proxy size limit (Nextcloud's chunking API is
+  Nextcloud-specific and not used). For very large videos, S3
+  multipart (below) is the resumable-by-parts path.
 
 ## Option C: S3-compatible — MinIO, Backblaze B2, AWS
 
 SiteCam signs requests with AWS Signature Version 4 (signing is in
-the Rust core) and uses **path-style** URLs:
-`<endpoint>/<bucket>/<Project>/<date>/<file>`.
+the Rust core) and normally uses **path-style** URLs:
+`<endpoint>/<bucket>/<Project>/<date>/<file>`. If the endpoint host
+already starts with `<bucket>.` (a virtual-host endpoint such as
+`https://sitecam.s3.eu-west-2.amazonaws.com`), SiteCam detects that
+and does not duplicate the bucket in the path — in that case still
+fill in the Bucket field with the same bucket name.
 
 ### MinIO
 
@@ -155,8 +172,12 @@ the Rust core) and uses **path-style** URLs:
    `s3:PutObject`, `s3:GetObject` and `s3:DeleteObject` on
    `arn:aws:s3:::sitecam/*`, plus `s3:ListBucket` on
    `arn:aws:s3:::sitecam` (listing is how sync finds shared
-   projects). `DeleteObject` is only needed for the connection-test
-   cleanup.
+   projects). `DeleteObject` covers the connection-test cleanup,
+   sync deletion propagation and aborting a failed multipart
+   upload; multipart also needs the usual
+   create/upload-part/complete permissions (covered by
+   `s3:PutObject` in most policies, plus
+   `s3:AbortMultipartUpload` where your provider separates it).
 3. In SiteCam:
    - **Server type:** `S3-compatible (MinIO / Backblaze / AWS)`
    - **Endpoint URL:** your MinIO API address, e.g.
@@ -181,9 +202,11 @@ Same fields; only the values change:
   signature errors.
 - **Bucket:** the bucket name. **Access key / secret:** a key
   restricted to that bucket where the provider allows it.
-- Large videos are hashed and streamed, not loaded into memory, but
-  they are single-part PUTs: check your provider's single-PUT size
-  limit if you record very long videos.
+- Large videos are hashed and streamed, not loaded into memory.
+  Files over 4.5 GB use S3 multipart upload in 64 MiB parts (a
+  single PUT caps at 5 GB), aborted on failure so orphaned parts
+  do not fill or bill the bucket; ordinary captures keep the
+  single-request path.
 
 Share links are plain URLs into the bucket; whether a recipient can
 open one depends on the bucket policy. A private bucket means the
@@ -209,6 +232,33 @@ folder, an internal tool):
   **Download shared projects** and auto-sync need WebDAV or S3.
 
 ---
+
+## Webhook (optional)
+
+Off by default, independent of the server type above. In
+**More → Settings** (Integrations), set **Server address to notify
+(webhook URL)** to an `https://` URL on your own server (`http://`
+is accepted for a LAN server) and optionally a signing secret.
+SiteCam then POSTs a small JSON body when an upload completes
+(`upload_complete`), a report is generated (`report_generated`),
+or you tap send-test (`test`):
+
+- Body fields: `source` (`sitecam`), `event`, `occurred_at`
+  (epoch seconds) + `occurred_at_utc`, `project` (`id` + `name`),
+  `detail`, `file_name`. No capture files, GPS or notes are sent.
+- Headers: `X-SiteCam-Event`, `X-SiteCam-Delivery` (a deterministic
+  id — de-duplicate on it; retries reuse it verbatim) and, when a
+  secret is set, `X-SiteCam-Signature: sha256=<hex>` — HMAC-SHA256
+  of the exact body bytes, keyed with your secret. Verify it
+  server-side before trusting the event. The secret itself is
+  encrypted on the phone and never sent.
+- Delivery is best-effort: transient failures (network errors,
+  HTTP 429/5xx) retry a bounded number of times with backoff;
+  other 4xx is treated as a configuration error and not retried.
+  A failing webhook never blocks or fails the upload/report that
+  triggered it, and redirects are not followed.
+- The URL must not embed a username/password (use the signing
+  secret) or a `#` fragment. Clear the URL to turn the webhook off.
 
 ## Troubleshooting
 
@@ -278,6 +328,24 @@ DNS, wrong port, server down, or you are not on the network that
 can reach it (e.g. a LAN-only NAS while you are on mobile data).
 Check the endpoint in a browser on the same network.
 
+**Uploads seem stuck / a capture never goes up**
+Check, in order: auto-upload ticked and saved; Wi-Fi-only not
+waiting for Wi-Fi (a manual upload overrides it); the per-capture
+upload state (queued/waiting/failed-parked); and the server error
+text if one is shown. Permanent errors are parked instead of
+retried forever, so after fixing credentials, permissions or space
+on the server, retry manually. A very large WebDAV video that
+keeps restarting is the no-chunked-upload limit above — raise the
+server/proxy size limit or use S3.
+
+**Webhook never arrives**
+Send the test webhook from Settings first and check the verdict.
+Common causes: wrong URL/path, your endpoint rejecting the POST
+(4xx is not retried), a redirect (not followed — use the final
+URL), or signature verification failing because the receiver
+re-serialised the JSON instead of HMAC-ing the raw body bytes.
+De-duplicate on `X-SiteCam-Delivery`, not on arrival count.
+
 **Test passes but auto-upload never happens**
 Auto-upload is off by default — tick **Auto-upload after capture**
 and **Save**. With **Wi-Fi only** ticked, uploads wait for Wi-Fi
@@ -290,6 +358,10 @@ Sync needs read access: WebDAV PROPFIND/GET or S3
 ListBucket/GetObject. A write-only account, or the HTTPS PUT type,
 cannot sync. Also confirm both phones use the *same* endpoint
 folder/bucket — sync shares through `<Project>/project.json` there.
+Note sync also propagates deletions: captures deleted on the phone
+whose copy wins a sync are removed from the server folder, and the
+sync result says how many (or that some could not be removed and
+need deleting there manually — usually missing delete permission).
 
 **A share link / client update asks the recipient to log in**
 Expected unless your server lets them in. See the Nextcloud and S3

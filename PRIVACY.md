@@ -4,16 +4,17 @@ SiteCam is a job-site documentation app built around one rule:
 **your site, your server.** There is no SiteCam account, no default
 cloud, no subscription, no analytics and no trackers. This document
 describes exactly what data the app holds, where it can go, and what
-it never does. It describes the app as built (version 1.2.0); the
+it never does. It describes the app as built (version 1.5.0); the
 source is in this repository if you want to check.
 
 ## The short version
 
-- Until you configure a server, SiteCam makes **no network traffic
-  at all** and works fully offline.
-- The only network destination the app can contact is the endpoint
+- Until you configure a server (or a webhook), SiteCam makes **no
+  network traffic at all** and works fully offline.
+- The only network destinations the app can contact are the endpoint
   **you** type into **More → Server settings** (WebDAV,
-  S3-compatible storage, or an HTTPS PUT endpoint). There are no
+  S3-compatible storage, or an HTTPS PUT endpoint) and, if you set
+  one, the webhook URL **you** type into Settings. There are no
   third-party endpoints, SDKs, ads or analytics in the code; the
   only HTTP client use in the app talks to that endpoint.
 - Data otherwise leaves the phone only when you start a share, or
@@ -30,6 +31,9 @@ Everything is stored in SiteCam's private app storage on your phone:
   SHA-256 of the original file).
 - **Capture files**: photos, videos, stamped/markup copies, voice
   notes and metadata sidecars, in `projects/<project-id>/`.
+  On-device analysis values (perceptual hashes, sharpness/blur and
+  exposure flags) are stored with the capture metadata; analysis
+  itself never leaves the phone.
 - **Crew profiles**: names, colours/initials and roles. These are
   local profiles, not accounts — no passwords, no registration.
 - **Settings**: stamp format, units, camera choice, company
@@ -37,7 +41,11 @@ Everything is stored in SiteCam's private app storage on your phone:
 - **Server configuration**: type, endpoint, username/access key,
   bucket/region in app preferences; the secret (WebDAV password,
   S3 secret key or bearer token) only as ciphertext encrypted with
-  an AndroidKeyStore AES-GCM key bound to this phone.
+  an AndroidKeyStore AES-GCM key bound to this phone. The optional
+  webhook URL is stored in app preferences and its signing secret
+  the same encrypted way; the secret is never sent, it only signs
+  webhook bodies, and the URL is never logged (it may carry a
+  token in its query).
 - **App lock**: never the PIN — a random salt and a salted, iterated
   hash of it, additionally encrypted under AndroidKeyStore.
 
@@ -55,6 +63,7 @@ or clearing its storage deletes this data; keep your own backup
 | Two-way sync / download shared projects | You tap sync/download, or auto-sync on project open (WebDAV/S3) | `<Project>/project.json` (including crew snapshot and capture metadata), capture files, conflict copies | Your configured endpoint only |
 | Connection test | You tap **Test connection** | A tiny `sitecam-connection-test.txt`, deleted again immediately | Your configured endpoint only |
 | Share links | You share a link | Nothing new beyond the upload above; the link is a URL on your server, sent via the app you pick in the share sheet | Recipient's browser → your server |
+| Webhook (optional, off until you set a URL) | An upload completes, a report is generated, or you tap send-test | A small JSON POST: event name, project id/name, a detail line and file name, with `X-SiteCam-Event`/`-Delivery` headers and, if you set a secret, an HMAC-SHA256 `X-SiteCam-Signature`. No capture files, GPS or notes | The webhook URL you configured only |
 
 Details worth knowing:
 
@@ -73,6 +82,11 @@ Details worth knowing:
   accordingly: anyone who can read it can read the projects, and
   anyone who can write to it can write files there. Crew roles gate
   the phone's screens, not server access.
+- Webhook delivery is best-effort with bounded retry on transient
+  failures (network errors, HTTP 429/5xx); the same delivery id is
+  reused so your receiver can de-duplicate. Redirects are not
+  followed, so the signed body cannot be re-POSTed to a different
+  host than the one you configured.
 - Client-update pages upload only the files the page references
   (display copies and signatures), not originals or voice notes,
   because you may make that folder readable by a client.
@@ -90,7 +104,7 @@ feature is used, and denying one disables that feature, not the app.
 | `CAMERA` | Runtime, optional | In-app Camera2 camera | Falls back to the system camera app (which needs no camera permission from SiteCam) |
 | `RECORD_AUDIO` | Runtime, optional | Voice notes; audio track for video | Voice notes unavailable; video records silent |
 | `POST_NOTIFICATIONS` | Runtime (Android 13+), optional | Local upload/sync result notifications | Uploads still run, silently |
-| `INTERNET` | Install-time | Reaching the server you configure — the only network use | — (core to the own-server model; unused until a server is configured) |
+| `INTERNET` | Install-time | Reaching the server/webhook you configure — the only network use | — (core to the own-server model; unused until a server or webhook is configured) |
 | `ACCESS_NETWORK_STATE` | Install-time | Wi-Fi-only upload gate (is this connection Wi-Fi/Ethernet?) | — |
 | `FOREGROUND_SERVICE` | Install-time | Background upload queue service | — |
 | `FOREGROUND_SERVICE_DATA_SYNC` | Install-time | Declares that service's type (dataSync), required at target SDK 34 | — |
@@ -120,8 +134,11 @@ them, so they are listed plainly:
   takes the photo/video and hands the file back to SiteCam.
 - **Open in maps**: a `geo:` intent to your maps app with the
   capture's coordinates.
-- **Sharing**: the Android share sheet — a report, invoice, link or
-  file goes to the app/recipient you choose.
+- **Sharing**: the Android share sheet — a report, invoice, link,
+  CSV/JSON export or `.ics` deadline file goes to the app/recipient
+  you choose. A project due date can also be handed to your
+  calendar app via a calendar intent (title/date only, when you
+  tap it).
 
 ## Backups and exports
 
@@ -140,8 +157,11 @@ them, so they are listed plainly:
 ## Deleting your data
 
 - Delete a capture or project in the app to remove it from the
-  phone. Deleting locally does not delete copies already uploaded
-  to your server — remove those on the server itself.
+  phone. Deleting locally does not by itself delete copies already
+  uploaded to your server; the exception is two-way sync: when a
+  sync push wins and captures were deleted on this phone, sync
+  removes those capture files from the server and reports it.
+  Otherwise remove server copies on the server itself.
 - **Delete local originals already uploaded** (Data & storage)
   removes original files from the phone only; metadata and
   thumbnails stay, and the server copy remains.

@@ -1,6 +1,6 @@
 [package]
 name = "sitecam-core"
-version = "1.5.0"
+version = "1.6.0"
 edition = "2021"
 description = "SiteCam core: projects, captures, forms, invoices, stamps, reports, search and geo"
 license = "MIT"
@@ -20,9 +20,11 @@ jni = "0.21"
 
 [profile.release]
 opt-level = "z"
-lto = true
+lto = "fat"
 codegen-units = 1
-strip = true
+strip = "symbols"
+debug = false
+incremental = false
 # Panics already abort at the JNI boundary (extern "system" is not
 # unwind-safe), so dropping the unwind tables changes no
 # observable behaviour and shrinks the .so. Host `cargo test`

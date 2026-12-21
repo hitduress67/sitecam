@@ -98,10 +98,84 @@ def main() -> int:
         errors.append("allowBackup must stay false (credentials are device-bound)")
     if app.get(f"{ANDROID}debuggable") == "true":
         errors.append("debuggable must not be true in the shipped manifest")
-    if app.get(f"{ANDROID}usesCleartextTraffic") == "true":
+    # Cleartext must stay ON, deliberately: the only endpoint is
+    # the user-configured server (hardcoded hosts fail below), a
+    # plain-http LAN server is a supported warned choice, and
+    # targetSdk 34 defaults cleartext off, which makes
+    # HttpURLConnection throw on every http:// upload. Turning
+    # this off is a product decision to drop http servers, not
+    # a hardening drive-by.
+    if app.get(f"{ANDROID}usesCleartextTraffic") != "true":
         errors.append(
-            "usesCleartextTraffic must not be blanket-true; plain http "
-            "is a warned, per-server user choice"
+            "usesCleartextTraffic must be true while http:// "
+            "user servers are supported (see manifest comment)"
+        )
+    # Packaging contract with build.sh: .so and dex are stored
+    # uncompressed and page-aligned for direct mmap.
+    if app.get(f"{ANDROID}extractNativeLibs") != "false":
+        errors.append(
+            "extractNativeLibs must be false (build.sh stores the "
+            ".so page-aligned; extracting it wastes install size)"
+        )
+    if app.get(f"{ANDROID}useEmbeddedDex") != "true":
+        errors.append(
+            "useEmbeddedDex must be true (build.sh stores "
+            "classes.dex uncompressed for direct mmap, API 29+)"
+        )
+    if app.get(f"{ANDROID}supportsRtl") != "true":
+        errors.append("supportsRtl must be true")
+    if app.get(f"{ANDROID}largeHeap") == "true":
+        errors.append(
+            "largeHeap must not be true; bitmap work fits the "
+            "normal heap and largeHeap hurts GC/startup for all"
+        )
+
+    # Package-visibility queries the code actually resolves:
+    # speech recogniser (activity + service), barcode scanner,
+    # system camera, maps, calendar insert, document picker.
+    query_actions = {
+        el.get(f"{ANDROID}name")
+        for intent in root.findall("queries/intent")
+        for el in intent.findall("action")
+    }
+    for action in (
+        "android.speech.action.RECOGNIZE_SPEECH",
+        "android.speech.RecognitionService",
+        "com.google.zxing.client.android.SCAN",
+        "android.media.action.IMAGE_CAPTURE",
+        "android.media.action.VIDEO_CAPTURE",
+        "android.intent.action.VIEW",
+        "android.intent.action.INSERT",
+        "android.intent.action.OPEN_DOCUMENT",
+    ):
+        if action not in query_actions:
+            errors.append(f"<queries> missing action {action}")
+
+    # configChanges is deliberately narrow (see manifest comment):
+    # font scale/locale/uiMode/density/fold changes must recreate
+    # activities so programmatic layouts re-measure.
+    for el in app.findall("activity"):
+        if el.get(f"{ANDROID}configChanges") != (
+            "orientation|screenSize|keyboardHidden"
+        ):
+            errors.append(
+                f"activity {el.get(f'{ANDROID}name')} configChanges "
+                "must stay orientation|screenSize|keyboardHidden "
+                "(widening it makes layouts go stale; update the "
+                "manifest comment and this check together)"
+            )
+    main = next(
+        (
+            el
+            for el in app.findall("activity")
+            if el.get(f"{ANDROID}name") == ".MainActivity"
+        ),
+        None,
+    )
+    if main is None or main.get(f"{ANDROID}launchMode") != "singleTop":
+        errors.append(
+            "MainActivity launchMode must be singleTop "
+            "(launcher/notification re-entry reuses its state)"
         )
 
     # Exported surface: the launcher activity only, everything else
@@ -150,6 +224,19 @@ def main() -> int:
                         f"{path.relative_to(ROOT)} — SiteCam talks only "
                         "to the user-configured server"
                     )
+
+    # R8 obfuscates every class not kept in scripts/r8-keep.pro.
+    # Reflecting on SiteCam's own classes by name would break
+    # silently, so any Class.forName must be reviewed against
+    # the keep rules before it lands.
+    java_dir = ROOT / "app/src/main/java"
+    for path in sorted(java_dir.rglob("*.java")):
+        if "Class.forName" in path.read_text(encoding="utf-8"):
+            errors.append(
+                f"Class.forName in {path.relative_to(ROOT)}: R8 "
+                "renames non-kept classes — add a keep rule in "
+                "scripts/r8-keep.pro and update this check"
+            )
 
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     if "INTERNET" not in readme or "Privacy & permissions" not in readme:

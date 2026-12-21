@@ -14,9 +14,12 @@ account, no default cloud, no subscription, no trackers.
 
 It is inspired by job-site documentation tools, but built the opposite
 way round: your footage goes to your server, not somebody else's. The
-only network traffic SiteCam ever makes is to the endpoint you
-configure in Server settings. Until you configure one, everything
-stays on the phone and the app works fully offline.
+only network traffic SiteCam ever makes is to the server endpoint
+you configure in Server settings, plus — only if you set one — a
+webhook URL on your own server that gets a small signed
+notification when an upload completes or a report is generated.
+Until you configure either, everything stays on the phone and the
+app works fully offline.
 
 ## Who it's for
 
@@ -47,20 +50,30 @@ under [Signing](#signing) first (backup, uninstall, install,
 restore), or Android will refuse the update. Common install and
 update problems are covered in [docs/FAQ.md](docs/FAQ.md).
 
-Honest status: 1.5.0 is verified by 113 Rust core tests, Java compile
-checks, a clean APK build and CI, plus a full code audit — it has
-**not yet had a full real-device pass** (in-app camera, GPS, sync
-against real servers, background uploads, notifications, biometric
-unlock). Screenshots will be added once that pass is done;
-placeholder images would not be honest.
+Honest status: 1.6.0 is verified by 113 Rust core tests, Java compile
+checks, a clean APK build and CI, plus repeated fault-hunt audits.
+The camera was reworked in 1.4.0 from real Galaxy S23 FE testing of
+1.3.0, but 1.5.0 itself has **not yet had a full real-device pass**
+(in-app camera lenses, GPS, sync against real servers, background
+uploads, notifications, biometric unlock). Screenshots will be added
+once that pass is done; placeholder images would not be honest.
 
-## What it does (1.5.0)
+## What it does (1.6.0)
 
-- **Stay-in-camera capture** (1.4.0): shoot photo after photo
-  without leaving the camera; full-FOV letterboxed preview;
-  0.5x/1x/3x lens pills where the phone exposes them.
+- **Stay-in-camera capture** (1.4.0, hardened 1.5.0): shoot photo
+  after photo without leaving the camera — captures finalise
+  (stamp/GPS/hash/upload queue) in the background, with a session
+  count on the gallery thumbnail and an optional non-blocking
+  "Add note" chip. Full-FOV letterboxed preview (no fill-crop);
+  0.5x/1x/3x lens pills where the phone exposes those lenses
+  (logical multi-camera or physical cameras, honest digital-zoom
+  steps otherwise; depth/IR auxiliary cameras are not offered).
+  Pinch/slider zoom crosses lenses, tap-to-focus maps through the
+  current crop, and transient camera errors recover in place
+  instead of ejecting you to the system camera.
 
-- **Projects** — one per job, with client and site address, shown as
+- **Projects** — one per job, with client, site address and an
+  optional due date (calendar intent / `.ics` share), shown as
   cover-photo cards. Bottom navigation: Projects, Activity, a centre
   camera button, Reports and More; each project has Photos,
   Checklists, Reports and Info tabs.
@@ -148,7 +161,10 @@ placeholder images would not be honest.
   status. Conflicts are last-write-wins by modification time,
   detected by content hash — and the losing copy is always
   preserved locally and in `<Project>/conflicts/` on the server,
-  with a notice, never silently lost. HTTPS-PUT endpoints are
+  with a notice, never silently lost. When the winning copy has
+  deleted captures the server copy still had, sync removes those
+  capture files from the server too (after the new `project.json`
+  is safely pushed) and says so. HTTPS-PUT endpoints are
   write-only, so sync needs WebDAV or S3 (uploads/share links
   still work over HTTPS PUT).
 - **Client updates & share links** — generate a branded
@@ -172,6 +188,18 @@ placeholder images would not be honest.
   project and can delete local originals whose upload is confirmed
   (metadata + thumbnail stay, original remains on your server and
   can be re-downloaded explicitly).
+- **Exports & webhook, no marketplace** — captures/project CSV and
+  project/all-projects JSON for spreadsheets and other tools,
+  deadline `.ics`/calendar intent, and an optional signed webhook
+  (HMAC-SHA256, `X-SiteCam-Event`/`-Delivery`/`-Signature` headers,
+  bounded retry, de-duplication id) POSTed to a URL on your own
+  server on upload-complete/report-generated. The signing secret
+  is encrypted on the phone and never sent. See
+  [docs/SERVER-SETUP.md](docs/SERVER-SETUP.md#webhook-optional).
+- **On-device analysis, no cloud AI** — blur/low-detail warning,
+  near-duplicate detection, auto-tag suggestions and a smart
+  project summary, all computed locally from perceptual hashes
+  stored with the capture. Nothing is uploaded for analysis.
 - **Find it again** — search across projects, clients, addresses,
   notes, tags, codes, transcripts, comments and invoices; filter
   captures by type/date/tag/author/favourites and sort them; star
@@ -195,7 +223,7 @@ placeholder images would not be honest.
   (including S3) as a stream instead of loading into memory.
 - **No middleman** — no sign-up, no subscription, no tracking, no
   default cloud. The `INTERNET` permission exists solely to reach the
-  server you configure.
+  server (and optional webhook URL) you configure.
 
 ## Server setup
 
@@ -241,7 +269,12 @@ before saving.
 - Uploads are path-style PUTs signed with AWS Signature
   Version 4 (signing lives in the Rust core, unit-tested against
   known answers); sync lists with ListObjectsV2. Large files are
-  hashed and streamed, not loaded into memory.
+  hashed and streamed, not loaded into memory, and files over
+  4.5 GB use S3 multipart upload (64 MiB parts, aborted on
+  failure so orphaned parts do not fill the bucket). If your
+  endpoint already names the bucket as a virtual host
+  (`https://sitecam.s3.…`), SiteCam detects that and does not
+  duplicate the bucket in the path.
 
 ### Generic HTTPS PUT
 
@@ -255,7 +288,8 @@ defaults on): tick **Auto-upload after capture** in Server settings
 if you want captures to go up on their own; a manual upload ignores
 the Wi-Fi-only gate. Prefer `https://` endpoints: `http://` is
 accepted for LAN servers but sends credentials unencrypted, and the
-app warns when you save one. Self-signed certificates are not
+app warns when you save one (the manifest therefore allows
+cleartext traffic, but only ever to the endpoint you configured). Self-signed certificates are not
 accepted (Android system trust only, no ignore-errors switch) —
 use a publicly trusted certificate or LAN `http://`. Credentials
 are stored encrypted via AndroidKeyStore (AES-GCM), are bound to this phone (never in
@@ -265,8 +299,8 @@ backups or exports), and are never logged.
 
 No account, no analytics, no trackers, no default cloud, no
 third-party endpoints in the code: the only network traffic is
-to the server you configure, and until you configure one the app
-makes none. Android backup of app data is disabled; your data
+to the server you configure (plus your optional webhook URL), and
+until you configure either the app makes none. Android backup of app data is disabled; your data
 leaves the phone only via your server, a share you start, or an
 export/backup file you explicitly create. Full detail — data flows,
 the exact permission list, credential storage, backup behaviour and
@@ -278,7 +312,7 @@ deletion — is in [PRIVACY.md](PRIVACY.md).
 | Camera | In-app camera | Falls back to the system camera app |
 | Microphone | Voice notes, video audio | Voice notes unavailable; video records silent |
 | Notifications | Upload/sync results | Uploads still run, silently |
-| Internet / network state | Your server; Wi-Fi-only gate | — (core to the own-server model) |
+| Internet / network state | Your server/webhook; Wi-Fi-only gate | — (core to the own-server model) |
 | Foreground service (dataSync) | Background upload queue | — |
 | Biometric | Optional app-lock unlock | PIN unlock still works |
 
@@ -299,9 +333,12 @@ rectangular with no perspective correction or OCR, barcode scanning
 needs an installed scanner app (or manual entry), speech-to-text
 depends on the device's recogniser service, the map is a plotted
 coordinate canvas with no bundled tiles (open-in-maps hands off to
-your maps app), and the in-app camera, biometric unlock and other
-device paths still need a real-device pass — the system camera
-fallback exists precisely so a camera failure never loses a shot.
+your maps app), WebDAV uploads have no chunked/resume protocol (a
+huge video interrupted mid-PUT restarts and may hit your server's
+size limit — S3 gets multipart instead), and the in-app camera,
+biometric unlock and other device paths still need a full
+real-device pass at 1.5.0 — the system camera fallback exists
+precisely so a camera failure never loses a shot.
 
 ## How it's built
 
@@ -310,8 +347,9 @@ fallback exists precisely so a camera failure never loses a shot.
   report filtering/templates and HTML generation, form validation,
   money/invoice totals, crew/mentions, sync conflict decisions,
   zip validation, WebDAV/S3 listing parsers, search scoring,
-  capture filters, duplicate grouping, haversine/bearing, PIN
-  hashing, unit tests (58).
+  capture filters, duplicate/near-duplicate grouping,
+  haversine/bearing, PIN hashing, CSV/JSON/.ics export, webhook
+  request building/signing, unit tests (113).
 - `app/` — thin Android shell (Java, programmatic UI)
   calling the Rust core over JNI.
 - No Gradle. `build.sh` runs cargo → aapt2 → javac → d8 → zipalign →
@@ -334,7 +372,7 @@ rustup target add aarch64-linux-android
 ./build.sh                 # arm64-v8a APK in dist/ (phones)
 ABI=x86_64 ./build.sh      # emulator ABI (also: armeabi-v7a)
 SIGN=0 ./build.sh          # unsigned smoke build
-cd core && cargo test      # core unit tests (58, host-side)
+cd core && cargo test      # core unit tests (113, host-side)
 ```
 
 Signing a build you intend to install over a release: see
@@ -384,11 +422,12 @@ was written down, and codes only ever increase from there).
 ## Documentation
 
 - [docs/SERVER-SETUP.md](docs/SERVER-SETUP.md) — Nextcloud/WebDAV,
-  MinIO/S3-compatible and HTTPS-PUT setup, step by step, with
-  troubleshooting.
-- [docs/FAQ.md](docs/FAQ.md) — installing/updating, backup/restore,
-  permissions, where data lives, integrity check, app-lock recovery
-  limits, storage cleanup.
+  MinIO/S3-compatible and HTTPS-PUT setup, the optional webhook,
+  step by step, with troubleshooting.
+- [docs/FAQ.md](docs/FAQ.md) — installing/updating/signing, camera
+  lenses, uploads that wait, backup/restore, permissions, where
+  data lives, integrity check, app-lock recovery limits, storage
+  cleanup.
 - [PRIVACY.md](PRIVACY.md) — data flows, exact permissions,
   credential storage, backup behaviour, deletion.
 - [CHANGELOG.md](CHANGELOG.md) — what changed in each release.

@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="io.github.hitduress67.sitecam"
-    android:versionCode="10500"
-    android:versionName="1.5.0">
+    android:versionCode="10600"
+    android:versionName="1.6.0">
 
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34" />
 
@@ -34,8 +34,17 @@
     <uses-permission
         android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
 
+    <!-- Every hardware feature the permissions above imply is
+         optional, so the app still installs on devices without a
+         camera/autofocus/microphone/GPS (store filtering would
+         otherwise treat CAMERA as requiring autofocus, and fine
+         location as requiring GPS). -->
     <uses-feature android:name="android.hardware.camera" android:required="false" />
+    <uses-feature android:name="android.hardware.camera.autofocus" android:required="false" />
     <uses-feature android:name="android.hardware.microphone" android:required="false" />
+    <uses-feature android:name="android.hardware.location" android:required="false" />
+    <uses-feature android:name="android.hardware.location.network" android:required="false" />
+    <uses-feature android:name="android.hardware.location.gps" android:required="false" />
 
     <!-- Package visibility for the optional external helpers:
          speech recogniser and barcode scanner app. SiteCam bundles
@@ -43,6 +52,19 @@
     <queries>
         <intent>
             <action android:name="android.speech.action.RECOGNIZE_SPEECH" />
+        </intent>
+        <!-- SpeechRecognizer.isRecognitionAvailable() queries the
+             recognition *service*; without this it reports false
+             on Android 11+ even when a recogniser is installed. -->
+        <intent>
+            <action android:name="android.speech.RecognitionService" />
+        </intent>
+        <!-- Branding logo picker resolveActivity() check
+             (ACTION_OPEN_DOCUMENT, image/*). -->
+        <intent>
+            <action android:name="android.intent.action.OPEN_DOCUMENT" />
+            <category android:name="android.intent.category.OPENABLE" />
+            <data android:mimeType="image/*" />
         </intent>
         <intent>
             <action android:name="com.google.zxing.client.android.SCAN" />
@@ -64,22 +86,50 @@
             <data android:mimeType="vnd.android.cursor.dir/event" />
         </intent>
     </queries>
-    <uses-feature android:name="android.hardware.location.gps" android:required="false" />
 
     <!-- allowBackup=false (1.0.0): server credentials are bound to
          this phone's KeyStore and project data leaves only via the
-         in-app export/backup the user explicitly runs. -->
+         in-app export/backup the user explicitly runs.
+         usesCleartextTraffic=true is deliberate and narrow in
+         effect: the ONLY endpoint SiteCam ever contacts is the
+         server the user configures (check_manifest.py fails on
+         any hardcoded host), and a plain-http LAN server is a
+         supported, explicitly warned-about choice in the UI.
+         Without this, targetSdk 34 defaults cleartext off and
+         HttpURLConnection throws on every http:// upload.
+         extractNativeLibs=false + useEmbeddedDex=true: build.sh
+         stores libsitecam.so (16 KiB-aligned) and classes.dex
+         uncompressed, so Android mmaps both straight from the
+         APK instead of extracting copies at install time —
+         smaller installed size, faster install and cold start.
+         (useEmbeddedDex is API 29+; older devices ignore it and
+         extract the dex as before.) No largeHeap: the honest
+         default; bitmap work must fit the normal heap. -->
     <application
         android:label="@string/app_name"
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher_round"
         android:allowBackup="false"
+        android:extractNativeLibs="false"
+        android:useEmbeddedDex="true"
+        android:usesCleartextTraffic="true"
+        android:supportsRtl="true"
         android:hardwareAccelerated="true"
         android:theme="@style/AppTheme">
 
+        <!-- singleTop: launcher/notification re-entry (the
+             notification PendingIntent uses CLEAR_TOP) reuses the
+             running MainActivity and its state instead of
+             destroying and recreating it. configChanges below is
+             deliberately only orientation|screenSize|
+             keyboardHidden on every activity: font scale, locale,
+             uiMode, density and fold-state changes recreate the
+             activity so programmatic layouts re-measure with the
+             new configuration instead of going stale. -->
         <activity
             android:name=".MainActivity"
             android:exported="true"
+            android:launchMode="singleTop"
             android:screenOrientation="portrait"
             android:configChanges="orientation|screenSize|keyboardHidden">
             <intent-filter>

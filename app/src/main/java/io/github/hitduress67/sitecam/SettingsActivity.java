@@ -663,6 +663,11 @@ public class SettingsActivity extends Activity {
                 error.setText("PIN must be 4-8 digits.");
                 return;
             }
+            if (AppLock.isWeakPin(wanted)) {
+                error.setText("That PIN is too guessable — avoid "
+                        + "repeated or sequential digits.");
+                return;
+            }
             if (!wanted.equals(confirm.getText().toString().trim())) {
                 error.setText("PINs do not match. Type the same PIN "
                         + "twice.");

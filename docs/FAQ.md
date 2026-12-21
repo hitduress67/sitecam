@@ -45,6 +45,16 @@ cannot install over them (Android refuses, usually with an
 That is the last uninstall transition; every later update installs
 in place.
 
+### How do I know an APK really is SiteCam's release?
+
+Check the signer fingerprint (README "Signing") with
+`apksigner verify --print-certs SiteCam-<version>-arm64-v8a.apk`
+on a computer, or simply install it over your existing SiteCam:
+Android refuses an update signed by a different key, so a clean
+in-place update from a previous permanent-signed release proves
+the same signer. A first install has nothing to compare against —
+download only from the project's GitHub Releases.
+
 ### "App not installed" for other reasons
 
 - **Older version than the one installed:** Android will not
@@ -115,8 +125,10 @@ content hash. The losing copy is always preserved — locally and in
 `<Project>/conflicts/` on the server — and you get a notice; nothing
 is silently lost. There is no per-field merge, so if two people edit
 the same project's checklist at the same time, one version wins and
-the other is in `conflicts/` to recover by hand. Capture files
-themselves are additive and are not deleted by sync.
+the other is in `conflicts/` to recover by hand. Capture files are additive when downloading; when a push wins,
+captures deleted on that phone are removed from the server too
+(and the sync result reports it), so a shared folder does not keep
+photos you deleted.
 
 ### What is the integrity check?
 
@@ -194,6 +206,20 @@ encryption for that.
 
 ## Capture problems
 
+### How do the camera lenses / zoom work? Why no 0.5x or 3x?
+
+Since 1.4.0 the camera stays open after each shot (captures
+finalise in the background; close/back/gallery exits), the preview
+is letterboxed at full field of view instead of fill-cropped, and
+0.5x/1x/3x pills appear **where the phone exposes those lenses** to
+apps — via logical multi-camera zoom or standalone physical
+cameras, with honest digital-zoom steps as the fallback. If your
+phone does not expose an ultra-wide/telephoto to third-party apps,
+that pill simply is not there; depth/IR auxiliary cameras are
+deliberately not offered. Pinch/slider zoom crosses lenses, and
+lens/zoom survive switching between photo and video. The front
+camera has no lens pills, and its "torch" is a screen light.
+
 ### The in-app camera fails / shows a black preview
 
 SiteCam falls back to the system camera app automatically on camera
@@ -201,7 +227,8 @@ errors, and you can choose the system camera permanently in
 **More → Settings** (camera choice). A capture in progress survives
 the app being killed while the camera is open: the completed file is
 offered for recovery on next launch rather than stranded or
-duplicated. Honest status: the in-app camera (like GPS, background
+duplicated. Honest status: the 1.4.0 camera rework came from real
+Galaxy S23 FE testing of 1.3.0, but 1.5.0 (like GPS, background
 uploads and biometric unlock) is verified by build/CI and code
 audit, **not yet by a full real-device pass** — if it misbehaves on
 your phone, the system-camera setting is the workaround and a bug
@@ -229,6 +256,19 @@ whether it stays on-device depend on your phone's recogniser
 service. Barcode/QR scanning hands off to an installed scanner app
 (ZXing intent) or manual entry. Document scanning is a rectangular
 crop + enhance with a manual text field — there is no OCR.
+
+### Uploads are waiting / stuck / failed — what do I check?
+
+Auto-upload is off by default (**More → Server settings → Auto-upload
+after capture**, then Save) and Wi-Fi-only is on by default, so on
+mobile data uploads wait by design; a manual upload overrides the
+Wi-Fi gate. Queued entries retry with backoff and honour the
+server's `Retry-After`; permanent errors (bad credentials, no
+permission, no space) are parked rather than retried forever — fix
+the cause using the exact error text and
+[SERVER-SETUP.md](SERVER-SETUP.md#troubleshooting), then retry
+manually. Leaving the app does not stop the queue (background
+foreground service, with an ongoing notification).
 
 ## Sharing and clients
 

@@ -3249,8 +3249,11 @@ public class CameraActivity extends Activity {
         finaliseAsync(savedName, isVideo, takenAt, loc);
     }
 
+    private static final Object QUEUE_LOCK = new Object();
+
     private void queueForFinalise(String name, boolean isVideo,
                                   long takenAt, Location loc) {
+      synchronized (QUEUE_LOCK) {
         try {
             org.json.JSONArray queue = new org.json.JSONArray(
                     getSharedPreferences("camera_queue", MODE_PRIVATE)
@@ -3272,9 +3275,11 @@ public class CameraActivity extends Activity {
                     .putString("queue", queue.toString()).commit();
         } catch (Exception ignored) {
         }
+      }
     }
 
     private void dequeueFinalised(String name) {
+      synchronized (QUEUE_LOCK) {
         try {
             org.json.JSONArray queue = new org.json.JSONArray(
                     getSharedPreferences("camera_queue", MODE_PRIVATE)
@@ -3291,6 +3296,7 @@ public class CameraActivity extends Activity {
                     .putString("queue", kept.toString()).commit();
         } catch (Exception ignored) {
         }
+      }
     }
 
     private void finaliseAsync(String name, boolean isVideo,

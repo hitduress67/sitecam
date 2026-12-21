@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Android 12+ splash screen: brand navy with the launcher
+         foreground mark, instead of the default blank/light
+         window preview while MainActivity builds its first
+         screen. Pre-31 devices keep the plain AppTheme.
+         Items duplicated from values/styles.xml: a v31 style
+         cannot inherit from the default-config style of the
+         same name. Keep the two in sync. -->
+    <style name="AppTheme" parent="@android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">#F7F8FA</item>
+        <item name="android:statusBarColor">#FFFFFF</item>
+        <item name="android:navigationBarColor">#FFFFFF</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar">true</item>
+        <item name="android:colorPrimary">#0967D2</item>
+        <item name="android:colorPrimaryDark">#0F2A43</item>
+        <item name="android:colorAccent">#0967D2</item>
+        <item name="android:textColorPrimary">#1D262B</item>
+        <item name="android:textColorSecondary">#66707A</item>
+        <item name="android:fontFamily">sans-serif</item>
+        <item name="android:windowSplashScreenBackground">#0F2A43</item>
+        <item name="android:windowSplashScreenAnimatedIcon">@drawable/ic_launcher_foreground</item>
+        <item name="android:windowSplashScreenIconBackgroundColor">#0F2A43</item>
+    </style>
+</resources>

@@ -7,9 +7,13 @@ import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.Path;
 import android.os.Bundle;
+import android.text.InputFilter;
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.WindowManager;
+import android.widget.Button;
 import android.widget.EditText;
+import android.widget.TextView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.Toast;
@@ -19,6 +23,8 @@ import org.json.JSONObject;
 
 import java.io.File;
 import java.io.FileOutputStream;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
@@ -39,21 +45,37 @@ public class SignatureActivity extends Activity {
     private String contextLabel;
     private DrawView drawView;
     private EditText nameField;
+    private TextView status;
+    private Button saveButton;
     private boolean saving;
 
-    /** White signing pad; strokes kept as paths so clear/save are exact. */
+    /**
+     * White signing pad; strokes kept as paths so clear/save are
+     * exact. Points are stored normalised to the pad (0..1) so a
+     * signature survives rotation/resize at the same relative
+     * position, and total points/strokes are capped so a stuck
+     * finger or scribble attack cannot grow memory or the
+     * instance-state bundle without bound.
+     */
     private static final class DrawView extends View {
+        static final int MAX_POINTS = 5000;
+        static final int MAX_STROKES = 200;
         final List<Path> strokes = new ArrayList<>();
-        /** Stroke points, for instance-state restore. */
+        /** Normalised stroke points, for instance-state restore. */
         final List<List<float[]>> strokePoints = new ArrayList<>();
         private Path current;
         private List<float[]> currentPoints;
         private int activePointer = -1;
+        private int totalPoints;
+        private boolean capNotified;
+        Runnable onCapReached;
         private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
 
         DrawView(Activity activity) {
             super(activity);
             setBackgroundColor(Color.WHITE);
+            setContentDescription("Signature pad. Draw the "
+                    + "signature with a finger.");
             paint.setColor(Color.BLACK);
             paint.setStyle(Paint.Style.STROKE);
             paint.setStrokeWidth(6f);
@@ -61,10 +83,51 @@ public class SignatureActivity extends Activity {
             paint.setStrokeJoin(Paint.Join.ROUND);
         }
 
+        private float[] normalised(float x, float y) {
+            float nx = getWidth() <= 0 ? 0
+                    : Math.max(0f, Math.min(1f, x / getWidth()));
+            float ny = getHeight() <= 0 ? 0
+                    : Math.max(0f, Math.min(1f, y / getHeight()));
+            return new float[]{nx, ny};
+        }
+
+        private boolean addPoint(float x, float y, boolean force) {
+            if (current == null || currentPoints == null) return false;
+            if (totalPoints >= MAX_POINTS) {
+                if (!capNotified) {
+                    capNotified = true;
+                    if (onCapReached != null) onCapReached.run();
+                }
+                return false;
+            }
+            float[] point = normalised(x, y);
+            if (!force && !currentPoints.isEmpty()) {
+                float[] last = currentPoints.get(
+                        currentPoints.size() - 1);
+                float dx = (point[0] - last[0]) * getWidth();
+                float dy = (point[1] - last[1]) * getHeight();
+                // Downsample sub-2px jitter: same ink, far fewer
+                // points to store and restore.
+                if (dx * dx + dy * dy < 4f) return false;
+            }
+            currentPoints.add(point);
+            totalPoints++;
+            float px = point[0] * getWidth();
+            float py = point[1] * getHeight();
+            if (currentPoints.size() == 1) current.moveTo(px, py);
+            else current.lineTo(px, py);
+            return true;
+        }
+
         @Override
         public boolean onTouchEvent(MotionEvent event) {
             switch (event.getActionMasked()) {
                 case MotionEvent.ACTION_DOWN: {
+                    if (strokePoints.size() >= MAX_STROKES
+                            || totalPoints >= MAX_POINTS) {
+                        if (onCapReached != null) onCapReached.run();
+                        return true;
+                    }
                     // The pad sits in a ScrollView: without this,
                     // vertical strokes scroll the page instead.
                     if (getParent() != null) {
@@ -72,14 +135,11 @@ public class SignatureActivity extends Activity {
                                 true);
                     }
                     activePointer = event.getPointerId(0);
-                    float x = event.getX();
-                    float y = event.getY();
                     current = new Path();
-                    current.moveTo(x, y);
                     strokes.add(current);
                     currentPoints = new ArrayList<>();
-                    currentPoints.add(new float[]{x, y});
                     strokePoints.add(currentPoints);
+                    addPoint(event.getX(), event.getY(), true);
                     break;
                 }
                 case MotionEvent.ACTION_MOVE: {
@@ -87,28 +147,21 @@ public class SignatureActivity extends Activity {
                     if (current != null && index >= 0) {
                         for (int h = 0; h < event.getHistorySize();
                                 h++) {
-                            float hx = event.getHistoricalX(index, h);
-                            float hy = event.getHistoricalY(index, h);
-                            current.lineTo(hx, hy);
-                            currentPoints.add(new float[]{hx, hy});
+                            addPoint(event.getHistoricalX(index, h),
+                                    event.getHistoricalY(index, h),
+                                    false);
                         }
-                        float x = event.getX(index);
-                        float y = event.getY(index);
-                        current.lineTo(x, y);
-                        currentPoints.add(new float[]{x, y});
+                        addPoint(event.getX(index),
+                                event.getY(index), false);
                     }
                     break;
                 }
-                case MotionEvent.ACTION_UP:
-                case MotionEvent.ACTION_CANCEL: {
-                    if (current != null
-                            && event.getActionMasked()
-                                    == MotionEvent.ACTION_UP) {
-                        float x = event.getX();
-                        float y = event.getY();
-                        current.lineTo(x + 0.1f, y + 0.1f);
-                        currentPoints.add(
-                                new float[]{x + 0.1f, y + 0.1f});
+                case MotionEvent.ACTION_UP: {
+                    int index = event.findPointerIndex(activePointer);
+                    if (current != null && index >= 0) {
+                        // A tap must still leave a dot.
+                        addPoint(event.getX(index) + 0.1f,
+                                event.getY(index) + 0.1f, true);
                     }
                     current = null;
                     currentPoints = null;
@@ -120,7 +173,29 @@ public class SignatureActivity extends Activity {
                     performClick();
                     break;
                 }
+                case MotionEvent.ACTION_CANCEL: {
+                    // Interrupted stroke (call, gesture takeover):
+                    // discard the partial stroke rather than
+                    // signing with half a line the signer did not
+                    // finish.
+                    if (current != null && !strokes.isEmpty()) {
+                        strokes.remove(strokes.size() - 1);
+                        List<float[]> dropped = strokePoints.remove(
+                                strokePoints.size() - 1);
+                        totalPoints -= dropped.size();
+                    }
+                    current = null;
+                    currentPoints = null;
+                    activePointer = -1;
+                    if (getParent() != null) {
+                        getParent().requestDisallowInterceptTouchEvent(
+                                false);
+                    }
+                    break;
+                }
                 default:
+                    // Extra fingers (ACTION_POINTER_DOWN etc.) are
+                    // ignored: one signing finger only.
                     break;
             }
             invalidate();
@@ -144,26 +219,59 @@ public class SignatureActivity extends Activity {
                     maxY = Math.max(maxY, point[1]);
                 }
             }
+            // Normalised extents: a dot or a 2px wiggle is not a
+            // signature.
             return points >= 2
-                    && maxX >= 0 && minX <= getWidth()
-                    && maxY >= 0 && minY <= getHeight()
-                    && (maxX - minX) + (maxY - minY) > 4f;
+                    && (maxX - minX) * getWidth()
+                            + (maxY - minY) * getHeight() > 12f;
         }
 
         void restorePoints(List<List<float[]>> saved) {
             strokes.clear();
             strokePoints.clear();
+            totalPoints = 0;
             for (List<float[]> stroke : saved) {
-                if (stroke.isEmpty()) continue;
+                if (stroke.isEmpty()
+                        || strokePoints.size() >= MAX_STROKES) {
+                    continue;
+                }
+                List<float[]> copy = new ArrayList<>();
+                for (float[] point : stroke) {
+                    if (totalPoints >= MAX_POINTS) break;
+                    copy.add(new float[]{
+                            Math.max(0f, Math.min(1f, point[0])),
+                            Math.max(0f, Math.min(1f, point[1]))});
+                    totalPoints++;
+                }
+                if (!copy.isEmpty()) strokePoints.add(copy);
+            }
+            rebuildPaths();
+            invalidate();
+        }
+
+        private void rebuildPaths() {
+            strokes.clear();
+            for (List<float[]> stroke : strokePoints) {
                 Path path = new Path();
-                path.moveTo(stroke.get(0)[0], stroke.get(0)[1]);
-                for (int i = 1; i < stroke.size(); i++) {
-                    path.lineTo(stroke.get(i)[0], stroke.get(i)[1]);
+                for (int i = 0; i < stroke.size(); i++) {
+                    float px = stroke.get(i)[0] * getWidth();
+                    float py = stroke.get(i)[1] * getHeight();
+                    if (i == 0) path.moveTo(px, py);
+                    else path.lineTo(px, py);
                 }
                 strokes.add(path);
-                strokePoints.add(new ArrayList<>(stroke));
             }
-            invalidate();
+            current = null;
+            currentPoints = null;
+        }
+
+        @Override
+        protected void onSizeChanged(int w, int h, int oldw, int oldh) {
+            super.onSizeChanged(w, h, oldw, oldh);
+            // Normalised points re-project onto the new size.
+            if (w > 0 && h > 0 && !strokePoints.isEmpty()) {
+                rebuildPaths();
+            }
         }
 
         @Override
@@ -183,6 +291,8 @@ public class SignatureActivity extends Activity {
             strokePoints.clear();
             current = null;
             currentPoints = null;
+            totalPoints = 0;
+            capNotified = false;
             invalidate();
         }
 
@@ -200,11 +310,18 @@ public class SignatureActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        if (AppLock.isEnabled(this)) {
+            getWindow().addFlags(
+                    WindowManager.LayoutParams.FLAG_SECURE);
+        }
         AppLock.install(getApplication());
         projectId = getIntent().getStringExtra(EXTRA_PROJECT_ID);
         invoiceId = getIntent().getStringExtra(EXTRA_INVOICE_ID);
-        contextLabel = getIntent().getStringExtra(EXTRA_CONTEXT);
-        if (contextLabel == null) contextLabel = "";
+        // Context comes from the launching screen (and ultimately
+        // from project data): strip controls/bidi spoofing and cap
+        // it before it is shown or stored on the sign-off.
+        contextLabel = CrewStore.cleanText(
+                getIntent().getStringExtra(EXTRA_CONTEXT), 200);
 
         ScrollView scroll = new ScrollView(this);
         scroll.setBackgroundColor(Ui.BG);
@@ -215,6 +332,20 @@ public class SignatureActivity extends Activity {
         setContentView(scroll);
 
         Ui.screenHeader(this, root, "Sign-off", v -> finish());
+        if (!CrewStore.canWrite(this)) {
+            // Read-only profiles must not record sign-offs, even
+            // if some other screen launches this one. Explain
+            // instead of showing a pad that cannot save.
+            root.addView(Ui.text(this,
+                    "You are signed in as "
+                            + CrewStore.describeCurrent(this)
+                            + ", a read-only profile, so sign-offs "
+                            + "cannot be recorded. Ask a crew or "
+                            + "admin profile to record the sign-off.",
+                    15, Ui.MUTED));
+            root.addView(Ui.button(this, "← Back", v -> finish()));
+            return;
+        }
         if (!contextLabel.isEmpty()) {
             root.addView(Ui.text(this, contextLabel, 15, Ui.MUTED));
         }
@@ -224,9 +355,21 @@ public class SignatureActivity extends Activity {
         drawView.setLayoutParams(new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, Ui.dp(this, 220)));
         root.addView(drawView);
+        status = Ui.text(this, "", 14, Ui.ACCENT);
+        status.setAccessibilityLiveRegion(
+                View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        root.addView(status);
+        drawView.onCapReached = () -> status.setText(
+                "Signature pad is full — clear it to sign again.");
         nameField = Ui.field(this, root, "Signer's name", "");
-        root.addView(Ui.button(this, "Clear signature", v -> drawView.clear()));
-        root.addView(Ui.primaryButton(this, "Save sign-off", v -> save()));
+        nameField.setFilters(new InputFilter[]{
+                new InputFilter.LengthFilter(80)});
+        root.addView(Ui.button(this, "Clear signature", v -> {
+            drawView.clear();
+            status.setText("");
+        }));
+        saveButton = Ui.primaryButton(this, "Save sign-off", v -> save());
+        root.addView(saveButton);
         root.addView(Ui.button(this, "Cancel", v -> finish()));
         if (savedInstanceState != null) {
             nameField.setText(savedInstanceState.getString(
@@ -234,7 +377,11 @@ public class SignatureActivity extends Activity {
             float[] flat = savedInstanceState.getFloatArray("strokes");
             int[] counts = savedInstanceState.getIntArray(
                     "stroke_counts");
-            if (flat != null && counts != null) {
+            // Points are normalised; ignore pre-normalisation
+            // state rather than projecting pixel coords as 0..1.
+            if (flat != null && counts != null
+                    && savedInstanceState.getBoolean(
+                            "strokes_normalised", false)) {
                 List<List<float[]>> saved = new ArrayList<>();
                 int offset = 0;
                 for (int count : counts) {
@@ -276,107 +423,232 @@ public class SignatureActivity extends Activity {
             }
             outState.putFloatArray("strokes", flat);
             outState.putIntArray("stroke_counts", counts);
+            outState.putBoolean("strokes_normalised", true);
         }
     }
 
     private void save() {
         if (saving) return;
-        String name = nameField.getText().toString().trim();
-        if (name.length() > 200) name = name.substring(0, 200);
+        // Role can change while this screen is open (profile
+        // switch in another task, synced crew merge): check again
+        // at save time, not only on create.
+        if (!CrewStore.canWrite(this)) {
+            toast("Your profile is read-only, so this sign-off "
+                    + "cannot be saved.");
+            finish();
+            return;
+        }
+        String name = CrewStore.cleanText(
+                nameField.getText().toString(), 80);
         if (name.isEmpty()) {
+            status.setText("Add the signer's name first.");
             toast("Add the signer's name first.");
             return;
         }
         if (drawView.strokes.isEmpty() || !drawView.hasInk()) {
+            status.setText("Draw a signature first.");
             toast("Draw a signature first.");
             return;
         }
         saving = true;
-        JSONObject project = ProjectStore.load(this, projectId);
-        if (project == null) {
-            saving = false;
-            toast("Project not found.");
-            finish();
-            return;
+        if (saveButton != null) {
+            Ui.setButtonEnabled(this, saveButton, false, true);
         }
-        if (invoiceId != null && !invoiceId.isEmpty()) {
-            boolean found = false;
-            JSONArray invoices = project.optJSONArray("invoices");
-            if (invoices != null) {
-                for (int i = 0; i < invoices.length(); i++) {
-                    JSONObject invoice = invoices.optJSONObject(i);
-                    if (invoice != null && invoiceId.equals(
-                            invoice.optString("id"))) {
-                        found = true;
-                    }
-                }
-            }
-            if (!found) {
-                saving = false;
-                toast("That invoice no longer exists — sign-off "
-                        + "not saved.");
+        status.setText("Saving sign-off…");
+        // Render on the UI thread (needs the view); everything
+        // else — PNG encode, hashing, project load/save — runs
+        // off it so a large project.json cannot freeze the pad.
+        Bitmap bitmap = drawView.render();
+        String recordedById = CrewStore.currentId(this);
+        String recordedByName = CrewStore.currentName(this);
+        String recordedByRole = CrewStore.currentRole(this);
+        new Thread(() -> saveInBackground(bitmap, name, recordedById,
+                recordedByName, recordedByRole)).start();
+    }
+
+    /**
+     * Committed save, then best-effort upload — as separate steps.
+     * Once ProjectStore.save has referenced the PNG from
+     * project.json, nothing in the upload step may delete it:
+     * an upload failure leaves a saved sign-off that sync can
+     * send later, never a dangling reference.
+     */
+    private void saveInBackground(Bitmap bitmap, String name,
+                                  String recordedById,
+                                  String recordedByName,
+                                  String recordedByRole) {
+        File file = null;
+        boolean committed = false;
+        try {
+            JSONObject project = ProjectStore.load(this, projectId);
+            if (project == null) {
+                failSave("Project not found.", true);
                 return;
             }
-        }
-        File file = null;
-        try {
-            String fileName = "signature_"
-                    + UUID.randomUUID() + ".png";
-            file = ProjectStore.childFile(ProjectStore.projectDir(this, projectId), fileName);
-            Bitmap bitmap = drawView.render();
+            JSONObject invoice = null;
+            if (invoiceId != null && !invoiceId.isEmpty()) {
+                JSONArray invoices = project.optJSONArray("invoices");
+                if (invoices != null) {
+                    for (int i = 0; i < invoices.length(); i++) {
+                        JSONObject candidate = invoices.optJSONObject(i);
+                        if (candidate != null && invoiceId.equals(
+                                candidate.optString("id"))) {
+                            invoice = candidate;
+                        }
+                    }
+                }
+                if (invoice == null) {
+                    failSave("That invoice no longer exists — "
+                            + "sign-off not saved.", false);
+                    return;
+                }
+            }
+            String fileName = "signature_" + UUID.randomUUID() + ".png";
+            file = ProjectStore.childFile(
+                    ProjectStore.projectDir(this, projectId), fileName);
             boolean ok;
             try (FileOutputStream out = new FileOutputStream(file)) {
                 ok = bitmap.compress(Bitmap.CompressFormat.PNG, 100, out);
-            } finally {
-                bitmap.recycle();
             }
             if (!ok || !file.isFile() || file.length() == 0) {
                 file.delete();
-                saving = false;
-                toast("Could not save the signature image.");
+                failSave("Could not save the signature image.", false);
                 return;
             }
-            JSONObject signoff = new JSONObject();
+            long signedAt = System.currentTimeMillis() / 1000;
             String signoffId = UUID.randomUUID().toString();
+            // Integrity record: who recorded it, the exact PNG
+            // bytes, and a hash over the signed content (project,
+            // invoice snapshot, signer, context, time) so later
+            // edits to any of them are detectable against the
+            // sign-off. content_snapshot_id names that snapshot.
+            String pngHash = ProjectStore.sha256File(file);
+            JSONObject invoiceSnapshot = null;
+            if (invoice != null) {
+                invoiceSnapshot = new JSONObject();
+                invoiceSnapshot.put("id", invoice.optString("id"));
+                invoiceSnapshot.put("kind",
+                        CrewStore.cleanText(
+                                invoice.optString("kind"), 40));
+                invoiceSnapshot.put("number",
+                        CrewStore.cleanText(
+                                invoice.optString("number"), 80));
+                invoiceSnapshot.put("client",
+                        CrewStore.cleanText(
+                                invoice.optString("client"), 120));
+                invoiceSnapshot.put("currency",
+                        CrewStore.cleanText(
+                                invoice.optString("currency"), 10));
+                invoiceSnapshot.put("status",
+                        CrewStore.cleanText(
+                                invoice.optString("status"), 40));
+                invoiceSnapshot.put("items",
+                        invoice.optJSONArray("items") == null
+                                ? new JSONArray()
+                                : new JSONArray(invoice
+                                        .optJSONArray("items")
+                                        .toString()));
+                invoiceSnapshot.put("tax_rate_bps",
+                        invoice.optLong("tax_rate_bps"));
+                invoiceSnapshot.put("discount_minor",
+                        invoice.optLong("discount_minor"));
+            }
+            String snapshotId = UUID.randomUUID().toString();
+            String contentHash = sha256Hex(String.join("\n",
+                    "sitecam-signoff-v1",
+                    String.valueOf(projectId),
+                    invoiceSnapshot == null ? ""
+                            : invoiceSnapshot.toString(),
+                    name, contextLabel, String.valueOf(signedAt),
+                    recordedById, pngHash, snapshotId));
+            JSONObject signoff = new JSONObject();
             signoff.put("id", signoffId);
             signoff.put("name", name);
-            signoff.put("signed_at", System.currentTimeMillis() / 1000);
+            signoff.put("signed_at", signedAt);
             signoff.put("signature_file", fileName);
             signoff.put("context", contextLabel);
+            signoff.put("recorded_by_id", recordedById);
+            signoff.put("recorded_by_name", recordedByName);
+            signoff.put("recorded_by_role", recordedByRole);
+            signoff.put("signature_sha256", pngHash);
+            signoff.put("content_snapshot_id", snapshotId);
+            signoff.put("content_sha256", contentHash);
+            if (invoiceSnapshot != null) {
+                signoff.put("invoice_snapshot", invoiceSnapshot);
+            }
             JSONArray signoffs = project.optJSONArray("signoffs");
             if (signoffs == null) {
                 signoffs = new JSONArray();
                 project.put("signoffs", signoffs);
             }
             signoffs.put(signoff);
-            if (invoiceId != null && !invoiceId.isEmpty()) {
-                JSONArray invoices = project.optJSONArray("invoices");
-                if (invoices != null) {
-                    for (int i = 0; i < invoices.length(); i++) {
-                        JSONObject invoice = invoices.optJSONObject(i);
-                        if (invoice != null && invoiceId.equals(
-                                invoice.optString("id"))) {
-                            invoice.put("signoff_id", signoffId);
-                        }
-                    }
-                }
+            if (invoice != null) {
+                invoice.put("signoff_id", signoffId);
             }
             ActivityLog.append(this, project, "project",
                     "Sign-off recorded for " + name
                             + (contextLabel.isEmpty() ? ""
                                     : " (" + contextLabel + ")"), "");
             ProjectStore.save(this, project);
-            if (ServerSettings.load(this).autoUpload) {
-                UploadQueue.enqueueFile(this, projectId, fileName);
-                UploadQueue.process(this, false);
+            committed = true;
+
+            // Best-effort upload only, after the commit. Failure
+            // here is reported as a saved sign-off awaiting
+            // upload; the referenced PNG is never deleted.
+            boolean uploadQueued = true;
+            try {
+                if (ServerSettings.load(this).autoUpload) {
+                    UploadQueue.enqueueFile(this, projectId, fileName);
+                    UploadQueue.process(this, false);
+                }
+            } catch (Exception e) {
+                uploadQueued = false;
+                android.util.Log.e("SiteCam",
+                        "sign-off upload queue failed", e);
             }
-            toast("Sign-off saved for " + name + ".");
-            finish();
+            boolean queued = uploadQueued;
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                toast(queued
+                        ? "Sign-off saved for " + name + "."
+                        : "Sign-off saved for " + name
+                                + " on this phone. Upload could not "
+                                + "be queued and will need a sync.");
+                finish();
+            });
         } catch (Exception e) {
-            if (file != null) file.delete();
-            saving = false;
-            toast("Could not save sign-off: " + e.getMessage());
+            android.util.Log.e("SiteCam", "sign-off save failed", e);
+            if (!committed && file != null) file.delete();
+            failSave(committed
+                    ? "Sign-off saved on this phone."
+                    : "Could not save sign-off. Try again.", false);
+        } finally {
+            bitmap.recycle();
         }
+    }
+
+    private void failSave(String message, boolean finish) {
+        runOnUiThread(() -> {
+            saving = false;
+            if (isFinishing() || isDestroyed()) return;
+            if (saveButton != null) {
+                Ui.setButtonEnabled(this, saveButton, true, true);
+            }
+            if (status != null) status.setText(message);
+            toast(message);
+            if (finish) finish();
+        });
+    }
+
+    private static String sha256Hex(String text) throws Exception {
+        MessageDigest digest = MessageDigest.getInstance("SHA-256");
+        StringBuilder sb = new StringBuilder(64);
+        for (byte b : digest.digest(
+                text.getBytes(StandardCharsets.UTF_8))) {
+            sb.append(String.format(java.util.Locale.US, "%02x",
+                    b & 0xFF));
+        }
+        return sb.toString();
     }
 
     private void toast(String s) {

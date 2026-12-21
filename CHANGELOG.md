@@ -8,6 +8,40 @@ going forward (the initial 0.1.0 build used versionCode 1).
 
 ## [Unreleased]
 
+## [1.6.0 "Anvil"] - 2026-12-21
+
+Swarm loop wave 2: six parallel workstreams (MainActivity,
+crew/security, capture/feed, docs, data store, build/size)
+integrated. APK shrinks ~17% with R8 + stored/mmap dex and
+native lib; cleartext LAN-server uploads actually work now
+(manifest allowed it, targetSdk default had blocked it).
+
+### Fixed
+- **MainActivity**: camera finalise queue wiped before
+  processing (captures stranded), dialog stacking, onboarding
+  stranded, double-tap hazards, UI-thread delete/upload/summary,
+  report cancel ignored, scroll/state loss, archived capture
+  dead buttons, share-dialog dead ends.
+- **Crew/security**: app-lock external-return grace never
+  expired, unauthenticated lock reset, viewer could sign off,
+  imported snapshot could remove every admin, profile downgrade
+  trap, signature integrity hashes + recorder stamp, corrupt
+  crew.json minting admin, transactional crew edits, weak PINs.
+- **Data**: backup heal destroying the good .bak, unsynchronised
+  heal vs save, capture named "project" overwriting project.json,
+  finalise retry losing sidecar/upload, NaN GPS losing captures,
+  prefs type crash loop, notification ID races, provider MIME.
+- **Build**: compiling against android-36 (crash risk on
+  Android 14), missing <queries> for speech/logo picker,
+  store-filtering features, reproducible builds.
+
+### Added
+- Bulk capture actions (tag/favourite/walkthrough/delete),
+  walkthrough reorder + ZIP/text export, feed filters and
+  orphan comments, compare swap/reset-zoom/portrait stacking,
+  documentation accuracy pass (webhook privacy disclosure,
+  server/FAQ guides).
+
 ## [1.5.0 "Forge"] - 2026-12-21
 
 Swarm loop release: six parallel workstreams (camera QA, UX,
@@ -85,15 +119,6 @@ integrated. Roughly 150 further faults found and fixed.
   discovery, nothing model-specific.
 
 
-### Changed
-- **Permanent release signing**: 1.2.0 re-signed with a single
-  long-lived release key (cert SHA-256
-  `d29099ba…e4b034`, full fingerprint in README "Signing"); CI
-  signs with the same key via Actions secrets. 1.1.0-and-earlier
-  users: export backup (More → Data, backup &
-  storage), uninstall, install
-  re-signed 1.2.0, import — the last uninstall transition.
-
 ## [1.3.0 "Hive"] - 2026-12-20
 
 Swarm release: six parallel workstreams integrated.
@@ -123,6 +148,16 @@ Swarm release: six parallel workstreams integrated.
 - 93 Rust core tests (was 58); native library ~10% smaller.
 
 ## [1.2.0 "Fixes"] - 2026-12-20
+
+
+### Changed
+- **Permanent release signing**: 1.2.0 re-signed with a single
+  long-lived release key (cert SHA-256
+  `d29099ba…e4b034`, full fingerprint in README "Signing"); CI
+  signs with the same key via Actions secrets. 1.1.0-and-earlier
+  users: export backup (More → Data, backup &
+  storage), uninstall, install
+  re-signed 1.2.0, import — the last uninstall transition.
 
 A full fault audit of every feature (camera, projects, viewer,
 markup, checklists/forms, reports/invoices, crew/roles, server

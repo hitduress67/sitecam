@@ -20,15 +20,29 @@ public class ProofProvider extends ContentProvider {
     public static final String AUTHORITY = "io.github.hitduress67.sitecam.files";
 
     public static Uri uriFor(String projectId, String fileName) {
+        // Normalise to what resolve() will accept and what is on
+        // disk: the folder is safeProjectId(id), and capture names
+        // are flat. Passing a raw id/name with separators used to
+        // mint a URI that could never be opened (appendPath encodes
+        // the slash, resolve then rejects the segment) — shares
+        // and system-camera writes failed with no explanation.
+        String safeId = ProjectStore.safeProjectId(projectId);
+        String safeName = ProjectStore.childFile(
+                new File("."), fileName).getName();
         return new Uri.Builder()
                 .scheme("content")
                 .authority(AUTHORITY)
-                .appendPath(projectId)
-                .appendPath(fileName)
+                .appendPath(safeId)
+                .appendPath(safeName)
                 .build();
     }
 
     private File resolve(Uri uri) throws FileNotFoundException {
+        if (uri == null || getContext() == null
+                || !"content".equals(uri.getScheme())
+                || !AUTHORITY.equals(uri.getAuthority())) {
+            throw new FileNotFoundException("bad uri");
+        }
         List<String> parts = uri.getPathSegments();
         if (parts.size() != 2) {
             throw new FileNotFoundException("bad uri");
@@ -70,7 +84,8 @@ public class ProofProvider extends ContentProvider {
     public ParcelFileDescriptor openFile(Uri uri, String mode) throws FileNotFoundException {
         File file = resolve(uri);
         int flags;
-        String m = mode == null ? "r" : mode;
+        String m = mode == null ? "r"
+                : mode.trim().toLowerCase(java.util.Locale.US);
         switch (m) {
             case "w":
             case "wt":
@@ -98,48 +113,99 @@ public class ProofProvider extends ContentProvider {
             default:
                 throw new FileNotFoundException("bad mode: " + mode);
         }
-        if ((flags & ParcelFileDescriptor.MODE_WRITE_ONLY) != 0
-                || (flags & ParcelFileDescriptor.MODE_READ_WRITE) != 0) {
+        boolean writing =
+                (flags & ParcelFileDescriptor.MODE_WRITE_ONLY) != 0
+                        || (flags
+                                & ParcelFileDescriptor.MODE_READ_WRITE)
+                                != 0;
+        if (writing) {
+            if (file.isDirectory()) {
+                throw new FileNotFoundException("bad path");
+            }
             File parent = file.getParentFile();
-            if (parent != null) parent.mkdirs();
+            if (parent != null && !parent.isDirectory()) {
+                parent.mkdirs();
+            }
+            if (parent == null || !parent.isDirectory()) {
+                throw new FileNotFoundException("bad path");
+            }
+        } else if (!file.isFile()) {
+            // Missing file (or a directory, whose fd opens but
+            // reads as EISDIR in the recipient): fail here, where
+            // the caller gets a clean FileNotFoundException.
+            throw new FileNotFoundException("bad path");
         }
         return ParcelFileDescriptor.open(file, flags);
     }
 
     @Override
     public String getType(Uri uri) {
+        if (uri == null || uri.getPathSegments().size() != 2) {
+            return null;
+        }
         String name = uri.getLastPathSegment();
         String lower = name == null ? ""
                 : name.toLowerCase(java.util.Locale.US);
-        if (lower.endsWith(".html")) return "text/html";
-        if (lower.endsWith(".pdf")) return "application/pdf";
-        if (lower.endsWith(".png")) return "image/png";
-        if (lower.endsWith(".json")) return "application/json";
-        if (lower.endsWith(".csv")) return "text/csv";
-        if (lower.endsWith(".ics")) return "text/calendar";
-        if (lower.endsWith(".mp4")) return "video/mp4";
-        if (lower.endsWith(".m4a")) return "audio/mp4";
-        if (lower.endsWith(".mov")) return "video/quicktime";
-        if (lower.endsWith(".webp")) return "image/webp";
-        if (lower.endsWith(".gif")) return "image/gif";
-        if (lower.endsWith(".txt")) return "text/plain";
-        if (lower.endsWith(".zip")) return "application/zip";
+        int dot = lower.lastIndexOf('.');
+        String ext = dot > 0 && dot < lower.length() - 1
+                ? lower.substring(dot + 1) : "";
+        if (!ext.isEmpty()) {
+            String type = android.webkit.MimeTypeMap.getSingleton()
+                    .getMimeTypeFromExtension(ext);
+            if (type != null) return type;
+            // Unknown extension: say so instead of claiming every
+            // file is a JPEG (voice notes/scans/reports shared
+            // with the wrong type were rejected by some targets).
+            switch (ext) {
+                case "heic": return "image/heic";
+                case "heif": return "image/heif";
+                case "m4a": return "audio/mp4";
+                case "ics": return "text/calendar";
+                case "md": return "text/markdown";
+                default: return "application/octet-stream";
+            }
+        }
         return "image/jpeg";
     }
 
     @Override
-    public Cursor query(Uri uri, String[] p, String s, String[] a,
-                        String o) {
+    public Cursor query(Uri uri, String[] projection, String s,
+                        String[] a, String o) {
         // Share targets ask for display name/size; returning null
-        // makes some apps reject the attachment.
+        // makes some apps reject the attachment. A missing file
+        // returns null too, instead of a size-0 row that sends the
+        // target on to a failing open.
         try {
             File file = resolve(uri);
+            if (!file.isFile()) return null;
+            java.util.List<String> columns =
+                    new java.util.ArrayList<>();
+            if (projection != null) {
+                for (String column : projection) {
+                    if (android.provider.OpenableColumns.DISPLAY_NAME
+                                    .equals(column)
+                            || android.provider.OpenableColumns.SIZE
+                                    .equals(column)) {
+                        columns.add(column);
+                    }
+                }
+            }
+            if (columns.isEmpty()) {
+                columns.add(android.provider.OpenableColumns
+                        .DISPLAY_NAME);
+                columns.add(android.provider.OpenableColumns.SIZE);
+            }
             android.database.MatrixCursor cursor =
-                    new android.database.MatrixCursor(new String[]{
-                            android.provider.OpenableColumns.DISPLAY_NAME,
-                            android.provider.OpenableColumns.SIZE});
-            cursor.addRow(new Object[]{file.getName(),
-                    file.isFile() ? file.length() : 0L});
+                    new android.database.MatrixCursor(
+                            columns.toArray(new String[0]));
+            Object[] row = new Object[columns.size()];
+            for (int i = 0; i < columns.size(); i++) {
+                row[i] = android.provider.OpenableColumns.SIZE
+                        .equals(columns.get(i))
+                        ? (Object) file.length()
+                        : (Object) file.getName();
+            }
+            cursor.addRow(row);
             return cursor;
         } catch (Exception e) {
             return null;

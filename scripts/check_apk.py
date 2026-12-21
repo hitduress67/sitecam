@@ -17,6 +17,7 @@ aapt2 is found via $AAPT2, $ANDROID_SDK_ROOT/$ANDROID_HOME, or
 import argparse
 import os
 import re
+import struct
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
@@ -140,15 +141,82 @@ def check_apk(apk: Path, abi: str) -> list:
 
     try:
         with zipfile.ZipFile(apk) as archive:
-            names = archive.namelist()
+            infos = archive.infolist()
     except zipfile.BadZipFile:
         return errors + [f"{apk} is not a zip/APK"]
+    names = [info.filename for info in infos]
     for required in ("AndroidManifest.xml", "classes.dex", f"lib/{abi}/libsitecam.so"):
         if required not in names:
             errors.append(f"APK missing {required}")
     for name in names:
         if name.lower().endswith((".keystore", ".jks", ".pem", ".key")):
             errors.append(f"key material inside APK: {name}")
+    errors.extend(check_entries(apk, infos, abi))
+    return errors
+
+
+def data_offset(apk: Path, info: zipfile.ZipInfo) -> int:
+    """Offset of an entry's data in the file (local header parsed
+    directly: zipalign pads via the *local* extra field, which
+    the central directory does not reliably mirror)."""
+    with open(apk, "rb") as fh:
+        fh.seek(info.header_offset)
+        header = fh.read(30)
+    if len(header) < 30 or header[:4] != b"PK\x03\x04":
+        return -1
+    name_len, extra_len = struct.unpack("<HH", header[26:30])
+    return info.header_offset + 30 + name_len + extra_len
+
+
+def check_entries(apk: Path, infos, abi: str) -> list:
+    """Packaging contract build.sh + manifest rely on:
+    extractNativeLibs=false and useEmbeddedDex=true only work
+    when the .so and classes.dex are stored uncompressed, the
+    .so page-aligned (16 KiB for current devices, 4 KiB floor),
+    and there is exactly one dex. Directory entries and
+    duplicates are pure waste/confusion.
+    """
+    errors = []
+    names = [info.filename for info in infos]
+    if len(names) != len(set(names)):
+        errors.append(f"duplicate APK entries: {sorted(names)}")
+    for info in infos:
+        if info.filename.endswith("/"):
+            errors.append(f"directory entry in APK: {info.filename}")
+    dexes = [n for n in names if re.fullmatch(r"classes\d*\.dex", n)]
+    if dexes != ["classes.dex"]:
+        errors.append(
+            f"expected exactly one classes.dex (useEmbeddedDex), got {dexes}"
+        )
+    by_name = {info.filename: info for info in infos}
+    for name in ("classes.dex", "resources.arsc", f"lib/{abi}/libsitecam.so"):
+        info = by_name.get(name)
+        if info is not None and info.compress_type != zipfile.ZIP_STORED:
+            errors.append(
+                f"{name} must be stored uncompressed "
+                f"(compress_type={info.compress_type}); the manifest "
+                "mmaps it directly from the APK"
+            )
+    so = by_name.get(f"lib/{abi}/libsitecam.so")
+    if so is not None:
+        offset = data_offset(apk, so)
+        if offset < 0 or offset % 4096 != 0:
+            errors.append(
+                f"libsitecam.so data offset {offset} is not "
+                "4 KiB-aligned; extractNativeLibs=false cannot mmap it"
+            )
+        elif offset % 16384 != 0:
+            print(
+                "check_apk: WARNING: libsitecam.so is 4 KiB- but not "
+                "16 KiB-aligned (old zipalign?); 16 KiB-page devices "
+                "may refuse it with extractNativeLibs=false",
+                file=sys.stderr,
+            )
+    other_libs = [
+        n for n in names if n.startswith("lib/") and n != f"lib/{abi}/libsitecam.so"
+    ]
+    if other_libs:
+        errors.append(f"unexpected native libraries in APK: {other_libs}")
     return errors
 
 
@@ -175,6 +243,35 @@ def self_test() -> int:
         "android.permission.INTERNET",
         "android.permission.CAMERA",
     }, perms
+    # Entry-contract checks against synthetic infos (no APK file
+    # needed for the non-alignment rules).
+    def fake(name, compress_type=zipfile.ZIP_STORED):
+        info = zipfile.ZipInfo(name)
+        info.compress_type = compress_type
+        info.header_offset = 0
+        return info
+
+    good = [
+        fake("AndroidManifest.xml", zipfile.ZIP_DEFLATED),
+        fake("classes.dex"),
+        fake("resources.arsc"),
+        fake("lib/arm64-v8a/libsitecam.so"),
+    ]
+    # data_offset reads the local header; point it at this script
+    # (not a zip) so alignment reports -1 — filter that one out.
+    errs = [
+        e
+        for e in check_entries(Path(__file__), good, "arm64-v8a")
+        if "not" not in e or "aligned" not in e
+    ]
+    assert errs == [], errs
+    bad = good + [fake("classes2.dex"), fake("lib/")]
+    errs = check_entries(Path(__file__), bad, "arm64-v8a")
+    assert any("classes2.dex" in e for e in errs), errs
+    assert any("directory entry" in e for e in errs), errs
+    compressed = [fake("classes.dex", zipfile.ZIP_DEFLATED)]
+    errs = check_entries(Path(__file__), compressed, "arm64-v8a")
+    assert any("stored uncompressed" in e for e in errs), errs
     print("check_apk: self-test ok")
     return 0
 

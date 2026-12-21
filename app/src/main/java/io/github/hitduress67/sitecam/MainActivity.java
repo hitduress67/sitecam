@@ -129,8 +129,21 @@ public class MainActivity extends Activity {
     private boolean deferredOpenInvoices;
     private boolean deferredOpenServer;
     private boolean deferredOpenBranding;
-    private AlertDialog activeDialog;
+    // Every showing tracked dialog, oldest first. A single slot
+    // broke nested dialogs: dismissing the plain-http confirm
+    // (shown over the server form) cleared the tracker while the
+    // form was still up, so refreshes/permissions stacked over it.
+    private final List<AlertDialog> dialogStack = new ArrayList<>();
     private boolean refreshDeferred;
+    private boolean permissionRequestInFlight;
+    private boolean destroying;
+    private boolean duplicatesInFlight;
+    private boolean uploadEnqueueInFlight;
+    private long lastCaptureLaunchAt;
+    private View lastClickedView;
+    private long lastClickAt;
+    private int projectListLimit = 60;
+    private Runnable projectSearchRender;
     private String projectQuery = "";
     private boolean keepScroll;        // refresh without losing place
     // Photo grid pagination: every cell is a live view holding a
@@ -255,20 +268,51 @@ public class MainActivity extends Activity {
      * deferred until the dialog closes.
      */
     private AlertDialog trackDialog(AlertDialog dialog) {
-        activeDialog = dialog;
+        if (!dialogStack.contains(dialog)) dialogStack.add(dialog);
         dialog.setOnDismissListener(d -> {
-            if (activeDialog == dialog) activeDialog = null;
-            if (refreshDeferred && !isFinishing() && !isDestroyed()) {
+            dialogStack.remove(dialog);
+            if (destroying || dialogShowing() || isFinishing()
+                    || isDestroyed()) {
+                return;
+            }
+            if (refreshDeferred) {
                 refreshDeferred = false;
                 refreshCurrent();
             }
+            // A dialog shown at first launch (deep link, recovery
+            // note prompt) used to strand onboarding/permission
+            // asks until the next pause/resume cycle.
+            maybeShowOnboarding();
             maybeStartPermissionFlow();
         });
         return dialog;
     }
 
     private boolean dialogShowing() {
-        return activeDialog != null && activeDialog.isShowing();
+        for (AlertDialog d : dialogStack) {
+            if (d.isShowing()) return true;
+        }
+        return gpsDialog != null && gpsDialog.isShowing();
+    }
+
+    /**
+     * Same-view double-tap guard: a fast double tap on New
+     * Project / a row / a capture button stacked two dialogs or
+     * launched two captures (the second overwrote the pending
+     * capture). Different views are never debounced.
+     */
+    private View.OnClickListener debounced(
+            View.OnClickListener listener) {
+        if (listener == null) return null;
+        return v -> {
+            long now = android.os.SystemClock.uptimeMillis();
+            if (v == lastClickedView && now - lastClickAt < 700) {
+                return;
+            }
+            lastClickedView = v;
+            lastClickAt = now;
+            listener.onClick(v);
+        };
     }
 
     /** startActivityForResult that cannot crash the capture flow. */
@@ -407,7 +451,7 @@ public class MainActivity extends Activity {
         b.setBackground(rounded(fill, 12, stroke));
         b.setMinHeight(dp(52));
         b.setContentDescription(label);
-        b.setOnClickListener(onClick);
+        b.setOnClickListener(debounced(onClick));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT);
@@ -462,7 +506,7 @@ public class MainActivity extends Activity {
                 selected ? 0 : DIVIDER));
         t.setContentDescription("Filter: " + label
                 + (selected ? " (selected)" : ""));
-        t.setOnClickListener(onClick);
+        t.setOnClickListener(debounced(onClick));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT);
@@ -530,7 +574,7 @@ public class MainActivity extends Activity {
         }
         row.setContentDescription(subtitle == null || subtitle.isEmpty()
                 ? label : label + ". " + subtitle);
-        if (onClick != null) row.setOnClickListener(onClick);
+        if (onClick != null) row.setOnClickListener(debounced(onClick));
         TextView iconView = text(icon, 20, TEXT);
         iconView.setImportantForAccessibility(
                 View.IMPORTANT_FOR_ACCESSIBILITY_NO);
@@ -600,6 +644,9 @@ public class MainActivity extends Activity {
             refreshDeferred = true;
             return;
         }
+        // Returning from Search/Settings/a viewer must not yank
+        // the user back to the top of Projects/More/project.
+        keepScroll = true;
         if (screen == 2) showMore();
         else if (openProjectId != null) showProject(openProjectId);
         else showProjects();
@@ -618,6 +665,11 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        if (AppLock.isEnabled(this)) {
+            getWindow().setFlags(
+                    android.view.WindowManager.LayoutParams.FLAG_SECURE,
+                    android.view.WindowManager.LayoutParams.FLAG_SECURE);
+        }
         setContentView(buildShell());
         CrewStore.load(this);
         Notifications.ensureChannels(this);
@@ -649,6 +701,19 @@ public class MainActivity extends Activity {
                 } catch (Exception ignored) {
                 }
             }
+            photoGridLimit = Math.max(GRID_PAGE,
+                    savedInstanceState.getInt("photo_grid_limit",
+                            GRID_PAGE));
+            photoGridKey = savedInstanceState.getString(
+                    "photo_grid_key", "");
+            deferredOpenProjectId = savedInstanceState.getString(
+                    "deferred_project_id");
+            deferredOpenInvoices = savedInstanceState.getBoolean(
+                    "deferred_invoices", false);
+            deferredOpenServer = savedInstanceState.getBoolean(
+                    "deferred_server", false);
+            deferredOpenBranding = savedInstanceState.getBoolean(
+                    "deferred_branding", false);
             String restoredId =
                     savedInstanceState.getString("open_project_id");
             if (restoredId != null && loadProject(restoredId) != null
@@ -678,11 +743,14 @@ public class MainActivity extends Activity {
             }
         }
         handleOpenIntent(getIntent());
+        // Stay-in-camera captures finalise in the background; any
+        // left unfinalised by process death are saved automatically
+        // (they were taken intentionally). Also after recreation:
+        // entries are dequeued one by one as they finalise, so
+        // re-running is idempotent and a recreated activity does
+        // not strand the queue until the next cold launch.
+        finaliseCameraQueue();
         if (savedInstanceState == null) {
-            // Stay-in-camera captures finalise in the background;
-            // any left unfinalised by process death are saved
-            // automatically (they were taken intentionally).
-            finaliseCameraQueue();
             // Recovery first; onboarding/permissions wait their
             // turn instead of stacking dialogs on first launch.
             offerPendingRecovery();
@@ -775,11 +843,13 @@ public class MainActivity extends Activity {
                 || isFinishing() || isDestroyed()) {
             return;
         }
+        if (permissionRequestInFlight) return;
         android.content.SharedPreferences appPrefs =
                 getSharedPreferences("app", MODE_PRIVATE);
         if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION)
                         != PackageManager.PERMISSION_GRANTED
                 && !appPrefs.getBoolean("asked_location", false)) {
+            permissionRequestInFlight = true;
             requestPermissions(
                     new String[]{Manifest.permission.ACCESS_FINE_LOCATION},
                     REQ_LOCATION);
@@ -793,7 +863,9 @@ public class MainActivity extends Activity {
                 && !Notifications.permitted(this)
                 && !getSharedPreferences("app", MODE_PRIVATE)
                         .getBoolean("asked_notifications", false)
+                && !permissionRequestInFlight
                 && !isFinishing() && !isDestroyed()) {
+            permissionRequestInFlight = true;
             requestPermissions(new String[]{
                     Manifest.permission.POST_NOTIFICATIONS},
                     REQ_NOTIFICATIONS);
@@ -813,6 +885,18 @@ public class MainActivity extends Activity {
         outState.putInt("nav_selected", navSelected);
         outState.putInt("scroll_y",
                 scrollView == null ? 0 : scrollView.getScrollY());
+        // Without the grid page, process death restored the
+        // scroll offset into a one-page grid and clamped the
+        // user back near the top of a large project.
+        outState.putInt("photo_grid_limit", photoGridLimit);
+        outState.putString("photo_grid_key", photoGridKey);
+        outState.putString("deferred_project_id",
+                deferredOpenProjectId);
+        outState.putBoolean("deferred_invoices",
+                deferredOpenInvoices);
+        outState.putBoolean("deferred_server", deferredOpenServer);
+        outState.putBoolean("deferred_branding",
+                deferredOpenBranding);
         JSONObject filter = captureFilterFor(openProjectId);
         if (openProjectId != null && filter != null) {
             outState.putString("capture_filter_project", openProjectId);
@@ -827,6 +911,7 @@ public class MainActivity extends Activity {
             String[] permissions, int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions,
                 grantResults);
+        permissionRequestInFlight = false;
         if (requestCode == REQ_LOCATION) {
             getSharedPreferences("app", MODE_PRIVATE).edit()
                     .putBoolean("asked_location", true).commit();
@@ -904,13 +989,16 @@ public class MainActivity extends Activity {
                     getSharedPreferences("camera_queue", MODE_PRIVATE)
                             .getString("queue", "[]"));
             if (queue.length() == 0) return;
-            getSharedPreferences("camera_queue", MODE_PRIVATE).edit()
-                    .putString("queue", "[]").commit();
+            // Entries are dequeued individually AFTER each one
+            // finalises. Clearing the whole queue up front meant
+            // process death (or one bad entry) mid-loop stranded
+            // every capture not yet reached, with no recovery.
             new Thread(() -> {
                 int saved = 0;
                 for (int i = 0; i < queue.length(); i++) {
                     JSONObject entry = queue.optJSONObject(i);
                     if (entry == null) continue;
+                    try {
                     Location loc = null;
                     if (entry.has("latitude")) {
                         loc = new Location("sitecam-queue");
@@ -932,6 +1020,23 @@ public class MainActivity extends Activity {
                                     loc,
                                     entry.optBoolean("is_video"));
                     if (result.ok && !result.alreadySaved) saved++;
+                    // Done, already saved, or the file is gone for
+                    // good: dequeue. A transient failure keeps its
+                    // entry for the next launch instead of losing
+                    // the capture silently.
+                    File queued = ProjectStore.childFile(
+                            ProjectStore.projectDir(this,
+                                    entry.optString("project_id")),
+                            entry.optString("file_name"));
+                    if (result.ok || !queued.exists()
+                            || queued.length() == 0) {
+                        dequeueCameraEntry(
+                                entry.optString("project_id"),
+                                entry.optString("file_name"));
+                    }
+                    } catch (Exception ignored) {
+                        // Keep this entry; later entries still run.
+                    }
                 }
                 if (saved > 0) {
                     int count = saved;
@@ -942,6 +1047,28 @@ public class MainActivity extends Activity {
                     });
                 }
             }).start();
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void dequeueCameraEntry(String projectId, String fileName) {
+        try {
+            org.json.JSONArray queue = new org.json.JSONArray(
+                    getSharedPreferences("camera_queue", MODE_PRIVATE)
+                            .getString("queue", "[]"));
+            org.json.JSONArray kept = new org.json.JSONArray();
+            for (int i = 0; i < queue.length(); i++) {
+                JSONObject entry = queue.optJSONObject(i);
+                if (entry != null
+                        && !(projectId.equals(
+                                entry.optString("project_id"))
+                                && fileName.equals(
+                                        entry.optString("file_name")))) {
+                    kept.put(entry);
+                }
+            }
+            getSharedPreferences("camera_queue", MODE_PRIVATE).edit()
+                    .putString("queue", kept.toString()).commit();
         } catch (Exception ignored) {
         }
     }
@@ -1044,8 +1171,19 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        destroying = true;
         UploadQueue.setChangeListener(null);
         mainHandler.removeCallbacksAndMessages(null);
+        // Recreation (dark mode, font scale, locale — not in
+        // configChanges) must not leak dialog windows; background
+        // work dismissing them later is then a no-op.
+        for (AlertDialog d : new ArrayList<>(dialogStack)) {
+            try {
+                d.dismiss();
+            } catch (Exception ignored) {
+            }
+        }
+        dialogStack.clear();
         uploadRefreshPending = false;
         stopLiveFix();
         super.onDestroy();
@@ -1075,6 +1213,10 @@ public class MainActivity extends Activity {
         intent.removeExtra(EXTRA_OPEN_SERVER);
         intent.removeExtra(EXTRA_OPEN_BRANDING);
         if (AppLock.shouldLock(this)) {
+            if (projectId == null && !openInvoices && !openServer
+                    && !openBranding) {
+                return; // plain relaunch: keep any deferred link
+            }
             // Never navigate or stack dialogs under the lock
             // screen; onResume replays this after unlock.
             deferredOpenProjectId = projectId;
@@ -1153,7 +1295,10 @@ public class MainActivity extends Activity {
         LinearLayout navBar = new LinearLayout(this);
         navBar.setOrientation(LinearLayout.HORIZONTAL);
         navBar.setGravity(Gravity.CENTER_VERTICAL);
-        navBar.addView(navItem(0, "🗂", "Projects", v -> showProjects()));
+        navBar.addView(navItem(0, "🗂", "Projects", v -> {
+            keepScroll = false;
+            showProjects();
+        }));
         navBar.addView(navItem(1, "🔔", "Activity", v -> activityTab()));
         // Centre slot carries the word "Camera" under the raised
         // button: an unlabelled circle is guesswork for a new user.
@@ -1169,7 +1314,10 @@ public class MainActivity extends Activity {
         navBar.addView(cameraSlot, new LinearLayout.LayoutParams(
                 0, LinearLayout.LayoutParams.MATCH_PARENT, 1f));
         navBar.addView(navItem(3, "📋", "Reports", v -> reportsTab()));
-        navBar.addView(navItem(4, "☰", "More", v -> showMore()));
+        navBar.addView(navItem(4, "☰", "More", v -> {
+            keepScroll = false;
+            showMore();
+        }));
         navWrap.addView(navBar, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, dp(64)));
         FrameLayout.LayoutParams navLp = new FrameLayout.LayoutParams(
@@ -1209,7 +1357,7 @@ public class MainActivity extends Activity {
         item.setContentDescription(label);
         item.setClickable(true);
         item.setFocusable(true);
-        item.setOnClickListener(onClick);
+        item.setOnClickListener(debounced(onClick));
         TextView iconView = new TextView(this);
         iconView.setText(icon);
         iconView.setTextSize(20);
@@ -1260,6 +1408,11 @@ public class MainActivity extends Activity {
      * With no projects at all, offer to create the first one.
      */
     private void pickProject(String title, ProjectAction action) {
+        pickProject(title, action, null);
+    }
+
+    private void pickProject(String title, ProjectAction action,
+                             Runnable onCancel) {
         List<JSONObject> projects = new ArrayList<>();
         for (JSONObject p : listProjects()) {
             if (!"archived".equals(ProjectStore.statusOf(p))) {
@@ -1268,18 +1421,25 @@ public class MainActivity extends Activity {
         }
         if (projects.isEmpty()) {
             if (CrewStore.canWrite(this)) {
-                trackDialog(new AlertDialog.Builder(this)
+                AlertDialog none = new AlertDialog.Builder(this)
                         .setTitle("No projects yet")
                         .setMessage("Create your first project, then "
                                 + "captures, activity and reports live "
                                 + "inside it.")
                         .setPositiveButton("New project",
                                 (d, w) -> newProjectDialog())
-                        .setNegativeButton("Cancel", null)
-                        .create()).show();
+                        .setNegativeButton("Cancel", (d, w) -> {
+                            if (onCancel != null) onCancel.run();
+                        })
+                        .create();
+                none.setOnCancelListener(d -> {
+                    if (onCancel != null) onCancel.run();
+                });
+                trackDialog(none).show();
             } else {
                 toast("No projects yet. An admin or crew member "
                         + "needs to create one first.");
+                if (onCancel != null) onCancel.run();
             }
             return;
         }
@@ -1290,12 +1450,24 @@ public class MainActivity extends Activity {
                     + (p.optString("client").isEmpty() ? ""
                             : " · " + p.optString("client"));
         }
-        trackDialog(new AlertDialog.Builder(this)
+        AlertDialog picker = new AlertDialog.Builder(this)
                 .setTitle(title)
                 .setItems(labels, (d, which) ->
                         action.run(projects.get(which).optString("id")))
-                .setNegativeButton("Cancel", null)
-                .create()).show();
+                .setNegativeButton("Cancel", (d, w) -> {
+                    if (onCancel != null) onCancel.run();
+                })
+                .create();
+        picker.setOnCancelListener(d -> {
+            if (onCancel != null) onCancel.run();
+        });
+        trackDialog(picker).show();
+    }
+
+    /** Bottom-bar highlight back to the screen actually showing. */
+    private void resetNavHighlight() {
+        navSelected = screen == 2 ? 4 : 0;
+        updateNav();
     }
 
     /** Centre camera button: capture in the open or a picked project. */
@@ -1331,18 +1503,37 @@ public class MainActivity extends Activity {
 
     /** Activity tab: the feed needs a project, so pick one if needed. */
     private void activityTab() {
-        navSelected = 1;
-        updateNav();
-        if (openProjectId != null) openFeed(openProjectId);
-        else pickProject("Activity for…", this::openFeed);
+        // Highlight only once the feed actually opens; a cancelled
+        // picker used to leave Activity lit over the project list.
+        if (openProjectId != null) {
+            navSelected = 1;
+            updateNav();
+            openFeed(openProjectId);
+        } else {
+            pickProject("Activity for…", id -> {
+                navSelected = 1;
+                updateNav();
+                openFeed(id);
+            }, this::resetNavHighlight);
+        }
     }
 
     private void reportsTab() {
-        navSelected = 3;
-        updateNav();
-        if (!requireWrite("create or share reports")) return;
-        if (openProjectId != null) reportOptionsDialog(openProjectId);
-        else pickProject("Report for…", this::reportOptionsDialog);
+        if (!requireWrite("create or share reports")) {
+            resetNavHighlight();
+            return;
+        }
+        if (openProjectId != null) {
+            navSelected = 3;
+            updateNav();
+            reportOptionsDialog(openProjectId);
+        } else {
+            pickProject("Report for…", id -> {
+                navSelected = 3;
+                updateNav();
+                reportOptionsDialog(id);
+            }, this::resetNavHighlight);
+        }
     }
 
 
@@ -1351,11 +1542,18 @@ public class MainActivity extends Activity {
     private void showProjects() {
         screen = 0;
         navSelected = 0;
+        final int restoreScroll = keepScroll && scrollView != null
+                ? scrollView.getScrollY() : 0;
         keepScroll = false;
         openProjectId = null;
         updateNav();
         root.removeAllViews();
-        scrollToTop();
+        if (restoreScroll > 0 && scrollView != null) {
+            scrollView.post(
+                    () -> scrollView.scrollTo(0, restoreScroll));
+        } else {
+            scrollToTop();
+        }
 
         // Top bar: logo, app name, global search.
         LinearLayout topBar = new LinearLayout(this);
@@ -1451,7 +1649,19 @@ public class MainActivity extends Activity {
             @Override
             public void afterTextChanged(Editable s) {
                 projectQuery = s.toString();
-                renderProjectList(listContainer);
+                projectListLimit = 60;
+                // Debounce: rebuilding every project card (and
+                // queueing its cover thumb) per keystroke janked
+                // typing with many projects.
+                if (projectSearchRender != null) {
+                    mainHandler.removeCallbacks(projectSearchRender);
+                }
+                projectSearchRender = () -> {
+                    if (listContainer.getParent() != null) {
+                        renderProjectList(listContainer);
+                    }
+                };
+                mainHandler.postDelayed(projectSearchRender, 150);
             }
         });
         root.addView(searchField);
@@ -1466,7 +1676,10 @@ public class MainActivity extends Activity {
 
         // With no projects yet the empty card carries the single
         // New Project button; two identical primaries confuse.
-        if (CrewStore.canWrite(this) && !listProjects().isEmpty()) {
+        // Cached: listProjects() here re-parsed every project.json
+        // on the UI thread, then renderProjectList parsed again.
+        if (CrewStore.canWrite(this)
+                && !listProjectsCached().isEmpty()) {
             root.addView(primaryButton("+ New Project",
                     v -> newProjectDialog()));
         }
@@ -1486,6 +1699,7 @@ public class MainActivity extends Activity {
             chipRow.addView(chip(labels[i], value.equals(projectFilter),
                     v -> {
                         projectFilter = value;
+                        projectListLimit = 60;
                         renderStatusChips(chipRow, listContainer);
                         renderProjectList(listContainer);
                     }));
@@ -1549,8 +1763,20 @@ public class MainActivity extends Activity {
             listContainer.addView(empty);
             return;
         }
-        for (JSONObject p : shown) {
-            listContainer.addView(projectCard(p));
+        // Page the cards like the photo grid: every card is a live
+        // view queueing a cover decode, so a few hundred projects
+        // built a few hundred views before first paint.
+        int limit = Math.min(shown.size(), projectListLimit);
+        for (int i = 0; i < limit; i++) {
+            listContainer.addView(projectCard(shown.get(i)));
+        }
+        if (limit < shown.size()) {
+            listContainer.addView(secondaryButton(
+                    "Show more projects (" + limit + " of "
+                            + shown.size() + " shown)", v -> {
+                        projectListLimit += 60;
+                        renderProjectList(listContainer);
+                    }));
         }
     }
 
@@ -1572,7 +1798,7 @@ public class MainActivity extends Activity {
         }
         LinearLayout card = card();
         card.setContentDescription("Open project " + p.optString("name"));
-        card.setOnClickListener(v -> showProject(id));
+        card.setOnClickListener(debounced(v -> showProject(id)));
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
@@ -1652,10 +1878,17 @@ public class MainActivity extends Activity {
     private void showMore() {
         screen = 2;
         navSelected = 4;
+        final int restoreScroll = keepScroll && scrollView != null
+                ? scrollView.getScrollY() : 0;
         keepScroll = false;
         updateNav();
         root.removeAllViews();
-        scrollToTop();
+        if (restoreScroll > 0 && scrollView != null) {
+            scrollView.post(
+                    () -> scrollView.scrollTo(0, restoreScroll));
+        } else {
+            scrollToTop();
+        }
         root.addView(boldText("More", 24, TEXT));
         root.addView(text("You are " + CrewStore.describeCurrent(this)
                 + (CrewStore.isViewer(this) ? " · read-only" : ""),
@@ -1845,18 +2078,26 @@ public class MainActivity extends Activity {
             toast("Project not found.");
             return;
         }
-        String text = Integrations.summaryText(this, project);
-        if (text.isEmpty()) {
-            toast("Could not generate the summary.");
-            return;
-        }
-        trackDialog(new AlertDialog.Builder(this)
-                .setTitle("Project summary")
-                .setMessage(text)
-                .setPositiveButton("Share summary", (d, w) ->
-                        Integrations.shareSummaryText(this, projectId))
-                .setNegativeButton("Close", null)
-                .create()).show();
+        // Serialising a large project + core summary is not UI
+        // work; it froze the tap on big projects.
+        new Thread(() -> {
+            String text = Integrations.summaryText(this, project);
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                if (text.isEmpty()) {
+                    toast("Could not generate the summary.");
+                    return;
+                }
+                trackDialog(new AlertDialog.Builder(this)
+                        .setTitle("Project summary")
+                        .setMessage(text)
+                        .setPositiveButton("Share summary", (d, w) ->
+                                Integrations.shareSummaryText(
+                                        this, projectId))
+                        .setNegativeButton("Close", null)
+                        .create()).show();
+            });
+        }).start();
     }
 
     /**
@@ -1865,7 +2106,13 @@ public class MainActivity extends Activity {
      * normal long-press/admin flow so nothing is removed by accident.
      */
     private void duplicatesDialog(String onlyProjectId) {
-        toast("Checking for duplicate captures…");
+        if (duplicatesInFlight) return;
+        duplicatesInFlight = true;
+        AlertDialog progress = trackDialog(Ui.progressDialog(this,
+                "Duplicates",
+                "Checking for duplicate and similar captures…"));
+        progress.setCancelable(false);
+        progress.setCanceledOnTouchOutside(false);
         new Thread(() -> {
             String json;
             String nearJson;
@@ -1879,6 +2126,8 @@ public class MainActivity extends Activity {
                 nearJson = Native.nearDuplicatesJson(all, 6);
             } catch (Exception e) {
                 runOnUiThread(() -> {
+                    duplicatesInFlight = false;
+                    progress.dismiss();
                     if (!isFinishing() && !isDestroyed()) {
                         toast("Could not check duplicates: "
                                 + e.getMessage());
@@ -1887,6 +2136,8 @@ public class MainActivity extends Activity {
                 return;
             }
             runOnUiThread(() -> {
+                duplicatesInFlight = false;
+                progress.dismiss();
                 if (isFinishing() || isDestroyed()) return;
                 try {
                     JSONArray groups = new JSONArray(json);
@@ -2185,19 +2436,38 @@ public class MainActivity extends Activity {
                                 + e.getMessage());
                         return;
                     }
-                    if (!deleteRecursively(dir)) {
-                        toast("Could not delete every project file. "
-                                + "The project may still be listed.");
-                        refreshCurrent();
-                        return;
-                    }
-                    captureFilters.remove(projectId);
-                    captureFilterLabels.remove(projectId);
-                    if (projectId.equals(pendingProjectId)) {
-                        clearPendingCapture();
-                    }
-                    toast("Project deleted.");
-                    showProjects();
+                    // Recursive delete of a large project on the UI
+                    // thread froze the app (ANR risk).
+                    AlertDialog progress = trackDialog(
+                            Ui.progressDialog(this, "Deleting project",
+                                    "Removing the project and its "
+                                            + "files from this phone…"));
+                    progress.setCancelable(false);
+                    progress.setCanceledOnTouchOutside(false);
+                    new Thread(() -> {
+                        boolean deleted = deleteRecursively(dir);
+                        runOnUiThread(() -> {
+                            progress.dismiss();
+                            if (isFinishing() || isDestroyed()) {
+                                return;
+                            }
+                            if (!deleted) {
+                                toast("Could not delete every "
+                                        + "project file. The project "
+                                        + "may still be listed.");
+                                refreshCurrent();
+                                return;
+                            }
+                            captureFilters.remove(projectId);
+                            captureFilterLabels.remove(projectId);
+                            if (projectId.equals(pendingProjectId)) {
+                                clearPendingCapture();
+                            }
+                            toast("Project deleted.");
+                            keepScroll = false;
+                            showProjects();
+                        });
+                    }).start();
                 })
                 .setNegativeButton("Cancel", null)
                 .create()).show();
@@ -2323,7 +2593,15 @@ public class MainActivity extends Activity {
                 }));
 
         // Primary capture row: Photo is the one blue action.
-        if (CrewStore.canWrite(this)) {
+        // Archived projects get an explanation instead of buttons
+        // that only toast "archived" when tapped.
+        if ("archived".equals(ProjectStore.statusOf(p))) {
+            LinearLayout archived = card();
+            archived.addView(text("🗄 Archived — hidden from the "
+                    + "project list and capture is off. Change the "
+                    + "status above to work on it again.", 14, MUTED));
+            root.addView(archived);
+        } else if (CrewStore.canWrite(this)) {
             LinearLayout captureRow = new LinearLayout(this);
             captureRow.setOrientation(LinearLayout.HORIZONTAL);
             Button photo = primaryButton("📷 Photo",
@@ -2969,7 +3247,21 @@ public class MainActivity extends Activity {
                                 ? "Set a due date in Edit project first"
                                 : "Due " + p.optString("due_date").trim()
                                         + " — add it to your calendar app",
-                        v -> Integrations.addDeadlineToCalendar(this, id)),
+                        v -> {
+                            if (p.optString("due_date").trim()
+                                    .isEmpty()) {
+                                if (CrewStore.isAdmin(this)) {
+                                    editProjectDialog(id);
+                                } else {
+                                    toast("No due date yet — an "
+                                            + "admin can set one in "
+                                            + "Edit project.");
+                                }
+                            } else {
+                                Integrations.addDeadlineToCalendar(
+                                        this, id);
+                            }
+                        }),
                 listRow("🧮", "Share captures CSV",
                         "Spreadsheet export of every capture",
                         v -> {
@@ -3137,7 +3429,13 @@ public class MainActivity extends Activity {
                 new String[]{"All dates", "Today", "Last 7 days",
                         "Last 30 days"}));
         dateSpinner.setMinimumHeight(dp(48));
-        if (current != null && current.has("from_at")) {
+        if (current != null && current.has("date_choice")) {
+            // The chosen window, not one re-derived from an ageing
+            // from_at (a 7-day filter reopened after a week used
+            // to present itself as 30 days).
+            dateSpinner.setSelection(Math.max(0, Math.min(3,
+                    current.optInt("date_choice"))));
+        } else if (current != null && current.has("from_at")) {
             long ageSeconds = System.currentTimeMillis() / 1000
                     - current.optLong("from_at");
             dateSpinner.setSelection(ageSeconds <= 86_400L ? 1
@@ -3191,6 +3489,9 @@ public class MainActivity extends Activity {
                         if (!kind.isEmpty()) filter.put("kind", kind);
                         long now = System.currentTimeMillis() / 1000;
                         int dateChoice = dateSpinner.getSelectedItemPosition();
+                        if (dateChoice > 0) {
+                            filter.put("date_choice", dateChoice);
+                        }
                         if (dateChoice == 1) {
                             java.util.Calendar cal =
                                     java.util.Calendar.getInstance();
@@ -3314,15 +3615,18 @@ public class MainActivity extends Activity {
                         : ", " + capture.optString("note")));
         cell.setMinimumHeight(dp(48));
 
-        cell.setOnClickListener(v -> {
+        cell.setOnClickListener(debounced(v -> {
             Intent intent = new Intent(this, PhotoViewerActivity.class);
             intent.putExtra(PhotoViewerActivity.EXTRA_PROJECT_ID, projectId);
             intent.putExtra(PhotoViewerActivity.EXTRA_CAPTURE_ID, captureId);
             launchForResult(intent, REQ_VIEWER);
-        });
+        }));
         cell.setOnLongClickListener(v -> {
             CaptureActions.longPressMenu(this, projectId, capture,
-                    () -> showProject(projectId));
+                    () -> {
+                        keepScroll = true;
+                        showProject(projectId);
+                    });
             return true;
         });
         return cell;
@@ -3513,6 +3817,13 @@ public class MainActivity extends Activity {
     }
 
     private void capturePhoto(String projectId, boolean video) {
+        if (android.os.SystemClock.uptimeMillis()
+                - lastCaptureLaunchAt < 1500) {
+            // Double tap: one camera, one pending file. Do not
+            // clear pendingIsDocument — it belongs to the capture
+            // already in flight.
+            return;
+        }
         if (!requireWrite("capture")) {
             pendingIsDocument = false;
             return;
@@ -3530,6 +3841,8 @@ public class MainActivity extends Activity {
             pendingIsDocument = false;
             return;
         }
+        lastCaptureLaunchAt =
+                android.os.SystemClock.uptimeMillis();
         pendingProjectId = projectId;
         pendingIsVideo = video;
         pendingTakenAt = System.currentTimeMillis() / 1000;
@@ -3840,6 +4153,7 @@ public class MainActivity extends Activity {
                 if (isFinishing() || isDestroyed()) return;
                 toast(result.message);
                 if (result.ok && projectId.equals(openProjectId)) {
+                    keepScroll = true;
                     showProject(projectId);
                 }
             });
@@ -3862,21 +4176,39 @@ public class MainActivity extends Activity {
             }
             return;
         }
+        if (uploadEnqueueInFlight) return;
         JSONObject project = loadProject(projectId);
-        JSONArray captures = project == null ? null : project.optJSONArray("captures");
-        if (captures != null) {
+        JSONArray captures = project == null ? null
+                : project.optJSONArray("captures");
+        if (captures == null || captures.length() == 0) {
+            toast("Nothing to upload yet — take a capture first.");
+            return;
+        }
+        // enqueueCapture load/saves the whole queue per capture;
+        // looping it on the UI thread froze large projects.
+        uploadEnqueueInFlight = true;
+        toast("Queueing captures for upload…");
+        new Thread(() -> {
             for (int i = 0; i < captures.length(); i++) {
                 JSONObject capture = captures.optJSONObject(i);
                 if (capture != null) {
-                    UploadQueue.enqueueCapture(this, projectId, capture);
+                    UploadQueue.enqueueCapture(this, projectId,
+                            capture);
                 }
             }
-        }
-        UploadQueue.retryFailed(this, projectId);
-        UploadQueue.process(this, true);
-        toast("Uploading captures to your server… progress shows "
-                + "on each photo.");
-        showProject(projectId);
+            UploadQueue.retryFailed(this, projectId);
+            UploadQueue.process(this, true);
+            runOnUiThread(() -> {
+                uploadEnqueueInFlight = false;
+                if (isFinishing() || isDestroyed()) return;
+                toast("Uploading captures to your server… progress "
+                        + "shows on each photo.");
+                if (projectId.equals(openProjectId)) {
+                    keepScroll = true;
+                    showProject(projectId);
+                }
+            });
+        }).start();
     }
 
     private void serverSettingsDialog() {
@@ -4006,6 +4338,9 @@ public class MainActivity extends Activity {
             ServerSettings probe = collectSettings(types, typeSpinner, endpoint,
                     username, secret, bucket, region, autoUpload, wifiOnly,
                     autoSync);
+            // Same inheritance as Save, or Test rejected the
+            // unreadable-saved-password case Save accepts.
+            probe.inheritStoredSecret(current);
             String problem = validateServerSettings(probe);
             if (problem != null) {
                 error.setText(problem);
@@ -4244,15 +4579,14 @@ public class MainActivity extends Activity {
                             }
                             String beforeId = taggedBefore.optString("id");
                             String afterId = taggedAfter.optString("id");
-                            for (int i = freshPairs.length() - 1; i >= 0; i--) {
-                                JSONObject pair = freshPairs.optJSONObject(i);
-                                if (pair != null
-                                        && (beforeId.equals(pair.optString("before_id"))
-                                        || beforeId.equals(pair.optString("after_id"))
-                                        || afterId.equals(pair.optString("before_id"))
-                                        || afterId.equals(pair.optString("after_id")))) {
-                                    freshPairs.remove(i);
-                                }
+                            // Never silently delete the user's other
+                            // pairs (manual pairing allows a capture
+                            // in several pairs; this used to not).
+                            if (alreadyPaired(freshPairs, beforeId,
+                                    afterId)) {
+                                toast("Those captures are already "
+                                        + "paired.");
+                                return;
                             }
                             JSONObject pair = new JSONObject();
                             pair.put("id", UUID.randomUUID().toString());
@@ -4386,8 +4720,16 @@ public class MainActivity extends Activity {
     // ---------- walkthrough sequences (0.3.0) ----------
 
     private void addWalkthroughSection(String projectId, JSONObject project) {
-        root.addView(sectionTitle("Walkthroughs"));
         JSONArray sequences = project.optJSONArray("sequences");
+        JSONArray captures = project.optJSONArray("captures");
+        boolean hasSequences = sequences != null
+                && sequences.length() > 0;
+        boolean canCreate = CrewStore.canWrite(this)
+                && captures != null && captures.length() > 0;
+        // No empty heading + dead "+ New walkthrough" toast on a
+        // project with no captures (or for viewers with none).
+        if (!hasSequences && !canCreate) return;
+        root.addView(sectionTitle("Walkthroughs"));
         if (sequences != null) {
             for (int i = 0; i < sequences.length(); i++) {
                 JSONObject sequence = sequences.optJSONObject(i);
@@ -4419,7 +4761,7 @@ public class MainActivity extends Activity {
                 root.addView(row);
             }
         }
-        if (CrewStore.canWrite(this)) {
+        if (canCreate) {
             root.addView(button("+ New walkthrough",
                     v -> newWalkthroughDialog(projectId)));
         }
@@ -4569,8 +4911,18 @@ public class MainActivity extends Activity {
                     }
                     sequenceOrderDialog(projectId, sequenceId);
                 })
-                .setPositiveButton("Done", (d, w) -> showProject(projectId))
-                .setNegativeButton("Delete walkthrough", (d, w) -> {
+                .setPositiveButton("Done", (d, w) -> {
+                    keepScroll = true;
+                    showProject(projectId);
+                })
+                .setNegativeButton("Delete walkthrough", (d, w) ->
+                        trackDialog(new AlertDialog.Builder(this)
+                                .setTitle("Delete this walkthrough?")
+                                .setMessage("The walkthrough is "
+                                        + "removed; its captures are "
+                                        + "kept.")
+                                .setPositiveButton("Delete",
+                                        (dd, ww) -> {
                     JSONObject fresh = loadProject(projectId);
                     if (fresh == null) return;
                     JSONArray sequences = fresh.optJSONArray("sequences");
@@ -4585,8 +4937,11 @@ public class MainActivity extends Activity {
                     }
                     if (!saveProject(fresh)) return;
                     toast("Walkthrough deleted (captures kept).");
+                    keepScroll = true;
                     showProject(projectId);
-                })
+                                        })
+                                .setNegativeButton("Keep it", null)
+                                .create()).show())
                 .create()).show();
     }
 
@@ -4632,6 +4987,29 @@ public class MainActivity extends Activity {
         form.addView(colourSpinner);
         EditText customColour = field(form, "Custom colour #RRGGBB",
                 current.headerColour, false);
+        TextView customColourLabel = (TextView) customColour.getTag();
+        Runnable updateColourFields = () -> {
+            boolean custom = colourValues[colourSpinner
+                    .getSelectedItemPosition()].isEmpty();
+            customColourLabel.setVisibility(
+                    custom ? View.VISIBLE : View.GONE);
+            customColour.setVisibility(
+                    custom ? View.VISIBLE : View.GONE);
+        };
+        colourSpinner.setOnItemSelectedListener(
+                new android.widget.AdapterView.OnItemSelectedListener() {
+                    @Override
+                    public void onItemSelected(
+                            android.widget.AdapterView<?> parent,
+                            View view, int position, long id) {
+                        updateColourFields.run();
+                    }
+
+                    @Override
+                    public void onNothingSelected(
+                            android.widget.AdapterView<?> parent) {}
+                });
+        updateColourFields.run();
         form.addView(text(BrandingSettings.hasLogo(this)
                 ? "Logo: set (pick again to replace)"
                 : "Logo: none picked yet", 13, MUTED));
@@ -4764,6 +5142,13 @@ public class MainActivity extends Activity {
         form.addView(text("HTML reports need the capture files "
                 + "alongside them for photos to show — PDF does not.",
                 13, MUTED));
+        if (!ServerSettings.load(this).isConfigured()) {
+            form.addView(text("No server is set up yet: the Upload "
+                    + "buttons below only queue the report on this "
+                    + "phone until you connect one (More > Server "
+                    + "settings). Sharing works without a server.",
+                    13, MUTED));
+        }
         final AlertDialog[] dialogRef = new AlertDialog[1];
         form.addView(primaryButton("Share PDF report", v -> {
             JSONObject options = collectReportOptions(templateSpinner,
@@ -4899,6 +5284,18 @@ public class MainActivity extends Activity {
                             "report.html");
                     ProjectStore.writeText(file, html);
                 }
+                if (reportCancel.get()) {
+                    // Back was pressed: do not log, webhook, share
+                    // or queue a report the user cancelled (the
+                    // HTML path had no cancel check at all).
+                    runOnUiThread(() -> {
+                        progress.dismiss();
+                        if (!isFinishing() && !isDestroyed()) {
+                            toast("Report cancelled.");
+                        }
+                    });
+                    return;
+                }
                 String fileName = file.getName();
                 ActivityLog.log(this, projectId, "share",
                         (pdf ? "PDF" : "HTML") + " report generated"
@@ -4968,6 +5365,10 @@ public class MainActivity extends Activity {
         AlertDialog progress = trackDialog(Ui.progressDialog(this,
                 "Syncing with your server",
                 "Swapping changes with your server…"));
+        // Sync cannot be cancelled mid-flight; a dismissable
+        // spinner just made the result dialog pop up later.
+        progress.setCancelable(false);
+        progress.setCanceledOnTouchOutside(false);
         new Thread(() -> {
             SyncEngine.Result result = SyncEngine.syncProject(this, projectId);
             runOnUiThread(() -> {
@@ -4981,7 +5382,12 @@ public class MainActivity extends Activity {
                         .setMessage(result.message)
                         .setPositiveButton("OK", null)
                         .create()).show();
-                if (projectId.equals(openProjectId)) showProject(projectId);
+                // Deferred until OK: rebuilding under the result
+                // dialog lost scroll and fought the modal.
+                if (projectId.equals(openProjectId)) {
+                    keepScroll = true;
+                    refreshCurrent();
+                }
             });
         }).start();
     }
@@ -4991,6 +5397,8 @@ public class MainActivity extends Activity {
         AlertDialog progress = trackDialog(Ui.progressDialog(this,
                 "Looking for shared projects",
                 "Checking your server for projects shared with you…"));
+        progress.setCancelable(false);
+        progress.setCanceledOnTouchOutside(false);
         new Thread(() -> {
             SyncEngine.Result result = SyncEngine.discoverAndImport(this);
             runOnUiThread(() -> {
@@ -5015,6 +5423,8 @@ public class MainActivity extends Activity {
         AlertDialog progress = trackDialog(Ui.progressDialog(this,
                 "Creating your share link",
                 "Uploading to your server…"));
+        progress.setCancelable(false);
+        progress.setCanceledOnTouchOutside(false);
         new Thread(() -> {
             try {
                 String link = work.run();
@@ -5055,55 +5465,72 @@ public class MainActivity extends Activity {
         JSONObject project = loadProject(projectId);
         String name = project == null ? "Project"
                 : project.optString("name");
-        String[] items = {
-                "Client update page — upload & share link",
-                "Project folder on my server — share link",
-                "Latest PDF report — upload & share link",
-                "Latest HTML report — upload & share link",
+        // Custom view: setMessage()+setItems() hid the honesty
+        // text, and "no report yet" was a dead-end toast.
+        LinearLayout form = new LinearLayout(this);
+        form.setOrientation(LinearLayout.VERTICAL);
+        form.setPadding(dp(8), dp(8), dp(8), dp(8));
+        form.addView(text(ShareManager.HONESTY, 13, MUTED));
+        boolean serverReady = ServerSettings.load(this).isConfigured();
+        if (!serverReady) {
+            form.addView(text("No server is set up yet — these "
+                    + "links need your server. Connect one first "
+                    + "(More > Server settings), or share a report "
+                    + "file from Create a report.", 13, MUTED));
+        }
+        final AlertDialog[] dialogRef = new AlertDialog[1];
+        java.util.function.Consumer<Runnable> pick = action -> {
+            if (dialogRef[0] != null) dialogRef[0].dismiss();
+            action.run();
         };
-        trackDialog(new AlertDialog.Builder(this)
-                .setTitle("Client update & share links")
-                .setMessage(ShareManager.HONESTY)
-                .setItems(items, (d, which) -> {
-                    switch (which) {
-                        case 0:
-                            shareLinkAsync(name + " — client update",
-                                    () -> ShareManager.clientUpdateLink(
-                                            this, projectId));
-                            break;
-                        case 1:
-                            shareLinkAsync(name + " — project folder",
-                                    () -> ShareManager.projectLink(
-                                            this, projectId));
-                            break;
-                        case 2:
-                            if (!reportFileExists(projectId,
-                                    "report.pdf")) {
-                                toast("No PDF report yet — create "
-                                        + "one first (Reports > "
-                                        + "Create report).");
-                                return;
-                            }
-                            shareLinkAsync(name + " — PDF report",
-                                    () -> ShareManager.reportLink(
-                                            this, projectId, "report.pdf"));
-                            break;
-                        default:
-                            if (!reportFileExists(projectId,
-                                    "report.html")) {
-                                toast("No HTML report yet — create "
-                                        + "one first (Reports > "
-                                        + "Create report).");
-                                return;
-                            }
-                            shareLinkAsync(name + " — HTML report",
-                                    () -> ShareManager.reportLink(
-                                            this, projectId, "report.html"));
-                            break;
+        form.addView(button(
+                "Client update page — upload & share link",
+                v -> pick.accept(() -> shareLinkAsync(
+                        name + " — client update",
+                        () -> ShareManager.clientUpdateLink(
+                                this, projectId)))));
+        form.addView(button(
+                "Project folder on my server — share link",
+                v -> pick.accept(() -> shareLinkAsync(
+                        name + " — project folder",
+                        () -> ShareManager.projectLink(
+                                this, projectId)))));
+        boolean hasPdf = reportFileExists(projectId, "report.pdf");
+        form.addView(button(hasPdf
+                        ? "Latest PDF report — upload & share link"
+                        : "PDF report — create one first…",
+                v -> pick.accept(() -> {
+                    if (hasPdf) {
+                        shareLinkAsync(name + " — PDF report",
+                                () -> ShareManager.reportLink(
+                                        this, projectId,
+                                        "report.pdf"));
+                    } else {
+                        reportOptionsDialog(projectId);
                     }
-                })
+                })));
+        boolean hasHtml = reportFileExists(projectId, "report.html");
+        form.addView(button(hasHtml
+                        ? "Latest HTML report — upload & share link"
+                        : "HTML report — create one first…",
+                v -> pick.accept(() -> {
+                    if (hasHtml) {
+                        shareLinkAsync(name + " — HTML report",
+                                () -> ShareManager.reportLink(
+                                        this, projectId,
+                                        "report.html"));
+                    } else {
+                        reportOptionsDialog(projectId);
+                    }
+                })));
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(form);
+        dialogRef[0] = new AlertDialog.Builder(this)
+                .setTitle("Client update & share links")
+                .setView(scroll)
                 .setNegativeButton("Cancel", null)
-                .create()).show();
+                .create();
+        trackDialog(dialogRef[0]).show();
     }
 
     private boolean reportFileExists(String projectId, String fileName) {

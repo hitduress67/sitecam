@@ -21,6 +21,46 @@ final class ProjectStore {
     static final Object LOCK = new Object();
     private static final long MAX_JSON_BYTES = 64L * 1024 * 1024;
 
+    /**
+     * Striped per-file locks for readJson/writeText/quarantine.
+     * LOCK alone did not protect them: load() runs unlocked, so a
+     * reader healing/quarantining a corrupt file could race a
+     * writer's rename and rename the NEW good file aside, or heal
+     * a stale .bak over a newer save. A single global IO lock is
+     * not an option either — save() holds LOCK, then CrewStore's
+     * lock, then writeText, while a crew load holds CrewStore's
+     * lock then readJson; serialising those on LOCK deadlocks.
+     * Stripes keyed by path are a leaf lock (nothing else is
+     * acquired inside) and only serialise operations on the same
+     * file (plus rare hash collisions), never unrelated files.
+     */
+    private static final Object[] FILE_LOCKS = new Object[64];
+    static {
+        for (int i = 0; i < FILE_LOCKS.length; i++) {
+            FILE_LOCKS[i] = new Object();
+        }
+    }
+
+    private static Object lockFor(File f) {
+        String path = f.getAbsoluteFile().toPath().normalize().toString();
+        return FILE_LOCKS[(path.hashCode() & 0x7fffffff)
+                % FILE_LOCKS.length];
+    }
+
+    /** Names inside a project folder that are store machinery,
+     *  never capture payload: a capture/sidecar/delete naming one
+     *  of these must not overwrite or remove it. */
+    static boolean isProtectedProjectFile(String name) {
+        if (name == null) return true;
+        String base = childFile(new File("."), name).getName()
+                .toLowerCase(java.util.Locale.US);
+        return base.equals("project.json")
+                || base.equals("project.json.bak")
+                || base.startsWith("project.json.corrupt-")
+                || base.startsWith("project.json.tmp-")
+                || base.startsWith("project.json.bak.tmp-");
+    }
+
     private ProjectStore() {}
 
     /**
@@ -58,7 +98,11 @@ final class ProjectStore {
      * result can never escape the project folder.
      */
     static File childFile(File dir, String name) {
-        String base = name == null ? "" : name.trim();
+        // NUL/control characters can never name a real capture;
+        // left in, they make every later file operation fail (or,
+        // in a URI, smuggle a segment boundary). Strip them.
+        String base = name == null ? ""
+                : name.replaceAll("[\\u0000-\\u001f\\u007f]", "").trim();
         int slash = Math.max(base.lastIndexOf('/'), base.lastIndexOf('\\'));
         if (slash >= 0) base = base.substring(slash + 1);
         if (base.isEmpty() || ".".equals(base) || "..".equals(base)) {
@@ -84,7 +128,13 @@ final class ProjectStore {
         // older versions) falls back to the .bak copy kept by
         // writeText; if both are unreadable the corrupt file is
         // quarantined, never silently overwritten.
-        return readJsonObject(new File(projectDir(context, id), "project.json"));
+        // A read must not create the folder: probing a missing id
+        // (deep link, sync discovery, timeline) used to mint an
+        // empty project folder that then showed up as a project.
+        File dir = new File(new File(context.getFilesDir(), "projects"),
+                safeProjectId(id));
+        if (!dir.isDirectory()) return null;
+        return readJsonObject(new File(dir, "project.json"));
     }
 
     /**
@@ -113,6 +163,12 @@ final class ProjectStore {
      * every screen build and every queue state change.
      */
     private static Object readJson(File f, boolean object) {
+        synchronized (lockFor(f)) {
+            return readJsonLocked(f, object);
+        }
+    }
+
+    private static Object readJsonLocked(File f, boolean object) {
         Object parsed = f.exists() ? tryParseJson(f, object) : null;
         if (parsed != null) return parsed;
         // Main file corrupt, wrong JSON type, or missing entirely
@@ -132,7 +188,11 @@ final class ProjectStore {
             Object healed = parseJsonText(bakText, object);
             if (healed != null) {
                 try {
-                    writeText(f, bakText); // heal the main file
+                    // Heal WITHOUT refreshing .bak: the corrupt
+                    // main file must never be copied over the good
+                    // backup that is being restored from (a crash
+                    // between the two renames lost both copies).
+                    writeText(f, bakText, false);
                 } catch (Exception ignored) {
                 }
                 return healed;
@@ -154,29 +214,54 @@ final class ProjectStore {
     private static Object parseJsonText(String text, boolean object) {
         try {
             String trimmed = text.trim();
+            if (!trimmed.isEmpty() && trimmed.charAt(0) == 0xFEFF) {
+                trimmed = trimmed.substring(1).trim();
+            }
             if (trimmed.isEmpty()) return null;
+            // Strict: org.json's String constructors ignore trailing
+            // garbage, so "{...}GARBAGE" (torn/concatenated write)
+            // used to parse as healthy and never trigger .bak
+            // recovery. Require the document to end at EOF.
+            org.json.JSONTokener tokener =
+                    new org.json.JSONTokener(trimmed);
+            Object parsed;
             if (trimmed.startsWith("{")) {
-                return object ? new JSONObject(trimmed) : null;
+                if (!object) return null;
+                parsed = new JSONObject(tokener);
+            } else if (trimmed.startsWith("[")) {
+                if (object) return null;
+                parsed = new JSONArray(tokener);
+            } else {
+                return null;
             }
-            if (trimmed.startsWith("[")) {
-                return object ? null : new JSONArray(trimmed);
-            }
-            return null;
+            return tokener.nextClean() == 0 ? parsed : null;
         } catch (Exception e) {
             return null;
         }
     }
 
     /**
-     * Cheap "is this plausibly a complete JSON document" sniff for
-     * the .bak refresh in writeText: first/last non-whitespace
-     * bytes only. Fully parsing the previous project.json/queue
-     * before every save cost as much as the save itself; the file
-     * is only ever replaced atomically, so a matching head/tail
-     * pair is enough to decide it is worth backing up, and a
-     * truncated file (mismatched tail) still cannot overwrite a
-     * good .bak.
+     * Is the current file worth keeping as .bak? A head/tail
+     * sniff alone let an interior-corrupt file replace a good
+     * backup. Fully parse up to 16 MiB (the save already
+     * serialises a document of similar size); above that fall
+     * back to the cheap head/tail sniff in looksLikeJson, where
+     * a full parse would rival the write itself and a truncated
+     * file (mismatched tail) still cannot overwrite a good .bak.
      */
+    private static boolean bakWorthKeeping(File f) {
+        try {
+            if (f.length() <= 16L * 1024 * 1024) {
+                String text = readText(f);
+                return parseJsonText(text, true) != null
+                        || parseJsonText(text, false) != null;
+            }
+        } catch (Exception e) {
+            return false;
+        }
+        return looksLikeJson(f);
+    }
+
     private static boolean looksLikeJson(File f) {
         try (java.io.RandomAccessFile raf =
                      new java.io.RandomAccessFile(f, "r")) {
@@ -203,6 +288,12 @@ final class ProjectStore {
 
     /** Move a corrupt file aside instead of destroying it. */
     static void quarantine(File f) {
+        synchronized (lockFor(f)) {
+            quarantineLocked(f);
+        }
+    }
+
+    private static void quarantineLocked(File f) {
         try {
             if (f.exists() && f.length() > 0) {
                 File aside = new File(f.getParentFile(), f.getName()
@@ -223,6 +314,9 @@ final class ProjectStore {
      * last-write-wins clock) and refreshes the crew snapshot.
      */
     static void save(Context context, JSONObject project) throws Exception {
+        if (project == null) {
+            throw new Exception("No project to save.");
+        }
         synchronized (LOCK) {
             try {
                 // Monotonic: two edits in the same second (or a
@@ -245,6 +339,9 @@ final class ProjectStore {
      * to what the server/other phone produced.
      */
     static void saveRaw(Context context, JSONObject project) throws Exception {
+        if (project == null) {
+            throw new Exception("No project to save.");
+        }
         synchronized (LOCK) {
             String id = project.optString("id");
             if (id.trim().isEmpty()) {
@@ -258,7 +355,10 @@ final class ProjectStore {
     /** Canonical bytes of project.json as stored (sync hashing). */
     static byte[] projectJsonBytes(Context context, String id) {
         try {
-            return readBytes(new File(projectDir(context, id), "project.json"));
+            File dir = new File(new File(context.getFilesDir(),
+                    "projects"), safeProjectId(id));
+            File f = new File(dir, "project.json");
+            return f.isFile() ? readBytes(f) : new byte[0];
         } catch (Exception e) {
             return new byte[0];
         }
@@ -266,15 +366,26 @@ final class ProjectStore {
 
     /** Total bytes of every file in a project folder. */
     static long projectBytes(Context context, String id) {
-        return dirBytes(projectDir(context, id));
+        File dir = new File(new File(context.getFilesDir(),
+                "projects"), safeProjectId(id));
+        return dir.isDirectory() ? dirBytes(dir, 0) : 0;
     }
 
-    private static long dirBytes(File dir) {
+    private static long dirBytes(File dir, int depth) {
+        // Depth-capped and symlink-blind: a planted symlink cycle
+        // in an imported/restored folder used to recurse until
+        // StackOverflowError on the storage screen.
+        if (depth > 8) return 0;
         long total = 0;
         File[] files = dir.listFiles();
         if (files != null) {
             for (File f : files) {
-                total += f.isDirectory() ? dirBytes(f) : f.length();
+                if (java.nio.file.Files.isSymbolicLink(f.toPath())) {
+                    continue;
+                }
+                total += f.isDirectory() ? dirBytes(f, depth + 1)
+                        : Math.max(0, f.length());
+                if (total < 0) return Long.MAX_VALUE;
             }
         }
         return total;
@@ -289,7 +400,7 @@ final class ProjectStore {
              ByteArrayOutputStream buf = new ByteArrayOutputStream(capacity)) {
             byte[] chunk = new byte[65536];
             int n;
-            while ((n = in.read(chunk)) > 0) {
+            while ((n = in.read(chunk)) != -1) {
                 buf.write(chunk, 0, n);
                 if (buf.size() > MAX_JSON_BYTES) {
                     throw new Exception("File too large to read as text: "
@@ -308,6 +419,30 @@ final class ProjectStore {
      * project.json/queue/crew file behind.
      */
     static void writeText(File f, String text) throws Exception {
+        writeText(f, text, true);
+    }
+
+    private static void writeText(File f, String text,
+                                  boolean refreshBak) throws Exception {
+        synchronized (lockFor(f)) {
+            writeTextLocked(f, text, refreshBak);
+        }
+    }
+
+    private static void writeTextLocked(File f, String text,
+                                        boolean refreshBak)
+            throws Exception {
+        if (text == null) {
+            throw new Exception("Nothing to write to " + f.getName());
+        }
+        // Never write a .json file this store would then refuse to
+        // read back (64 MiB cap): fail before touching the old file
+        // instead of replacing it with an unreadable one.
+        if (f.getName().endsWith(".json")
+                && text.length() > MAX_JSON_BYTES) {
+            throw new Exception("JSON too large to store safely: "
+                    + f.getName());
+        }
         File dir = f.getParentFile();
         if (dir != null) dir.mkdirs();
         String suffix = ".tmp-" + System.identityHashCode(Thread.currentThread())
@@ -324,8 +459,9 @@ final class ProjectStore {
                     // is still atomic.
                 }
             }
-            if (f.getName().endsWith(".json") && f.exists() && f.length() > 0
-                    && looksLikeJson(f)) {
+            if (refreshBak && f.getName().endsWith(".json")
+                    && f.exists() && f.length() > 0
+                    && bakWorthKeeping(f)) {
                 // Refresh .bak atomically too: a crash while copying
                 // must not destroy the previous good backup.
                 File bak = new File(dir, f.getName() + ".bak");
@@ -333,6 +469,7 @@ final class ProjectStore {
                 try {
                     java.nio.file.Files.copy(f.toPath(), bakTmp.toPath(),
                             java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                    syncFile(bakTmp);
                     moveReplacing(bakTmp, bak);
                 } catch (Exception ignored) {
                     bakTmp.delete();
@@ -341,14 +478,42 @@ final class ProjectStore {
                 }
             }
             moveReplacing(tmp, f);
+            // fsync the directory so the rename itself survives
+            // power loss, not just the file contents.
+            syncDir(dir);
         } finally {
             if (tmp.exists()) tmp.delete();
+        }
+    }
+
+    private static void syncFile(File f) {
+        try (java.nio.channels.FileChannel channel =
+                     java.nio.channels.FileChannel.open(f.toPath(),
+                             java.nio.file.StandardOpenOption.WRITE)) {
+            channel.force(true);
+        } catch (Exception ignored) {
+        }
+    }
+
+    private static void syncDir(File dir) {
+        if (dir == null) return;
+        try (java.nio.channels.FileChannel channel =
+                     java.nio.channels.FileChannel.open(dir.toPath(),
+                             java.nio.file.StandardOpenOption.READ)) {
+            channel.force(true);
+        } catch (Exception ignored) {
+            // Some filesystems refuse directory fsync; the rename
+            // is still atomic, just not power-loss durable.
         }
     }
 
     /** Rename over the target; never falls back to a truncating
      *  direct write, which would destroy the old file on failure. */
     static void moveReplacing(File from, File to) throws Exception {
+        if (from.getAbsoluteFile().toPath().normalize().equals(
+                to.getAbsoluteFile().toPath().normalize())) {
+            return;
+        }
         if (from.renameTo(to)) return;
         try {
             java.nio.file.Files.move(from.toPath(), to.toPath(),
@@ -371,7 +536,9 @@ final class ProjectStore {
         try (FileInputStream in = new FileInputStream(f)) {
             byte[] chunk = new byte[65536];
             int n;
-            while ((n = in.read(chunk)) > 0) digest.update(chunk, 0, n);
+            while ((n = in.read(chunk)) != -1) {
+                digest.update(chunk, 0, n);
+            }
         }
         StringBuilder sb = new StringBuilder(64);
         for (byte b : digest.digest()) {
@@ -381,11 +548,25 @@ final class ProjectStore {
     }
 
     static byte[] readBytes(File f) throws Exception {
+        // Capped like readText: sync hashing a corrupt/oversized
+        // project.json must not load it unbounded into memory.
+        if (f.length() > MAX_JSON_BYTES) {
+            throw new Exception("File too large to read: "
+                    + f.getName());
+        }
         try (FileInputStream in = new FileInputStream(f);
-             ByteArrayOutputStream buf = new ByteArrayOutputStream()) {
+             ByteArrayOutputStream buf = new ByteArrayOutputStream(
+                     (int) Math.min(Math.max(8192, f.length()),
+                             MAX_JSON_BYTES))) {
             byte[] chunk = new byte[65536];
             int n;
-            while ((n = in.read(chunk)) > 0) buf.write(chunk, 0, n);
+            while ((n = in.read(chunk)) != -1) {
+                buf.write(chunk, 0, n);
+                if (buf.size() > MAX_JSON_BYTES) {
+                    throw new Exception("File too large to read: "
+                            + f.getName());
+                }
+            }
             return buf.toByteArray();
         }
     }
@@ -395,6 +576,9 @@ final class ProjectStore {
      * scan, stamped copy, original — each only if it exists on disk.
      */
     static File displayFile(Context context, String projectId, JSONObject capture) {
+        if (capture == null) {
+            return childFile(projectDir(context, projectId), "");
+        }
         File dir = projectDir(context, projectId);
         for (String key : new String[]{"markup_file", "scan_file",
                 "stamped_file", "file_name", "thumbnail_file"}) {
@@ -410,6 +594,9 @@ final class ProjectStore {
     /** Base image for new markup: stamped copy if any, else original
      *  (never the previous markup, so annotations don't stack). */
     static File markupBaseFile(Context context, String projectId, JSONObject capture) {
+        if (capture == null) {
+            return childFile(projectDir(context, projectId), "");
+        }
         File dir = projectDir(context, projectId);
         for (String key : new String[]{"scan_file", "stamped_file"}) {
             String name = capture.optString(key);
@@ -445,7 +632,15 @@ final class ProjectStore {
                 capture.put(key, patch.get(key));
             }
             save(context, project);
-            writeSidecar(context, projectId, capture);
+            // project.json is authoritative and already committed:
+            // a sidecar failure must not report the edit as lost
+            // (callers then retry/undo a change that did save).
+            try {
+                writeSidecar(context, projectId, capture);
+            } catch (Exception sidecarFailed) {
+                android.util.Log.e("SiteCam",
+                        "sidecar write failed", sidecarFailed);
+            }
             return capture;
         } catch (Exception e) {
             return null;
@@ -454,15 +649,23 @@ final class ProjectStore {
 
     /** Enqueue a capture's files for upload if auto-upload is on. */
     static void maybeAutoUpload(Context context, String projectId, JSONObject capture) {
-        if (capture == null) return;
-        if (ServerSettings.load(context).autoUpload) {
-            UploadQueue.enqueueCapture(context, projectId, capture);
-            UploadQueue.process(context, false);
+        if (capture == null || context == null) return;
+        try {
+            if (ServerSettings.load(context).autoUpload) {
+                UploadQueue.enqueueCapture(context, projectId, capture);
+                UploadQueue.process(context, false);
+            }
+        } catch (Exception e) {
+            // The capture is saved; a queue failure must not crash
+            // the caller or look like the save failed. It can be
+            // queued again manually / on next edit.
+            android.util.Log.e("SiteCam", "auto-upload queue failed", e);
         }
     }
 
     static JSONObject findCapture(JSONObject project, String captureId) {
-        if (project == null || captureId == null) return null;
+        if (project == null || captureId == null
+                || captureId.isEmpty()) return null;
         JSONArray captures = project.optJSONArray("captures");
         if (captures == null) return null;
         for (int i = 0; i < captures.length(); i++) {
@@ -486,7 +689,9 @@ final class ProjectStore {
         if (captures != null) {
             for (int i = 0; i < captures.length(); i++) {
                 JSONObject c = captures.optJSONObject(i);
-                if (c != null) index.putIfAbsent(c.optString("id"), c);
+                if (c != null && !c.optString("id").isEmpty()) {
+                    index.putIfAbsent(c.optString("id"), c);
+                }
             }
         }
         return index;
@@ -497,7 +702,10 @@ final class ProjectStore {
         if (csv != null) {
             java.util.Set<String> seen = new java.util.HashSet<>();
             for (String t : csv.split(",")) {
-                String tag = t.trim();
+                // Bounded: tags are user/imported text copied into
+                // project.json, the sidecar and every report.
+                if (tags.length() >= 50) break;
+                String tag = CrewStore.truncate(t.trim(), 100);
                 if (!tag.isEmpty()
                         && seen.add(tag.toLowerCase(java.util.Locale.US))) {
                     tags.put(tag);
@@ -509,11 +717,12 @@ final class ProjectStore {
 
     static String tagsCsv(JSONObject capture) {
         StringBuilder sb = new StringBuilder();
-        JSONArray tags = capture.optJSONArray("tags");
+        JSONArray tags = capture == null
+                ? null : capture.optJSONArray("tags");
         if (tags != null) {
-            for (int i = 0; i < tags.length(); i++) {
+            for (int i = 0; i < tags.length() && i < 50; i++) {
                 if (sb.length() > 0) sb.append(", ");
-                sb.append(tags.optString(i));
+                sb.append(CrewStore.truncate(tags.optString(i), 100));
             }
         }
         return sb.toString();
@@ -521,11 +730,19 @@ final class ProjectStore {
 
     static void writeSidecar(Context context, String projectId, JSONObject capture)
             throws Exception {
+        if (capture == null) return;
         String fileName = capture.optString("file_name").trim();
         if (fileName.isEmpty()) return;
-        File sidecar = childFile(projectDir(context, projectId),
-                fileName + ".json");
-        writeText(sidecar, capture.toString(2));
+        File dir = projectDir(context, projectId);
+        // Basename first, then +".json": a stored name with path
+        // parts used to produce a sidecar name that childFile then
+        // re-stripped to something unrelated. And a capture named
+        // "project" must never overwrite project.json itself with
+        // capture JSON — that destroyed the whole project record.
+        String sidecarName = childFile(dir, fileName).getName()
+                + ".json";
+        if (isProtectedProjectFile(sidecarName)) return;
+        writeText(childFile(dir, sidecarName), capture.toString(2));
     }
 
     /** Update note/tags in project.json and the sidecar. False if not found. */
@@ -544,10 +761,16 @@ final class ProjectStore {
         JSONObject capture = findCapture(project, captureId);
         if (capture == null) return false;
         try {
-            capture.put("note", note == null ? "" : note.trim());
+            capture.put("note", note == null ? ""
+                    : CrewStore.truncate(note.trim(), 4000));
             capture.put("tags", parseTags(tagsCsv));
             save(context, project);
-            writeSidecar(context, projectId, capture);
+            try {
+                writeSidecar(context, projectId, capture);
+            } catch (Exception sidecarFailed) {
+                android.util.Log.e("SiteCam",
+                        "sidecar write failed", sidecarFailed);
+            }
             return true;
         } catch (Exception e) {
             return false;
@@ -665,14 +888,22 @@ final class ProjectStore {
                     names.add(c.optString(key));
                 }
                 for (String name : names) {
-                    if (!name.trim().isEmpty() && !stillUsed.contains(
-                            childFile(dir, name).getName())) {
+                    // Never store machinery: a capture naming
+                    // project.json (imported/synced) deleted the
+                    // project record itself, resurrecting an older
+                    // .bak on next load.
+                    if (!name.trim().isEmpty()
+                            && !isProtectedProjectFile(name)
+                            && !stillUsed.contains(
+                                    childFile(dir, name).getName())) {
                         deleteQuietly(childFile(dir, name));
                     }
                 }
-                String sidecar = c.optString("file_name") + ".json";
-                if (!stillUsed.contains(childFile(dir,
-                        c.optString("file_name")).getName())) {
+                String sidecar = childFile(dir,
+                        c.optString("file_name")).getName() + ".json";
+                if (!isProtectedProjectFile(sidecar)
+                        && !stillUsed.contains(childFile(dir,
+                                c.optString("file_name")).getName())) {
                     deleteQuietly(childFile(dir, sidecar));
                     deleteQuietly(childFile(dir, sidecar + ".bak"));
                 }
@@ -694,12 +925,30 @@ final class ProjectStore {
         java.util.List<JSONObject> out = new java.util.ArrayList<>();
         File[] dirs = projectsDir(context).listFiles();
         if (dirs != null) {
+            // Two folders can hold the same project id (copied
+            // folder, restore beside the original): listing both
+            // showed the project twice and edits landed in
+            // whichever folder save() resolved to. Keep the copy
+            // with the newest updated_at.
+            java.util.Map<String, JSONObject> byId =
+                    new java.util.LinkedHashMap<>();
             for (File d : dirs) {
                 if (d.isDirectory() && !d.getName().startsWith(".")) {
                     JSONObject project = load(context, d.getName());
-                    if (project != null) out.add(project);
+                    if (project == null) continue;
+                    String id = project.optString("id");
+                    if (id.isEmpty()) {
+                        out.add(project);
+                        continue;
+                    }
+                    JSONObject previous = byId.get(id);
+                    if (previous == null || project.optLong("updated_at")
+                            > previous.optLong("updated_at")) {
+                        byId.put(id, project);
+                    }
                 }
             }
+            out.addAll(byId.values());
         }
         out.sort((a, b) -> Long.compare(b.optLong("created_at"),
                 a.optLong("created_at")));
