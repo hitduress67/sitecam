@@ -165,6 +165,56 @@ final class AppSettings {
         return putBool(context, "camera_grid", grid);
     }
 
+    // ---- camera (1.8.0 redesign) ----
+
+    /** Flash cycle state: 0 off, 1 on, 2 auto, 3 torch. */
+    static int cameraFlashMode(Context context) {
+        if (context == null) return 0;
+        try {
+            int mode = prefs(context).getInt("camera_flash_mode", 0);
+            return mode >= 0 && mode <= 3 ? mode : 0;
+        } catch (ClassCastException e) {
+            return 0;
+        }
+    }
+
+    static boolean setCameraFlashMode(Context context, int mode) {
+        if (context == null || mode < 0 || mode > 3) return false;
+        try {
+            return prefs(context).edit()
+                    .putInt("camera_flash_mode", mode).commit();
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /** True = 16:9 photo capture; false = native 4:3 (full sensor). */
+    static boolean cameraAspect169(Context context) {
+        return getBool(context, "camera_aspect_169", false);
+    }
+
+    static boolean setCameraAspect169(Context context, boolean wide) {
+        return putBool(context, "camera_aspect_169", wide);
+    }
+
+    /** Volume keys act as the shutter (default on, like stock cameras). */
+    static boolean cameraVolumeCapture(Context context) {
+        return getBool(context, "camera_volume_capture", true);
+    }
+
+    static boolean setCameraVolumeCapture(Context context, boolean on) {
+        return putBool(context, "camera_volume_capture", on);
+    }
+
+    /** Burn the date/time/GPS stamp into a copy of each photo. */
+    static boolean stampEnabled(Context context) {
+        return getBool(context, "stamp_enabled", true);
+    }
+
+    static boolean setStampEnabled(Context context, boolean on) {
+        return putBool(context, "stamp_enabled", on);
+    }
+
     static boolean onboardingDone(Context context) {
         return getBool(context, "onboarding_done", false);
     }

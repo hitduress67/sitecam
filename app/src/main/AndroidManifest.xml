@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="io.github.hitduress67.sitecam"
-    android:versionCode="10700"
-    android:versionName="1.7.0">
+    android:versionCode="10800"
+    android:versionName="1.8.0">
 
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34" />
 
@@ -193,10 +193,12 @@
             android:exported="false"
             android:configChanges="orientation|screenSize|keyboardHidden" />
 
+        <!-- No portrait lock (1.8.0): landscape preview fills the
+             height at capture aspect, chrome floats on scrims;
+             configChanges keeps the session across rotation. -->
         <activity
             android:name=".CameraActivity"
             android:exported="false"
-            android:screenOrientation="portrait"
             android:configChanges="orientation|screenSize|keyboardHidden" />
 
         <activity

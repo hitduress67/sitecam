@@ -99,8 +99,12 @@ final class CaptureFinaliser {
             // copy of the already-saved capture.
             stampedTmp = new File(dir, stampedName + ".tmp-"
                     + System.nanoTime());
-            boolean stampedOk = !isVideo && PhotoFiles.burnStamp(
-                    photo, stampedTmp, stamp);
+            // Stamp toggle (1.8.0 camera options): off means no
+            // burned-in copy; the original, EXIF GPS, sidecar and
+            // metadata stamp text are unchanged.
+            boolean stampOn = AppSettings.stampEnabled(context);
+            boolean stampedOk = stampOn && !isVideo
+                    && PhotoFiles.burnStamp(photo, stampedTmp, stamp);
             if (!stampedOk && stampedTmp.exists()) {
                 stampedTmp.delete();
             }

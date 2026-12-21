@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 /// Derived from Cargo.toml so the version reported in reports and
 /// the About screen can never drift from the shipped release.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const CODENAME: &str = "Harbour";
+pub const CODENAME: &str = "Lens";
 
 pub fn version_string() -> String {
     format!("SiteCam {VERSION} \"{CODENAME}\" (core)")
@@ -6440,7 +6440,7 @@ mod tests {
 
     #[test]
     fn version_string_names_release() {
-        assert_eq!(version_string(), "SiteCam 1.7.0 \"Harbour\" (core)");
+        assert_eq!(version_string(), "SiteCam 1.8.0 \"Lens\" (core)");
         assert_eq!(VERSION, env!("CARGO_PKG_VERSION"));
     }
 

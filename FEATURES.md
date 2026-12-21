@@ -21,7 +21,7 @@ targeted) · **Equivalent** (different mechanism, same job) ·
 | Timestamp/GPS stamp in metadata + report | Done 0.1.0 |
 | Stamp burned into a copy of the photo | Done 0.2.0 |
 | Live GPS fix at capture | Done 0.2.0 |
-| In-app camera (torch, zoom, front/back, grid overlay) | Done 0.6.0, reworked 1.4.0–1.5.0 (Camera2 photo/video, stay-in-camera rapid capture with background finalisation, full-FOV letterboxed preview, 0.5x/1x/3x lens pills where exposed, pinch+slider zoom, tap-to-focus; system camera remains a settings choice and fallback; 1.4.0 came from Galaxy S23 FE testing of 1.3.0, 1.5.0 not yet fully device-verified) |
+| In-app camera (flash/torch, zoom, front/back, grid overlay) | Done 0.6.0, reworked 1.4.0–1.5.0, redesigned 1.8.0 "Lens" (clean-room CompanyCam camera UX patterns: full-width preview at capture aspect 4:3/16:9 with floating chrome, Photo/Video/Scan/Walkthrough mode pills, session tray with bulk tag/delete + Done summary, lens circles, flash off/on/auto/torch, project switching in-camera, volume-key shutter, voice-note dictation; Camera2 stay-in-camera rapid capture with background finalisation, pinch zoom, tap-to-focus, landscape; no capture-during-video — documented in CHANGELOG; system camera remains a settings choice and fallback; 1.8.0 not yet device-verified) |
 | Before/after pairing + side-by-side compare | Done 0.3.0 (manual pairing or before/after tags; synced pinch zoom; report section) |
 | Markup/annotation (pen, arrows/shapes, text, colours, undo) | Done 0.3.0 (pen, arrow, rectangle, circle, text, colours, stroke width, undo/redo, clear; `<name>_markup.jpg` copy) |
 | Voice notes + speech-to-text | Done 0.3.0 as Equivalent: voice notes recorded/played in-app; transcript via Android speech recogniser with offline recognition requested — availability and on-device processing depend on the device's recogniser service, no cloud AI from SiteCam |
@@ -176,6 +176,11 @@ targeted) · **Equivalent** (different mechanism, same job) ·
   MainActivity, crew/security, capture/feed bulk actions, data
   store durability, build/size (R8, ~17% smaller APK, cleartext
   LAN fix), docs accuracy. 113 Rust tests.
+- **1.8.0 "Lens"** (shipped 2026-12-21): camera redesign from a
+  clean-room CompanyCam camera investigation — full-width
+  preview, floating chrome, mode pills, session tray + Done,
+  flash cycle, aspect toggle, volume-key shutter, voice-note
+  dictation. 113 Rust tests; not yet device-verified.
 - **1.7.0 "Harbour"** (shipped 2026-12-21): swarm wave 3 —
   template gallery/import-export, report presets, invoice
   templates, client-share GPS toggle + honesty, S3 multipart

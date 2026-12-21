@@ -50,27 +50,34 @@ under [Signing](#signing) first (backup, uninstall, install,
 restore), or Android will refuse the update. Common install and
 update problems are covered in [docs/FAQ.md](docs/FAQ.md).
 
-Honest status: 1.7.0 is verified by 113 Rust core tests, Java compile
+Honest status: 1.8.0 is verified by 113 Rust core tests, Java compile
 checks, a clean APK build and CI, plus repeated fault-hunt audits.
 The camera was reworked in 1.4.0 from real Galaxy S23 FE testing of
-1.3.0, but 1.5.0 itself has **not yet had a full real-device pass**
+1.3.0 and redesigned in 1.8.0, which has **not yet had a real-device
+pass**
 (in-app camera lenses, GPS, sync against real servers, background
 uploads, notifications, biometric unlock). Screenshots will be added
 once that pass is done; placeholder images would not be honest.
 
-## What it does (1.7.0)
+## What it does (1.8.0)
 
-- **Stay-in-camera capture** (1.4.0, hardened 1.5.0): shoot photo
-  after photo without leaving the camera — captures finalise
-  (stamp/GPS/hash/upload queue) in the background, with a session
-  count on the gallery thumbnail and an optional non-blocking
-  "Add note" chip. Full-FOV letterboxed preview (no fill-crop);
-  0.5x/1x/3x lens pills where the phone exposes those lenses
-  (logical multi-camera or physical cameras, honest digital-zoom
-  steps otherwise; depth/IR auxiliary cameras are not offered).
-  Pinch/slider zoom crosses lenses, tap-to-focus maps through the
-  current crop, and transient camera errors recover in place
-  instead of ejecting you to the system camera.
+- **Stay-in-camera capture** (1.4.0, camera redesigned 1.8.0
+  "Lens" after a clean-room investigation of the CompanyCam
+  camera's UX patterns): shoot photo after photo without leaving
+  the camera — captures finalise (stamp/GPS/hash/upload queue)
+  in the background and land in a session tray (tap the
+  thumbnail to review, tag, markup or delete; Done finishes with
+  an optional session tag/note). Full-width preview at the
+  capture aspect (4:3 full sensor or 16:9, no fill-crop, so the
+  framing is exactly what the photo gets) with floating chrome:
+  Photo/Video/Scan/Walkthrough mode pills, 0.5x/1x/3x lens
+  circles where the phone exposes those lenses, flash
+  off/on/auto/torch, grid, tappable project pill to switch
+  project mid-session, volume-key shutter, and optional
+  voice-note dictation after each capture. Pinch zoom crosses
+  lenses, tap-to-focus maps through the current crop, landscape
+  works, and transient camera errors recover in place instead of
+  ejecting you to the system camera.
 
 - **Projects** — one per job, with client, site address and an
   optional due date (calendar intent / `.ics` share), shown as

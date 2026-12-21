@@ -8,6 +8,81 @@ going forward (the initial 0.1.0 build used versionCode 1).
 
 ## [Unreleased]
 
+## [1.8.0 "Lens"] - 2026-12-21
+
+Camera redesign, highly inspired by the CompanyCam camera
+patterns found in a clean-room REA investigation of its Android
+app (layout/UX patterns only — no CompanyCam code, assets, icons
+or text used; SiteCam's icons are original vector drawings).
+The investigation found a custom native camera with a
+full-screen preview, header close/flip/options, a
+Photo/Video/Scan/Walkthrough/AI-note mode picker, a lens/zoom
+selector, captures landing in a session tray with Done/Tag
+instead of a forced per-shot review, flash off/on/auto/torch,
+4:3/16:9 aspect, grid/level overlays, stamps, volume-button
+capture and upload-pending counts, with minimal dark chrome
+floating over the preview. SiteCam 1.7.0 instead had a navy
+bottom sheet of six stacked rows stealing over half the screen,
+a letterboxed ~255dp-wide preview that read as cropped, emoji
+icons and under-button labels. Not yet device-tested — see the
+release notes for the Galaxy S23 FE checklist.
+
+### Changed
+- **Full-width preview, floating chrome**: the navy sheet and
+  its six rows (2-line status, zoom slider, reserved note row,
+  labels under every button) are gone. The preview fills the
+  screen width at the capture aspect ratio — exactly the
+  framing the photo will have, full sensor field of view, no
+  fill-crop — with controls floating on gradient scrims.
+  16:9 fills more of the height; landscape is supported
+  (preview fills the height, chrome floats, focus mapping
+  follows rotation).
+- **Canonical capture row**: session tray thumbnail bottom-left
+  (56dp, clipped, count badge), big 80dp ring shutter centre
+  (white disc photo, red disc/square video, no text label),
+  flip bottom-right, Done pill above flip once the session has
+  captures. Original outline vector icons replace all emoji/
+  glyph icons; ripples, shutter/flip/thumbnail/focus animations
+  and haptics added.
+- **Mode pills** Photo | Video | Scan | Walkthrough directly
+  above the shutter (sideways preview swipe also switches
+  Photo/Video/Scan). Scan captures into the document screen;
+  Walkthrough plays an existing walkthrough or builds one from
+  this session. Small lens circles (0.5x/1x/3x where exposed)
+  sit above the modes, only when there is more than one lens;
+  pinch zoom shows a transient zoom pill (slider row removed).
+
+### Added
+- **Session tray**: tap the thumbnail for this session's
+  captures — per-item viewer (voice note/tags), note/tags,
+  markup and delete, plus bulk Tag all / Delete all and the
+  waiting-to-upload count. Done shows a session summary with
+  optional session tag/note applied to every capture.
+- **Header**: close, tappable project pill (switch project
+  without leaving the camera; session captures stay in their
+  project), flash cycle off/on/auto/torch (video: off/torch;
+  front camera: screen light), grid toggle, options (photo
+  aspect 4:3/16:9, stamp on/off, volume-key shutter on/off,
+  grid, voice note, flash). Tiny GPS/time stamp indicator.
+- **Volume-key shutter** (default on, toggle in options) and
+  **voice-note dictation after capture** when the Voice note
+  chip is armed (device speech recogniser, note appended to
+  the capture; recorded voice notes remain in the viewer).
+- Accessibility: button roles and selected states on every
+  segment/chip, content descriptions that name the current
+  state, 48dp+ targets, recording/save announcements.
+
+### Known limitations
+- No capture-photo-during-video: the recording session carries
+  preview + recorder surfaces only, and adding a still surface
+  untested risked breaking video on real hardware — no dead
+  button is shown for it.
+- No self-timer or level overlay (none found in the CompanyCam
+  camera evidence for a timer; level deferred).
+- Flash on/auto, aspect switching, landscape focus mapping and
+  the tray/Done flows are compile/CI-verified only until the
+  S23 FE pass.
+
 ## [1.7.0 "Harbour"] - 2026-12-21
 
 Swarm loop wave 3 (server/share + templates workers completed;

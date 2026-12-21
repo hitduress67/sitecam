@@ -3967,6 +3967,31 @@ public class MainActivity extends Activity {
             int sessionCount = data == null ? 0
                     : data.getIntExtra(
                             CameraActivity.EXTRA_SESSION_COUNT, 0);
+            // 1.8.0 camera: the project pill can switch projects
+            // in-camera, and Scan mode returns a document capture
+            // from a normal camera session. Adopt both, validated.
+            String resultProject = data == null ? null
+                    : data.getStringExtra(CameraActivity.EXTRA_PROJECT_ID);
+            boolean projectSwitched = false;
+            if (resultProject != null
+                    && resultProject.matches("[A-Za-z0-9_-]+")
+                    && loadProject(resultProject) != null
+                    && !resultProject.equals(pendingProjectId)) {
+                pendingProjectId = resultProject;
+                projectSwitched = true;
+                persistPendingCapture();
+            }
+            boolean resultDocument = data != null && data.getBooleanExtra(
+                    CameraActivity.EXTRA_DOCUMENT, false);
+            if (resultDocument && resultCode == RESULT_OK
+                    && pendingProjectId != null
+                    && pendingPhotoName != null) {
+                // Scan capture: shared path below opens the
+                // document screen for this file.
+                pendingIsDocument = true;
+                pendingIsVideo = false;
+                persistPendingCapture();
+            }
             if (!pendingIsDocument && sessionCount > 0) {
                 // Stay-in-camera session (1.4.0): captures were
                 // finalised in the background, no note prompt, no
@@ -3978,7 +4003,8 @@ public class MainActivity extends Activity {
                 toast("Saved " + sessionCount + " capture"
                         + (sessionCount == 1 ? "" : "s") + ".");
                 if (doneProject != null
-                        && doneProject.equals(openProjectId)) {
+                        && (doneProject.equals(openProjectId)
+                                || projectSwitched)) {
                     showProject(doneProject);
                     mainHandler.postDelayed(() -> {
                         if (!isFinishing() && !isDestroyed()
