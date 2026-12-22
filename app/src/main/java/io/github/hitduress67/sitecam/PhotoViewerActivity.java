@@ -199,7 +199,7 @@ public class PhotoViewerActivity extends Activity {
         });
         if (CrewStore.canWrite(this)) row.addView(favouriteButton);
         if (CrewStore.canWrite(this)) {
-            row.addView(rowButton("✎", "Edit", v -> {
+            row.addView(rowButton("✎", "Note/tags", v -> {
                 JSONObject capture = current();
                 if (capture != null) {
                     CaptureActions.editDialog(this, projectId, capture,

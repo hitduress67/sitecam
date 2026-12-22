@@ -3983,9 +3983,18 @@ public class MainActivity extends Activity {
             }
             boolean resultDocument = data != null && data.getBooleanExtra(
                     CameraActivity.EXTRA_DOCUMENT, false);
+            // A document result only counts when the scan file
+            // was actually written. Ending a session while in
+            // Scan mode (no scan taken) must fall through to
+            // the session branch below, not adopt a normal
+            // photo into the document screen.
+            File pendingFile = pendingProjectId == null
+                    || pendingPhotoName == null ? null
+                    : ProjectStore.childFile(ProjectStore.projectDir(
+                            this, pendingProjectId), pendingPhotoName);
             if (resultDocument && resultCode == RESULT_OK
-                    && pendingProjectId != null
-                    && pendingPhotoName != null) {
+                    && pendingFile != null && pendingFile.isFile()
+                    && pendingFile.length() > 0) {
                 // Scan capture: shared path below opens the
                 // document screen for this file.
                 pendingIsDocument = true;

@@ -50,7 +50,7 @@ under [Signing](#signing) first (backup, uninstall, install,
 restore), or Android will refuse the update. Common install and
 update problems are covered in [docs/FAQ.md](docs/FAQ.md).
 
-Honest status: 1.8.0 is verified by 113 Rust core tests, Java compile
+Honest status: 1.8.1 is verified by 113 Rust core tests, Java compile
 checks, a clean APK build and CI, plus repeated fault-hunt audits.
 The camera was reworked in 1.4.0 from real Galaxy S23 FE testing of
 1.3.0 and redesigned in 1.8.0, which has **not yet had a real-device
@@ -59,7 +59,7 @@ pass**
 uploads, notifications, biometric unlock). Screenshots will be added
 once that pass is done; placeholder images would not be honest.
 
-## What it does (1.8.0)
+## What it does (1.8.1)
 
 - **Stay-in-camera capture** (1.4.0, camera redesigned 1.8.0
   "Lens" after a clean-room investigation of the CompanyCam

@@ -8,6 +8,74 @@ going forward (the initial 0.1.0 build used versionCode 1).
 
 ## [Unreleased]
 
+## [1.8.1 "Lens"] - 2026-12-22
+
+Fix-only release from a code-trace audit of the 1.8.0 camera.
+No new features, no UI redesign. Not yet device-tested — the
+1.8.0 camera still awaits its first real-device pass, and these
+fixes are verified by code trace, compile, tests and CI only.
+
+### Fixed
+- **Wrong-project finalisation**: a capture's project is now
+  captured when the shot is taken and threaded through the
+  JPEG write, the recovery queue and background finalisation.
+  Switching project with the pill before finalisation ran
+  could previously finalise the capture into the new project.
+  Session notes are keyed by project + file name, and the
+  recovery queue dequeues by project + name.
+- **Scan-exit misroute**: leaving the camera while merely in
+  Scan mode no longer reports a document capture. The document
+  result is set only when a scan was actually captured (with
+  its real file name), and MainActivity additionally requires
+  the scan file to exist before opening the document screen —
+  a normal session photo can no longer be adopted as a scan.
+- **Done race**: pressing Finish now closes the camera for
+  business while the session tag/note merge runs — shutter,
+  mode pills, flip, project picker, tray, back/exit and repeat
+  Done are blocked, so it cannot finish mid-recording, orphan
+  a video, leave a capture untagged or double-append the
+  session note.
+- **Delete resurrection**: deleting a capture whose
+  finalisation failed now deletes the raw file and drops its
+  recovery-queue entry instead of only removing it from the
+  tray (it previously reappeared on next launch). Captures
+  that fail to delete stay in the tray and are counted
+  honestly; Delete all on an empty session says so.
+- **Voice note identity**: dictation is single-flight and
+  bound to the capture it was armed for; switching project
+  while the recogniser is up no longer attaches the note to
+  whatever capture is current. A dictation that would launch
+  after leaving/backgrounding the camera is dropped.
+- **Tray during save**: the session tray no longer opens
+  while a capture is still writing (it previously hid the
+  in-flight shot from review and bulk actions).
+- **Flash preference clobbering**: video torch and the front
+  screen light no longer overwrite the saved photo flash
+  preference (flash on/auto survives a trip through video or
+  the front camera, and is restored on return). Front camera
+  with flash on/auto now uses the screen light instead of
+  showing armed and doing nothing; turning it off stays off
+  across camera reopens.
+- **Note chip retargeting**: after a tray delete, the note
+  chip only reassigns to a capture in the current project.
+- **Standalone tele zoom**: `CONTROL_ZOOM_RATIO` is now
+  relative to the open lens, so a standalone 3x tele no
+  longer gets ratio 3 stacked on 3x (~9x) while labelled 3x.
+  Recording zoom limits follow the same maths.
+- **Honest counts and wording**: Tag all and the Done merge
+  report how many captures they actually applied to; the
+  Done summary says when session captures span projects; a
+  camera failure after captures were saved no longer claims
+  the system camera is opening.
+- **Upload re-queue**: note/tag edits (bulk tag, session
+  note, dictated voice note) now re-queue auto-upload so the
+  updated sidecar reaches the server.
+- **Walkthrough**: creation is single-flight and no longer
+  launches the player after the camera has finished.
+- Viewer button renamed from "Edit" to "Note/tags" — it only
+  ever opened note/tags. FEATURES.md now lists general photo
+  editing (crop/rotate/adjust/redact) as planned, not done.
+
 ## [1.8.0 "Lens"] - 2026-12-21
 
 Camera redesign, highly inspired by the CompanyCam camera

@@ -362,6 +362,7 @@ final class CaptureFinaliser {
             String wanted = ProjectStore.childFile(
                     ProjectStore.projectDir(context, projectId),
                     photoName).getName();
+            JSONObject updated = null;
             synchronized (ProjectStore.LOCK) {
                 JSONObject p = ProjectStore.load(context, projectId);
                 if (p == null) return false;
@@ -390,11 +391,19 @@ final class CaptureFinaliser {
                                     "sidecar write failed",
                                     sidecarFailed);
                         }
-                        return true;
+                        updated = c;
+                        break;
                     }
                 }
-                return false;
             }
+            if (updated != null) {
+                // Sidecar changed: re-queue auto-upload so the
+                // server copy gets the new note/tags.
+                ProjectStore.maybeAutoUpload(context, projectId,
+                        updated);
+                return true;
+            }
+            return false;
         } catch (Exception e) {
             return false;
         }

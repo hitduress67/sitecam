@@ -24,6 +24,7 @@ targeted) · **Equivalent** (different mechanism, same job) ·
 | In-app camera (flash/torch, zoom, front/back, grid overlay) | Done 0.6.0, reworked 1.4.0–1.5.0, redesigned 1.8.0 "Lens" (clean-room CompanyCam camera UX patterns: full-width preview at capture aspect 4:3/16:9 with floating chrome, Photo/Video/Scan/Walkthrough mode pills, session tray with bulk tag/delete + Done summary, lens circles, flash off/on/auto/torch, project switching in-camera, volume-key shutter, voice-note dictation; Camera2 stay-in-camera rapid capture with background finalisation, pinch zoom, tap-to-focus, landscape; no capture-during-video — documented in CHANGELOG; system camera remains a settings choice and fallback; 1.8.0 not yet device-verified) |
 | Before/after pairing + side-by-side compare | Done 0.3.0 (manual pairing or before/after tags; synced pinch zoom; report section) |
 | Markup/annotation (pen, arrows/shapes, text, colours, undo) | Done 0.3.0 (pen, arrow, rectangle, circle, text, colours, stroke width, undo/redo, clear; `<name>_markup.jpg` copy) |
+| General photo editing (crop/rotate/adjust/redact existing photos) | Planned (after 1.8.1): not yet implemented — markup annotation and document-scan crop/rotate/enhance exist today, but there is no general editor for existing photos and no remove-markup yet |
 | Voice notes + speech-to-text | Done 0.3.0 as Equivalent: voice notes recorded/played in-app; transcript via Android speech recogniser with offline recognition requested — availability and on-device processing depend on the device's recogniser service, no cloud AI from SiteCam |
 | Document scanning (crop/enhance) | Done 0.3.0 (rectangular corner crop, rotate, grayscale + contrast enhance; no perspective correction) |
 | On-device OCR of scanned docs | Not equivalent at 1.3.0: evaluated again — Tesseract is licence-compatible but multi-MB native + build-system change, ML Kit is proprietary/Play-services with usage logging; neither fits the lean no-tracker model. Manual document-text field remains the equivalent; revisit as a deliberate optional flavour |
@@ -176,6 +177,11 @@ targeted) · **Equivalent** (different mechanism, same job) ·
   MainActivity, crew/security, capture/feed bulk actions, data
   store durability, build/size (R8, ~17% smaller APK, cleartext
   LAN fix), docs accuracy. 113 Rust tests.
+- **1.8.1 "Lens"** (shipped 2026-12-22): fix-only camera audit
+  release — wrong-project finalisation, scan-exit routing, Done/
+  tray/delete/voice-note races, flash preference clobbering,
+  standalone-tele zoom ratio, honest counts and upload re-queue
+  on note/tag edits. Not yet device-verified.
 - **1.8.0 "Lens"** (shipped 2026-12-21): camera redesign from a
   clean-room CompanyCam camera investigation — full-width
   preview, floating chrome, mode pills, session tray + Done,

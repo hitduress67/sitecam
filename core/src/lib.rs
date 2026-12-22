@@ -6440,7 +6440,7 @@ mod tests {
 
     #[test]
     fn version_string_names_release() {
-        assert_eq!(version_string(), "SiteCam 1.8.0 \"Lens\" (core)");
+        assert_eq!(version_string(), "SiteCam 1.8.1 \"Lens\" (core)");
         assert_eq!(VERSION, env!("CARGO_PKG_VERSION"));
     }
 

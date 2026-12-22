@@ -161,6 +161,18 @@ public class CameraActivity extends Activity {
     private final List<TextView> lensSegments = new ArrayList<>();
     private int sessionCount;
     private String lastCaptureName;
+    private String lastCaptureProjectId;
+    /** A document scan was actually captured (not just scan mode). */
+    private boolean scanCaptured;
+    private String scanFileName;
+    /** Done pressed: merge/finish in flight, camera is closed
+     *  for business (no shutter/mode/exit/repeat Done). */
+    private boolean finishing;
+    /** Armed voice note identity + single-flight guard. */
+    private String pendingVoiceProjectId;
+    private String pendingVoiceName;
+    private boolean voiceNoteInFlight;
+    private boolean walkthroughCreating;
     private boolean lastCaptureVideo;
     private long captureTakenAt;
     private final Map<String, String[]> sessionNotes =
@@ -227,6 +239,9 @@ public class CameraActivity extends Activity {
     private boolean startingRecording;
     private volatile int pendingWrites;
     private boolean screenLight;
+    /** User turned the front screen light off: a camera reopen
+     *  must not relight it from the rear flash preference. */
+    private boolean screenLightSuppressed;
     private float savedRearZoom = 1f;
     private float digitalMaxOpen = 1f;
     private int[] availableAfModes;
@@ -431,11 +446,17 @@ public class CameraActivity extends Activity {
                 spoken = results.get(0);
             }
         }
+        String voicePid = pendingVoiceProjectId;
+        String voiceName = pendingVoiceName;
+        pendingVoiceProjectId = null;
+        pendingVoiceName = null;
+        voiceNoteInFlight = false;
         if (spoken != null && !spoken.trim().isEmpty()
-                && lastCaptureName != null) {
-            applyDictatedNote(projectId, lastCaptureName,
-                    spoken.trim());
-        } else if (resultCode != RESULT_CANCELED) {
+                && voicePid != null && voiceName != null) {
+            // The capture the dictation was armed for, even if
+            // the project switched while the recogniser was up.
+            applyDictatedNote(voicePid, voiceName, spoken.trim());
+        } else if (resultCode != RESULT_CANCELED && !finished) {
             Toast.makeText(this, "No voice note heard.",
                     Toast.LENGTH_SHORT).show();
         }
@@ -448,6 +469,7 @@ public class CameraActivity extends Activity {
         Context appContext = getApplicationContext();
         FINALISE_POOL.execute(() -> {
             boolean applied = false;
+            JSONObject updated = null;
             synchronized (ProjectStore.LOCK) {
                 JSONObject project = ProjectStore.load(appContext, pid);
                 org.json.JSONArray captures = project == null ? null
@@ -463,9 +485,14 @@ public class CameraActivity extends Activity {
                                         ? spoken
                                         : existing + " " + spoken);
                                 ProjectStore.save(appContext, project);
-                                ProjectStore.writeSidecar(
-                                        appContext, pid, c);
+                                updated = c;
                                 applied = true;
+                                try {
+                                    ProjectStore.writeSidecar(
+                                            appContext, pid, c);
+                                } catch (Exception sidecarFailed) {
+                                    // project.json committed.
+                                }
                             } catch (Exception ignored) {
                             }
                             break;
@@ -473,11 +500,20 @@ public class CameraActivity extends Activity {
                     }
                 }
             }
+            if (updated != null) {
+                // Sidecar changed: re-queue auto-upload so the
+                // server copy gets the note too.
+                ProjectStore.maybeAutoUpload(appContext, pid, updated);
+            }
             final boolean ok = applied;
-            runOnUiThread(() -> Toast.makeText(this,
-                    ok ? "Voice note saved."
-                            : "Voice note could not be saved yet.",
-                    Toast.LENGTH_SHORT).show());
+            runOnUiThread(() -> {
+                if (!finished) {
+                    Toast.makeText(this,
+                            ok ? "Voice note saved."
+                                    : "Voice note could not be saved yet.",
+                            Toast.LENGTH_SHORT).show();
+                }
+            });
         });
     }
 
@@ -574,7 +610,9 @@ public class CameraActivity extends Activity {
 
     @Override
     public void onBackPressed() {
-        if (recording) {
+        if (finishing) {
+            Toast.makeText(this, "Saving…", Toast.LENGTH_SHORT).show();
+        } else if (recording) {
             // Back = stop, save, and leave (explicit exit).
             stopRecordingAndFinish(true);
         } else if (capturing || startingRecording || pendingWrites > 0) {
@@ -649,7 +687,9 @@ public class CameraActivity extends Activity {
 
     /** Back to the project gallery without capturing. */
     private void exitToGallery() {
-        if (recording) {
+        if (finishing) {
+            Toast.makeText(this, "Saving…", Toast.LENGTH_SHORT).show();
+        } else if (recording) {
             stopRecordingAndFinish(true);
         } else if (capturing || startingRecording || pendingWrites > 0) {
             Toast.makeText(this, "Saving…", Toast.LENGTH_SHORT).show();
@@ -1238,12 +1278,13 @@ public class CameraActivity extends Activity {
     }
 
     /** Refresh thumbnail + session badge + Done after a capture. */
-    private void updateGalleryThumb(String fileName, boolean isVideo) {
+    private void updateGalleryThumb(String pid, String fileName,
+                                    boolean isVideo) {
         if (galleryThumb != null) {
             galleryThumb.setPadding(0, 0, 0, 0);
             ThumbCache.loadInto(galleryThumb,
                     ProjectStore.childFile(
-                            ProjectStore.projectDir(this, projectId),
+                            ProjectStore.projectDir(this, pid),
                             fileName),
                     168, isVideo);
             // Pop-in so the new capture landing in the tray is
@@ -1538,6 +1579,7 @@ public class CameraActivity extends Activity {
     }
 
     private void selectMode(int mode) {
+        if (finishing) return;
         if (mode == 3) {
             if (recording || startingRecording) {
                 Toast.makeText(this,
@@ -1626,12 +1668,19 @@ public class CameraActivity extends Activity {
         if (toVideo) {
             scanMode = false;
             if (flashMode == 1 || flashMode == 2) {
-                // Flash-on/auto cannot fire for video.
+                // Flash-on/auto cannot fire for video: torch in
+                // memory only — the saved photo flash preference
+                // must survive a trip through video mode.
                 flashMode = 3;
                 torchOn = true;
-                AppSettings.setCameraFlashMode(this, flashMode);
                 updateFlashUi();
             }
+        } else {
+            // Back to photo/scan: restore the saved photo flash
+            // preference (video torch toggles never overwrote it).
+            flashMode = AppSettings.cameraFlashMode(this);
+            torchOn = flashMode == 3;
+            updateFlashUi();
         }
         mintPendingForMode();
         updateModeUi();
@@ -1701,9 +1750,15 @@ public class CameraActivity extends Activity {
     private Intent resultIntent() {
         Intent result = new Intent();
         result.putExtra(EXTRA_PROJECT_ID, projectId);
-        result.putExtra(EXTRA_FILE_NAME, fileName);
+        result.putExtra(EXTRA_FILE_NAME,
+                scanCaptured && scanFileName != null
+                        ? scanFileName : fileName);
         result.putExtra(EXTRA_VIDEO, videoMode && !scanMode);
-        result.putExtra(EXTRA_DOCUMENT, scanMode || !allowModeSwitch);
+        // Document only when a scan was actually captured:
+        // ending a session while merely in Scan mode must not
+        // route MainActivity to the document screen for a
+        // never-written DOC_ pending name.
+        result.putExtra(EXTRA_DOCUMENT, scanCaptured);
         result.putExtra(EXTRA_SESSION_COUNT, sessionCount);
         return result;
     }
@@ -1734,6 +1789,10 @@ public class CameraActivity extends Activity {
     // ---------- flash / options / project / tray / done ----------
 
     private int flashIcon() {
+        if (frontFacing && !hasFlash) {
+            return screenLight ? R.drawable.ic_cam_flash_torch
+                    : R.drawable.ic_cam_flash_off;
+        }
         switch (flashMode) {
             case 1: return R.drawable.ic_cam_flash_on;
             case 2: return R.drawable.ic_cam_flash_auto;
@@ -1743,6 +1802,10 @@ public class CameraActivity extends Activity {
     }
 
     private String flashName() {
+        if (frontFacing && !hasFlash) {
+            return screenLight ? "Screen light on"
+                    : "Screen light off";
+        }
         switch (flashMode) {
             case 1: return "Flash on";
             case 2: return "Flash auto";
@@ -1755,7 +1818,8 @@ public class CameraActivity extends Activity {
     private void updateFlashUi() {
         if (torchButton == null) return;
         torchButton.setImageResource(flashIcon());
-        torchButton.setSelected(flashMode != 0);
+        torchButton.setSelected(frontFacing && !hasFlash
+                ? screenLight : flashMode != 0);
         boolean usable = hasFlash || frontFacing;
         torchButton.setAlpha(cameraKnown && usable ? 1f : 0.45f);
         torchButton.setContentDescription(flashName()
@@ -1775,11 +1839,12 @@ public class CameraActivity extends Activity {
             return;
         }
         if (!hasFlash && frontFacing) {
+            // Screen light only: never overwrite the saved rear
+            // photo flash preference.
             screenLight = !screenLight;
-            flashMode = screenLight ? 3 : 0;
+            screenLightSuppressed = !screenLight;
             torchOn = false;
             applyScreenLight(screenLight);
-            AppSettings.setCameraFlashMode(this, flashMode);
             updateFlashUi();
             Toast.makeText(this, flashName(), Toast.LENGTH_SHORT).show();
             return;
@@ -1793,7 +1858,11 @@ public class CameraActivity extends Activity {
                 ? (flashMode == 3 ? 0 : 3)
                 : (flashMode + 1) % 4;
         torchOn = flashMode == 3;
-        AppSettings.setCameraFlashMode(this, flashMode);
+        // Only photo flash is persisted; video torch is a
+        // session state that must not clobber flash on/auto.
+        if (!videoMode) {
+            AppSettings.setCameraFlashMode(this, flashMode);
+        }
         updateFlashUi();
         Toast.makeText(this, flashName(), Toast.LENGTH_SHORT).show();
         refreshPreview();
@@ -1913,6 +1982,9 @@ public class CameraActivity extends Activity {
             startActivityForResult(intent, REQ_VOICE_NOTE);
         } catch (Exception e) {
             voiceNoteArmed = false;
+            voiceNoteInFlight = false;
+            pendingVoiceProjectId = null;
+            pendingVoiceName = null;
             styleVoiceChip();
             Toast.makeText(this,
                     "No speech recogniser on this phone — "
@@ -1928,7 +2000,7 @@ public class CameraActivity extends Activity {
      * file is minted in the new one.
      */
     private void showProjectPicker() {
-        if (recording || startingRecording || capturing
+        if (finishing || recording || startingRecording || capturing
                 || pendingWrites > 0) {
             Toast.makeText(this, "Saving…", Toast.LENGTH_SHORT).show();
             return;
@@ -1974,6 +2046,7 @@ public class CameraActivity extends Activity {
                     usedNamesLoaded = false;
                     usedCaptureNames.clear();
                     lastCaptureName = null;
+                    lastCaptureProjectId = null;
                     if (noteChip != null) {
                         noteChip.setVisibility(View.GONE);
                     }
@@ -2030,6 +2103,13 @@ public class CameraActivity extends Activity {
         if (recording || startingRecording) {
             Toast.makeText(this, "Stop recording to open the tray.",
                     Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (finishing || capturing || pendingWrites > 0) {
+            // A capture still writing is not in the tray yet;
+            // opening now would hide it (and bulk actions would
+            // miss it).
+            Toast.makeText(this, "Saving…", Toast.LENGTH_SHORT).show();
             return;
         }
         LinearLayout root = new LinearLayout(this);
@@ -2191,6 +2271,11 @@ public class CameraActivity extends Activity {
     }
 
     private void confirmDeleteAll() {
+        if (sessionCaptures.isEmpty()) {
+            Toast.makeText(this, "No session captures to delete.",
+                    Toast.LENGTH_SHORT).show();
+            return;
+        }
         if (!CrewStore.canWrite(this)) {
             Toast.makeText(this,
                     "Your crew role is view-only.", Toast.LENGTH_SHORT)
@@ -2212,26 +2297,57 @@ public class CameraActivity extends Activity {
 
     /** Delete queued behind finalisation, so captures exist. */
     private void deleteSessionItems(List<String[]> items) {
+        if (items.isEmpty()) return;
         Context appContext = getApplicationContext();
         FINALISE_POOL.execute(() -> {
-            int deleted = 0;
+            List<String[]> removed = new ArrayList<>();
             for (String[] item : items) {
                 JSONObject capture = findCaptureByFile(item[0], item[1]);
-                if (capture != null && ProjectStore.deleteCapture(
-                        appContext, item[0], capture.optString("id"))) {
-                    deleted++;
+                if (capture != null) {
+                    if (ProjectStore.deleteCapture(
+                            appContext, item[0],
+                            capture.optString("id"))) {
+                        removed.add(item);
+                    }
+                    // Found but not deleted: keep it in the tray
+                    // and say so — never claim a delete that
+                    // did not happen.
+                } else {
+                    // Finalisation failed, so there is no project
+                    // entry: delete the raw file and drop the
+                    // recovery-queue entry, or the capture would
+                    // resurrect on next launch.
+                    File dir = ProjectStore.projectDir(
+                            appContext, item[0]);
+                    ProjectStore.childFile(dir, item[1]).delete();
+                    ProjectStore.childFile(dir, item[1] + ".json")
+                            .delete();
+                    dequeueFinalised(item[0], item[1]);
+                    removed.add(item);
+                }
+                if (removed.contains(item)) {
+                    sessionNotes.remove(item[0] + "\n" + item[1]);
                 }
             }
-            final int count = deleted;
+            final int count = removed.size();
+            final int failed = items.size() - count;
             runOnUiThread(() -> {
-                sessionCaptures.removeAll(items);
+                sessionCaptures.removeAll(removed);
                 sessionCount = sessionCaptures.size();
                 if (lastCaptureName != null
                         && sessionCaptures.stream().noneMatch(
-                                i -> i[1].equals(lastCaptureName))) {
-                    lastCaptureName = sessionCaptures.isEmpty() ? null
-                            : sessionCaptures.get(
-                                    sessionCaptures.size() - 1)[1];
+                                i -> i[0].equals(lastCaptureProjectId)
+                                        && i[1].equals(lastCaptureName))) {
+                    // Reassign only within the current project:
+                    // the note chip must never pair a capture
+                    // from another project with this one.
+                    String[] last = null;
+                    for (String[] i : sessionCaptures) {
+                        if (i[0].equals(projectId)) last = i;
+                    }
+                    lastCaptureName = last == null ? null : last[1];
+                    lastCaptureProjectId =
+                            last == null ? null : last[0];
                 }
                 if (noteChip != null && lastCaptureName == null) {
                     noteChip.setVisibility(View.GONE);
@@ -2240,7 +2356,10 @@ public class CameraActivity extends Activity {
                 updateSessionUi();
                 updateStatusText();
                 Toast.makeText(this, count + " capture"
-                        + (count == 1 ? "" : "s") + " deleted.",
+                        + (count == 1 ? "" : "s") + " deleted."
+                        + (failed > 0
+                                ? " " + failed + " could not be deleted."
+                                : ""),
                         Toast.LENGTH_SHORT).show();
             });
         });
@@ -2262,9 +2381,15 @@ public class CameraActivity extends Activity {
                 .setPositiveButton("Tag all", (d, w) -> {
                     String csv = tags.getText().toString().trim();
                     if (!csv.isEmpty()) {
-                        mergeTagsIntoSession(csv, "",
-                                () -> Toast.makeText(this,
-                                        "Tags added to session captures.",
+                        int total = sessionCaptures.size();
+                        mergeTagsIntoSession(csv, "", applied ->
+                                Toast.makeText(this, applied > 0
+                                        ? "Tags added to " + applied
+                                                + " of " + total
+                                                + " captures."
+                                        : "Tags could not be added — "
+                                                + "captures are still "
+                                                + "saving.",
                                         Toast.LENGTH_SHORT).show());
                     }
                 })
@@ -2275,12 +2400,14 @@ public class CameraActivity extends Activity {
     /** Merge tags (and optionally append a note) into every
      *  session capture, queued behind finalisation. */
     private void mergeTagsIntoSession(String tagsCsv, String noteAppend,
-                                      Runnable done) {
+                                      java.util.function.IntConsumer done) {
         List<String[]> items = new ArrayList<>(sessionCaptures);
         Context appContext = getApplicationContext();
         FINALISE_POOL.execute(() -> {
             org.json.JSONArray newTags = ProjectStore.parseTags(tagsCsv);
+            int applied = 0;
             for (String[] item : items) {
+                JSONObject updatedCapture = null;
                 synchronized (ProjectStore.LOCK) {
                     JSONObject project =
                             ProjectStore.load(appContext, item[0]);
@@ -2318,15 +2445,28 @@ public class CameraActivity extends Activity {
                                                 + noteAppend.trim());
                             }
                             ProjectStore.save(appContext, project);
-                            ProjectStore.writeSidecar(
-                                    appContext, item[0], c);
+                            applied++;
+                            updatedCapture = c;
+                            try {
+                                ProjectStore.writeSidecar(
+                                        appContext, item[0], c);
+                            } catch (Exception sidecarFailed) {
+                                // project.json committed; the
+                                // edit counts as applied.
+                            }
                         } catch (Exception ignored) {
                         }
                         break;
                     }
                 }
+                if (updatedCapture != null) {
+                    // Sidecar changed: re-queue auto-upload.
+                    ProjectStore.maybeAutoUpload(
+                            appContext, item[0], updatedCapture);
+                }
             }
-            if (done != null) runOnUiThread(done);
+            final int count = applied;
+            if (done != null) runOnUiThread(() -> done.accept(count));
         });
     }
 
@@ -2335,6 +2475,7 @@ public class CameraActivity extends Activity {
      * applied to every capture, then back to the project.
      */
     private void showDoneFlow() {
+        if (finishing) return;
         if (recording || startingRecording) {
             Toast.makeText(this, "Stop recording first.",
                     Toast.LENGTH_SHORT).show();
@@ -2345,6 +2486,18 @@ public class CameraActivity extends Activity {
             return;
         }
         String uploads = uploadSummary();
+        // Session captures may span projects (project pill):
+        // say so instead of claiming all went to the current one.
+        java.util.Set<String> sessionProjects =
+                new java.util.HashSet<>();
+        for (String[] item : sessionCaptures) {
+            sessionProjects.add(item[0]);
+        }
+        String savedWhere = sessionProjects.size() <= 1
+                ? " saved to " + projectChip.getText() + "."
+                : " saved across " + sessionProjects.size()
+                        + " projects (current: "
+                        + projectChip.getText() + ").";
         LinearLayout form = new LinearLayout(this);
         form.setOrientation(LinearLayout.VERTICAL);
         form.setPadding(Ui.dp(this, 16), Ui.dp(this, 8),
@@ -2352,7 +2505,7 @@ public class CameraActivity extends Activity {
         form.addView(Ui.text(this,
                 sessionCount + " capture"
                         + (sessionCount == 1 ? "" : "s")
-                        + " saved to " + projectChip.getText() + "."
+                        + savedWhere
                         + (uploads.isEmpty() ? "" : "\n" + uploads + "."),
                 15, Ui.TEXT));
         android.widget.EditText tags = new android.widget.EditText(this);
@@ -2365,13 +2518,30 @@ public class CameraActivity extends Activity {
                 .setTitle("Done capturing?")
                 .setView(form)
                 .setPositiveButton("Finish", (d, w) -> {
+                    if (finishing) return;
+                    // Close the camera for business while the
+                    // merge runs: no shutter/mode/exit/repeat
+                    // Done can interleave and orphan a capture
+                    // or double-append the session note.
+                    finishing = true;
                     String csv = tags.getText().toString().trim();
                     String text = note.getText().toString().trim();
                     if (csv.isEmpty() && text.isEmpty()) {
                         cancelFinish();
                     } else {
-                        mergeTagsIntoSession(csv, text,
-                                this::cancelFinish);
+                        int total = sessionCaptures.size();
+                        mergeTagsIntoSession(csv, text, applied -> {
+                            if (applied < total) {
+                                Toast.makeText(this,
+                                        "Session tag/note applied to "
+                                                + applied + " of "
+                                                + total + " captures — "
+                                                + "the rest were still "
+                                                + "saving.",
+                                        Toast.LENGTH_LONG).show();
+                            }
+                            cancelFinish();
+                        });
                     }
                 })
                 .setNeutralButton("Review tray", (d, w) -> showTray())
@@ -2421,6 +2591,7 @@ public class CameraActivity extends Activity {
                 .setTitle("Walkthrough")
                 .setItems(labels, (dialog, which) -> {
                     String id = options.get(which)[0];
+                    if (finished || finishing) return;
                     if (!id.isEmpty()) {
                         Intent intent = new Intent(this,
                                 WalkthroughActivity.class);
@@ -2465,6 +2636,8 @@ public class CameraActivity extends Activity {
     }
 
     private void createWalkthroughFromSession(String sequenceName) {
+        if (walkthroughCreating || finished || finishing) return;
+        walkthroughCreating = true;
         List<String[]> items = new ArrayList<>();
         for (String[] item : sessionCaptures) {
             if (item[0].equals(projectId)) items.add(item);
@@ -2507,6 +2680,8 @@ public class CameraActivity extends Activity {
             }
             final String createdId = sequenceId;
             runOnUiThread(() -> {
+                walkthroughCreating = false;
+                if (finished || finishing) return;
                 if (createdId == null) {
                     Toast.makeText(this,
                             "Walkthrough could not be created yet — "
@@ -2834,11 +3009,17 @@ public class CameraActivity extends Activity {
             CameraCharacteristics chars = manager.getCameraCharacteristics(cameraId);
             Boolean flash = chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE);
             hasFlash = flash != null && flash;
-            if (frontFacing && !hasFlash && flashMode == 3
-                    && !screenLight) {
-                // Torch intent on a front camera = screen light.
+            if (frontFacing && !hasFlash && flashMode != 0
+                    && !screenLight && !screenLightSuppressed) {
+                // Flash on/auto/torch intent on a front camera
+                // with no LED = screen light (never a dead
+                // armed-but-nothing state). The saved rear
+                // flash preference itself is untouched.
                 screenLight = true;
-                runOnUiThread(() -> applyScreenLight(true));
+                runOnUiThread(() -> {
+                    applyScreenLight(true);
+                    updateFlashUi();
+                });
             }
             // Keep torchOn as the user's intent across a lens
             // without a flash (ultra-wide): it resumes on the main
@@ -3459,10 +3640,17 @@ public class CameraActivity extends Activity {
                             : CaptureRequest.FLASH_MODE_OFF);
         }
         if (useZoomRatio && android.os.Build.VERSION.SDK_INT >= 30) {
-            // Logical multi-camera: HAL switches physical lenses
-            // (ultra-wide/main/tele) as the ratio crosses them.
+            // CONTROL_ZOOM_RATIO is relative to the OPEN camera.
+            // On the logical multi-camera (base 1) the HAL
+            // switches physical lenses as the ratio crosses
+            // them; on a standalone tele (base 3) passing the
+            // global zoom would stack 3x on 3x for ~9x while
+            // the label says 3x — divide by the open lens base.
+            float ratio = currentLensBase > 0f
+                    ? zoom / currentLensBase : zoom;
             builder.set(CaptureRequest.CONTROL_ZOOM_RATIO,
-                    Math.max(zoomRatioMin, Math.min(zoomRatioMax, zoom)));
+                    Math.max(zoomRatioMin,
+                            Math.min(zoomRatioMax, ratio)));
         } else {
             Rect crop = cropRegion();
             if (crop != null) {
@@ -3651,6 +3839,7 @@ public class CameraActivity extends Activity {
     }
 
     private void flipCamera() {
+        if (finishing) return;
         if (recording) {
             Toast.makeText(this, "Stop recording to flip camera.",
                     Toast.LENGTH_SHORT).show();
@@ -3675,6 +3864,7 @@ public class CameraActivity extends Activity {
         // Flash intent survives the flip; screen light does not
         // (it is a front-camera-only substitute for an LED).
         screenLight = false;
+        screenLightSuppressed = false;
         applyScreenLight(false);
         if (flipButton != null) {
             flipButton.animate().rotationBy(180f).setDuration(300)
@@ -3721,9 +3911,11 @@ public class CameraActivity extends Activity {
             // lens can actually crop/zoom to, so the label never
             // claims 3x while the video shows a 6x digital crop
             // (or an out-of-range crop the HAL rejects).
-            float cap = useZoomRatio ? zoomRatioMax
+            float cap = useZoomRatio
+                    ? currentLensBase * zoomRatioMax
                     : currentLensBase * digitalMaxOpen;
-            float floor = useZoomRatio ? zoomRatioMin
+            float floor = useZoomRatio
+                    ? currentLensBase * zoomRatioMin
                     : currentLensBase;
             clamped = Math.max(floor,
                     Math.min(clamped, Math.max(floor, cap)));
@@ -3954,7 +4146,7 @@ public class CameraActivity extends Activity {
     // ---------- photo ----------
 
     private void takePhoto() {
-        if (capturing) return;
+        if (finishing || capturing) return;
         if (pendingWrites >= 3) {
             Toast.makeText(this, "Saving previous shots…",
                     Toast.LENGTH_SHORT).show();
@@ -4104,8 +4296,9 @@ public class CameraActivity extends Activity {
         if (!allowModeSwitch || scanMode) {
             // Document/scan capture: write synchronously, then
             // return for the document screen as before.
+            final String scanPid = projectId;
             File out = ProjectStore.childFile(
-                    ProjectStore.projectDir(this, projectId), savedName);
+                    ProjectStore.projectDir(this, scanPid), savedName);
             try (FileOutputStream stream = new FileOutputStream(out)) {
                 stream.write(bytes);
             } catch (Exception e) {
@@ -4117,8 +4310,10 @@ public class CameraActivity extends Activity {
             capturing = false;
             runOnUiThread(() -> {
                 sessionCount++;
-                sessionCaptures.add(new String[]{projectId, savedName,
+                sessionCaptures.add(new String[]{scanPid, savedName,
                         "0"});
+                scanCaptured = true;
+                scanFileName = savedName;
                 succeed();
             });
             return;
@@ -4134,6 +4329,7 @@ public class CameraActivity extends Activity {
         // left a window where a rapid second tap captured into
         // the first shot's name and was then discarded as stale.
         Location loc = capturingLocation;
+        final String capturePid = projectId;
         mintNextPending(false);
         capturing = false;
         capturingGeneration = -1;
@@ -4148,8 +4344,11 @@ public class CameraActivity extends Activity {
             refreshPreview();
         });
         WRITE_POOL.execute(() -> {
+            // The project this shot was taken into, captured
+            // before the async write — never the mutable
+            // projectId at execution time.
             File out = ProjectStore.childFile(
-                    ProjectStore.projectDir(this, projectId), savedName);
+                    ProjectStore.projectDir(this, capturePid), savedName);
             boolean written = false;
             try (FileOutputStream stream = new FileOutputStream(out)) {
                 stream.write(bytes);
@@ -4168,7 +4367,8 @@ public class CameraActivity extends Activity {
             }
             runOnUiThread(() -> {
                 pendingWrites = Math.max(0, pendingWrites - 1);
-                onCaptureSaved(savedName, false, takenAt, true, loc);
+                onCaptureSaved(capturePid, savedName, false, takenAt,
+                        true, loc);
             });
         });
     }
@@ -4191,7 +4391,7 @@ public class CameraActivity extends Activity {
     // ---------- video ----------
 
     private void startRecording() {
-        if (recording || startingRecording) return;
+        if (finishing || recording || startingRecording) return;
         if (camera == null || session == null
                 || currentPreviewSurface == null) {
             Toast.makeText(this, opening
@@ -4446,30 +4646,53 @@ public class CameraActivity extends Activity {
     private void onCaptureSaved(String savedName, boolean isVideo,
                                 long takenAt, boolean alreadyMinted,
                                 Location locOverride) {
+        onCaptureSaved(projectId, savedName, isVideo, takenAt,
+                alreadyMinted, locOverride);
+    }
+
+    private void onCaptureSaved(String pid, String savedName,
+                                boolean isVideo, long takenAt,
+                                boolean alreadyMinted,
+                                Location locOverride) {
         sessionCount++;
-        sessionCaptures.add(new String[]{projectId, savedName,
+        sessionCaptures.add(new String[]{pid, savedName,
                 isVideo ? "1" : "0"});
         lastCaptureName = savedName;
+        lastCaptureProjectId = pid;
         lastCaptureVideo = isVideo;
         Location loc = locOverride != null
                 ? locOverride : locationSnapshot();
-        queueForFinalise(savedName, isVideo, takenAt, loc);
-        if (!alreadyMinted) {
+        queueForFinalise(pid, savedName, isVideo, takenAt, loc);
+        if (!alreadyMinted && pid.equals(projectId)) {
             // Mint the next pending file so the next shutter press
             // never overwrites this capture. (Rapid-fire photos
             // mint earlier, in savePhoto, to re-arm the shutter.)
             mintNextPending(isVideo);
         }
-        updateGalleryThumb(savedName, isVideo);
+        updateGalleryThumb(pid, savedName, isVideo);
         if (statusView != null) {
             statusView.announceForAccessibility(
                     (isVideo ? "Video" : "Photo") + " saved. "
                             + sessionCount + " this session.");
         }
         if (noteChip != null) noteChip.setVisibility(View.VISIBLE);
-        if (voiceNoteArmed && !isVideo && !finished) {
-            // Armed voice note: dictate now, camera resumes after.
-            mainHandler.postDelayed(this::launchVoiceNote, 350);
+        if (voiceNoteArmed && !isVideo && !finished
+                && !voiceNoteInFlight) {
+            // Armed voice note: dictate now, camera resumes
+            // after. Identity is captured now and only one
+            // dictation runs at a time.
+            voiceNoteInFlight = true;
+            pendingVoiceProjectId = pid;
+            pendingVoiceName = savedName;
+            mainHandler.postDelayed(() -> {
+                if (finished || finishing || !resumed) {
+                    voiceNoteInFlight = false;
+                    pendingVoiceProjectId = null;
+                    pendingVoiceName = null;
+                    return;
+                }
+                launchVoiceNote();
+            }, 350);
         }
         setModeSwitchEnabled(true);
         updateModeUi();
@@ -4482,20 +4705,21 @@ public class CameraActivity extends Activity {
                 && !isVideo && !capturing) {
             shutterButton.setAlpha(1f);
         }
-        finaliseAsync(savedName, isVideo, takenAt, loc);
+        finaliseAsync(pid, savedName, isVideo, takenAt, loc);
     }
 
     private static final Object QUEUE_LOCK = new Object();
 
-    private void queueForFinalise(String name, boolean isVideo,
-                                  long takenAt, Location loc) {
+    private void queueForFinalise(String pid, String name,
+                                  boolean isVideo, long takenAt,
+                                  Location loc) {
       synchronized (QUEUE_LOCK) {
         try {
             org.json.JSONArray queue = new org.json.JSONArray(
                     getSharedPreferences("camera_queue", MODE_PRIVATE)
                             .getString("queue", "[]"));
             JSONObject entry = new JSONObject();
-            entry.put("project_id", projectId);
+            entry.put("project_id", pid);
             entry.put("file_name", name);
             entry.put("is_video", isVideo);
             entry.put("taken_at", takenAt);
@@ -4514,7 +4738,7 @@ public class CameraActivity extends Activity {
       }
     }
 
-    private void dequeueFinalised(String name) {
+    private void dequeueFinalised(String pid, String name) {
       synchronized (QUEUE_LOCK) {
         try {
             org.json.JSONArray queue = new org.json.JSONArray(
@@ -4523,8 +4747,10 @@ public class CameraActivity extends Activity {
             org.json.JSONArray kept = new org.json.JSONArray();
             for (int i = 0; i < queue.length(); i++) {
                 JSONObject entry = queue.optJSONObject(i);
-                if (entry != null && !name.equals(
-                        entry.optString("file_name"))) {
+                if (entry != null && !(pid.equals(
+                        entry.optString("project_id"))
+                        && name.equals(
+                                entry.optString("file_name")))) {
                     kept.put(entry);
                 }
             }
@@ -4535,23 +4761,28 @@ public class CameraActivity extends Activity {
       }
     }
 
-    private void finaliseAsync(String name, boolean isVideo,
-                               long takenAt, Location loc) {
+    private void finaliseAsync(String pid, String name,
+                               boolean isVideo, long takenAt,
+                               Location loc) {
         Context appContext = getApplicationContext();
         FINALISE_POOL.execute(() -> {
-            String[] noteTags = sessionNotes.get(name);
+            // pid was captured when the shot was taken: a
+            // project switch before this runs must not finalise
+            // the capture into the wrong project.
+            String key = pid + "\n" + name;
+            String[] noteTags = sessionNotes.get(key);
             CaptureFinaliser.Result result = CaptureFinaliser.finalise(
-                    appContext, projectId, name,
+                    appContext, pid, name,
                     noteTags == null ? "" : noteTags[0],
                     noteTags == null ? "" : noteTags[1],
                     takenAt, loc, isVideo);
             if (result.ok) {
-                dequeueFinalised(name);
+                dequeueFinalised(pid, name);
                 // Note added while finalising: apply it now.
-                String[] late = sessionNotes.get(name);
+                String[] late = sessionNotes.get(key);
                 if (late != null && noteTags == null) {
                     CaptureFinaliser.updateNoteTags(appContext,
-                            projectId, name, late[0], late[1]);
+                            pid, name, late[0], late[1]);
                 }
             }
             runOnUiThread(() -> {
@@ -4570,7 +4801,8 @@ public class CameraActivity extends Activity {
      */
     private void promptSessionNote() {
         if (lastCaptureName == null) return;
-        promptSessionNote(projectId, lastCaptureName);
+        promptSessionNote(lastCaptureProjectId != null
+                ? lastCaptureProjectId : projectId, lastCaptureName);
     }
 
     private void promptSessionNote(String pid, String target) {
@@ -4606,7 +4838,7 @@ public class CameraActivity extends Activity {
                 .setPositiveButton("Save note", (d, w) -> {
                     String noteText = note.getText().toString().trim();
                     String tagsText = tags.getText().toString();
-                    sessionNotes.put(target,
+                    sessionNotes.put(pid + "\n" + target,
                             new String[]{noteText, tagsText});
                     Context appContext = getApplicationContext();
                     // Queued behind finalisation on the same pool,
@@ -4626,7 +4858,8 @@ public class CameraActivity extends Activity {
                                 Toast.LENGTH_SHORT).show());
                     });
                     if (noteChip != null
-                            && target.equals(lastCaptureName)) {
+                            && target.equals(lastCaptureName)
+                            && pid.equals(lastCaptureProjectId)) {
                         noteChip.setVisibility(View.GONE);
                     }
                 })
@@ -4702,10 +4935,21 @@ public class CameraActivity extends Activity {
         mainHandler.removeCallbacks(recordingTick);
         mainHandler.removeCallbacks(captureWatchdog);
         Intent result = resultIntent();
-        result.putExtra(EXTRA_CAMERA_ERROR, message);
+        // With captures already saved this session, MainActivity
+        // takes the session branch and never opens the system
+        // camera — do not claim it will.
+        boolean hasSession = sessionCount > 0;
+        if (!hasSession) {
+            result.putExtra(EXTRA_CAMERA_ERROR, message);
+        }
         setResult(RESULT_CANCELED, result);
         runOnUiThread(() -> {
-            Toast.makeText(this, message + " Opening the system camera…",
+            Toast.makeText(this, hasSession
+                    ? message + " Your " + sessionCount
+                            + " capture"
+                            + (sessionCount == 1 ? "" : "s")
+                            + " this session are saved."
+                    : message + " Opening the system camera…",
                     Toast.LENGTH_LONG).show();
             finish();
         });
